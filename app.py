@@ -57,8 +57,8 @@ class Accounts:
                 )
             """)
             existing_admin = connection.execute("SELECT salt, password_hash FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
-            if not 16 <= len(admin_password or "") <= 128:
-                raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 16 a 128 caracteres.")
+            if not 12 <= len(admin_password or "") <= 128:
+                raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
             if existing_admin is None or not compare_digest(password_hash(admin_password, existing_admin[0]), existing_admin[1]):
                 salt = token_bytes(16)
                 connection.execute(
@@ -3763,8 +3763,8 @@ def main():
     port = int(environ.get("PORT", "8000"))
     host = "0.0.0.0" if hosted else "127.0.0.1"
     password = environ.get("OBRA_ADMIN_PASSWORD")
-    if not 16 <= len(password or "") <= 128:
-        raise SystemExit("Configura OBRA_ADMIN_PASSWORD con una contraseña de 16 a 128 caracteres.")
+    if not 12 <= len(password or "") <= 128:
+        raise SystemExit("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
     with ThreadingHTTPServer((host, port), AppHandler) as server:
         server.accounts = Accounts(admin_password=password)
         init_samples()
