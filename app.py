@@ -1,0 +1,3785 @@
+"""Aplicación local de Gestión de Obra. Ejecutar con Python 3."""
+
+from base64 import b64decode
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from html import escape
+import json
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from hashlib import pbkdf2_hmac
+from hmac import compare_digest
+from pathlib import Path
+from os import environ
+from threading import BoundedSemaphore
+from secrets import token_bytes, token_urlsafe
+from re import fullmatch
+from sqlite3 import IntegrityError, Row, connect
+from threading import Lock
+from time import monotonic
+from textwrap import wrap
+from zlib import compress
+
+ROLES = {"administrativo": "Administrativo", "operativo": "Operativo"}
+SESSION_SECONDS = 8 * 60 * 60
+DATABASE = Path(__file__).with_name("usuarios.sqlite3")
+ADMIN_USERNAME = "admin"
+PUBLIC_ORIGIN = (environ.get("PUBLIC_ORIGIN") or environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+LOGIN_SLOTS = BoundedSemaphore(3)
+LEGACY_ADMIN = "administrativo"
+
+
+def role_of(username):
+    return "administrativo" if username == ADMIN_USERNAME else "operativo"
+
+
+def password_hash(password, salt):
+    return pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600_000)
+
+
+class Accounts:
+    def __init__(self, database=DATABASE, admin_password=None):
+        self.database = database
+        self.login_attempts = {}
+        self.sessions = {}
+        self.lock = Lock()
+        self.new_credentials = {}
+        self.unknown_salt = token_bytes(16)
+        with connect(database) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL
+                )
+            """)
+            existing_admin = connection.execute("SELECT salt, password_hash FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
+            if not 16 <= len(admin_password or "") <= 128:
+                raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 16 a 128 caracteres.")
+            if existing_admin is None or not compare_digest(password_hash(admin_password, existing_admin[0]), existing_admin[1]):
+                salt = token_bytes(16)
+                connection.execute(
+                    "INSERT INTO users VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash",
+                    (ADMIN_USERNAME, salt, password_hash(admin_password, salt)),
+                )
+            existing_operator = connection.execute(
+                "SELECT 1 FROM users WHERE username = 'operativo'"
+            ).fetchone()
+            if not existing_operator:
+                password = token_urlsafe(18)
+                salt = token_bytes(16)
+                connection.execute(
+                    "INSERT INTO users VALUES (?, ?, ?)",
+                    ("operativo", salt, password_hash(password, salt)),
+                )
+                self.new_credentials["operativo"] = password
+
+    def create_operator(self, username, password):
+        if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
+            raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
+        if username in (ADMIN_USERNAME, LEGACY_ADMIN):
+            raise ValueError("Este nombre de usuario está reservado.")
+        if not 8 <= len(password) <= 128 or not password.strip():
+            raise ValueError("Usa una contraseña de entre 8 y 128 caracteres.")
+        salt = token_bytes(16)
+        try:
+            with connect(self.database) as connection:
+                connection.execute(
+                    "INSERT INTO users VALUES (?, ?, ?)",
+                    (username, salt, password_hash(password, salt)),
+                )
+        except IntegrityError:
+            raise ValueError("Ya existe un usuario con ese nombre.") from None
+
+    def usernames(self):
+        with connect(self.database) as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT username FROM users WHERE username <> ? ORDER BY username",
+                (LEGACY_ADMIN,),
+            )]
+
+    def verify_password(self, username, password):
+        if not password or len(username) > 40 or len(password) > 128:
+            return False
+        with connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT salt, password_hash FROM users WHERE username = ? AND username <> ?",
+                (username, LEGACY_ADMIN),
+            ).fetchone()
+        salt, expected = row or (self.unknown_salt, bytes(32))
+        return compare_digest(password_hash(password, salt), expected) and row is not None
+
+    def allow_login(self, client):
+        now = monotonic()
+        with self.lock:
+            self.login_attempts = {key: item for key, item in self.login_attempts.items() if item[0] > now}
+            if client not in self.login_attempts and len(self.login_attempts) >= 4096:
+                return False
+            expiry, count = self.login_attempts.get(client, (now + 60, 0))
+            if count >= 12:
+                return False
+            self.login_attempts[client] = (expiry, count + 1)
+            return True
+
+    def login(self, username, password, previous_token):
+        if not self.verify_password(username, password):
+            return None
+        token = token_urlsafe(32)
+        now = monotonic()
+        with self.lock:
+            self.sessions = {
+                key: value for key, value in self.sessions.items() if value[1] > now
+            }
+            self.sessions.pop(previous_token, None)
+            self.sessions[token] = (username, now + SESSION_SECONDS)
+        return token
+
+    def current_user(self, token):
+        with self.lock:
+            session = self.sessions.get(token)
+            if session and session[1] > monotonic():
+                return session[0]
+            self.sessions.pop(token, None)
+        return None
+
+    def logout(self, token):
+        with self.lock:
+            self.sessions.pop(token, None)
+
+MODULES = {
+    "/concreto": ("Concreto", "◈"),
+    "/equipos": ("Equipos", "⚙"),
+    "/obra": ("Obra", "▥"),
+}
+
+MODULE_DESCRIPTIONS = {
+    "/concreto": "Registra muestras, asentamientos y evidencia de la planta en obra.",
+    "/equipos": "Consulta el estado de los equipos, completa checklists y revisa alertas.",
+    "/obra": "Programa actividades, registra cortes y consolida informes de obra.",
+}
+
+MODULE_ACCESS = {
+    "administrativo": MODULES.keys(),
+    "operativo": frozenset({"/concreto", "/equipos"}),
+}
+
+STYLE = """
+* { box-sizing: border-box; }
+body { margin: 0; background: #f2f5f7; color: #142431; font: 1rem/1.5 system-ui, sans-serif; }
+header { background: #142431; color: white; padding: 1rem max(1.25rem, calc((100vw - 68rem)/2)); font-weight: 750; }
+main { max-width: 70.5rem; margin: auto; padding: clamp(2rem, 7vw, 5rem) 1.25rem; }
+h1 { font-size: clamp(2.25rem, 5.5vw, 4rem); line-height: 1.05; letter-spacing: -.055em; margin: 0; }
+p { color: #475967; }
+nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-top: 2.25rem; }
+.card, .module { background: white; border: 1px solid #d9e2e8; border-radius: 1rem; padding: 1.5rem; }
+.card { display: grid; gap: 1.75rem; color: inherit; text-decoration: none; min-height: 12rem; align-content: space-between; box-shadow: 0 5px 16px #14243109; }
+.card:hover { border-color: #536b7c; }
+a:focus-visible { outline: 3px solid #007b83; outline-offset: 4px; }
+.icon { width: 3.25rem; height: 3.25rem; border-radius: .8rem; background: #e4eef6; color: #1f506f; display: grid; place-items: center; font-size: 1.5rem; }
+.card:nth-child(2) .icon { background: #faebd8; color: #79480e; }
+.card:nth-child(3) .icon { background: #ddf0ea; color: #205c4d; }
+strong { display: block; font-size: 1.6rem; letter-spacing: -.035em; }
+.module { margin-top: 1.5rem; }
+.module a { color: #205c4d; font-weight: 700; }
+.login { max-width: 27rem; margin-top: 1.5rem; }
+.login form { display: grid; gap: .85rem; }
+.login label { display: grid; gap: .35rem; font-weight: 650; }
+input, button { font: inherit; }
+.login input { width: 100%; padding: .7rem; border: 1px solid #798996; border-radius: .45rem; }
+button { background: #205c4d; color: white; border: 0; border-radius: .45rem; padding: .65rem 1rem; cursor: pointer; }
+input:focus-visible, button:focus-visible { outline: 3px solid #007b83; outline-offset: 3px; }
+.account { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-top: 1.25rem; }
+.error { color: #9b291e; }
+@media (max-width: 42rem) {
+  nav { grid-template-columns: 1fr; }
+  .card { min-height: 0; grid-template-columns: auto 1fr; align-items: center; gap: 1rem; }
+}
+:root { color-scheme: light; --ink:#122237; --accent:#086d62; --line:#d9e4ea; }
+body { color:var(--ink); background:linear-gradient(155deg,#edf5f6,#f6f8fc 55%); min-height:100vh; }
+header { background:#10273c; border-bottom:4px solid #22a090; padding-block:1.3rem; }
+main { padding-top:clamp(1.75rem,4vw,3.25rem); }
+h1 { font-size:clamp(2.1rem,5vw,3.4rem); }
+h2 { margin:0 0 1.15rem; letter-spacing:-.025em; }
+.card,.module { border-color:var(--line); box-shadow:0 12px 28px #16354b0c; }
+.card:hover { border-color:var(--accent); }
+.account { justify-content:space-between; border-bottom:1px solid var(--line); padding-bottom:.85rem; margin-bottom:1.25rem; }
+button { background:var(--accent); font-weight:650; }
+button:disabled { opacity:.6; cursor:wait; }
+.back,.report-actions a { color:var(--accent); font-weight:650; }
+.sample-form,dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
+.sample-form label { display:grid; gap:.35rem; font-weight:650; min-width:0; }
+.sample-form input,.sample-form textarea,.sample-form select { border:1px solid #aabdc7; border-radius:.55rem; padding:.65rem; width:100%; font:inherit; }
+.wide { grid-column:1 / -1; }
+.evidence { display:block; max-width:100%; max-height:28rem; object-fit:contain; border-radius:.65rem; }
+.evidence[hidden] { display:none; }
+.table-wrap { overflow:auto; }
+table { border-collapse:collapse; width:100%; }
+th,td { text-align:left; padding:.7rem; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+th { background:#eaf4f3; }
+dt { font-weight:700; }
+dd { margin:.25rem 0 0; overflow-wrap:anywhere; }
+.reading { font-size:2.7rem; font-weight:800; color:var(--accent); margin:.25rem 0 1rem; }
+.notes { white-space:pre-wrap; overflow-wrap:anywhere; }
+.sample-group { min-width:0; border:1px solid var(--line); border-radius:.65rem; padding:1rem; }
+.sample-group legend { font-weight:750; padding:0 .35rem; }
+.report-heading { display:flex; justify-content:space-between; gap:1rem; flex-wrap:wrap; border-bottom:3px solid var(--accent); padding-bottom:.6rem; }
+.report-heading h2 { margin-bottom:.25rem; }
+.report-heading .reading { margin:0; }
+.report-section h3 { background:#eaf4f3; padding:.55rem .7rem; margin:1.2rem 0 .65rem; }
+.report-section dl { padding:0 .7rem; }
+.report-section dd { color:#33485c; }
+@media print { .report-section h3 { break-after:avoid; } .report-section dl > div { break-inside:avoid; } #informe .report-section dl { break-inside:auto; } }
+.report-actions { display:flex; gap:.7rem; flex-wrap:wrap; align-items:center; }
+.series { padding:0; list-style:none; }
+.series li { display:grid; grid-template-columns:minmax(0,1fr) minmax(4rem,1fr) auto; align-items:center; gap:.6rem; margin:.5rem 0; }
+meter { width:100%; }
+#informe:fullscreen { overflow:auto; padding:clamp(1.5rem,6vw,5rem); font-size:clamp(1rem,2vw,1.5rem); }
+@media(max-width:42rem) { .sample-form,dl { grid-template-columns:1fr; } .module { padding:1rem; } }
+@media print {
+  body { background:white; }
+  header { color:black; background:white; padding:0 0 .6rem; }
+  main { padding:0; }
+  .account,.report-actions { display:none; }
+  #informe { border:0; box-shadow:none; padding:0; }
+  .evidence { max-height:9cm; }
+  .series li,dl,.evidence { break-inside:avoid; }
+}
+.equipment-icon { display:block; width:100%; height:7rem; color:#1b4057; background:#e8f2f5; border-radius:.65rem; padding:.35rem; }
+.equipment-grid .card { grid-template-columns:1fr; gap:.7rem; }
+.check-point { border:1px solid var(--line); border-radius:.6rem; padding:.75rem; min-width:0; display:grid; grid-template-columns:1fr 2fr; gap:.75rem; }
+.signature-block { background:#eff7f6; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.signature-block p { margin:0; }
+.equipment-check-group { display:grid; gap:.75rem; }
+.equipment-check-group h3 { background:#e2f0e6; border-left:4px solid #187450; padding:.65rem .8rem; margin:.65rem 0 0; }
+.equipment-check-group small { font-weight:500; }
+.check-point legend { font-weight:750; padding:0 .35rem; }
+@media(max-width:42rem) { .check-point { grid-template-columns:1fr; } }
+.equipment-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.equipment-state { justify-self:start; font-weight:700; padding:.25rem .6rem; border-radius:.45rem; }
+.equipment-state.ok { color:#105447; background:#dcefe8; }
+.equipment-state.pending,.equipment-state.issue { color:#6b4700; background:#fff0cc; }
+.equipment-state.critical,.equipment-alert { color:#81241f; background:#fff1ef; }
+.equipment-alert { border:2px solid #ba4033; }
+.equipment-alert p { color:inherit; }
+.check-form { display:grid; gap:.85rem; }
+.check-form label { display:grid; gap:.4rem; font-weight:650; }
+.check-form .check-row { grid-template-columns:minmax(0,1fr) minmax(10rem,1fr); align-items:center; border-bottom:1px solid var(--line); padding-bottom:.7rem; }
+.check-form select,.check-form textarea { width:100%; font:inherit; border:1px solid #aabdc7; border-radius:.5rem; padding:.55rem; background:white; color:var(--ink); }
+details { padding:.75rem 0; border-top:1px solid var(--line); }
+summary { cursor:pointer; font-weight:650; }
+@media(max-width:42rem) { .equipment-grid,.check-form .check-row { grid-template-columns:1fr; } }
+
+#informe { --report-ink:#132c22; --report-paper:#f0f7ee; --report-dark:#123b29; --report-line:#bbd5bf; --report-panel:#ddeee1; color:var(--report-ink); background:var(--report-paper); border-color:var(--report-line); padding:clamp(.85rem,3vw,2.3rem); }
+#informe p,#informe dd { color:#304a3d; }
+#informe .report-heading { background:var(--report-dark); border:0; border-top:5px solid #52ba8c; border-radius:.55rem; padding:1.25rem; color:white; }
+#informe .report-heading p { color:#dbecdf; margin:.25rem 0; }
+.site-logo { width:3.1rem; height:3.1rem; object-fit:contain; background:#fff; border-radius:.45rem; }
+.login-brand .site-logo { width:5rem; height:5rem; }
+.report-logo { width:5.5rem; height:5.5rem; object-fit:contain; background:#fff; border-radius:.35rem; }
+.report-brand { font-size:.85rem; font-weight:700; }
+.report-id { display:grid; gap:.2rem; align-content:start; font-size:.88rem; }
+.report-summary { background:var(--report-panel); display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.85rem; padding:1rem; margin-top:1rem; border-radius:.55rem; align-items:center; }
+.report-summary span,.report-summary b { display:block; overflow-wrap:anywhere; }
+.report-summary span { font-size:.86rem; }
+#informe .reading { color:#176444; margin:0; }
+#informe .report-section h3 { background:var(--report-panel); border-left:4px solid #176444; padding:.55rem .75rem; }
+#informe .report-section dl { gap:.45rem 1rem; }
+#informe .report-section dl > div { border-bottom:1px solid var(--report-line); padding:.35rem 0 .45rem; min-width:0; }
+#informe .report-section .evidence { border:1px solid var(--report-line); }
+@media screen and (max-width:42rem) { .report-summary { grid-template-columns:1fr; } }
+@media print {
+  @page { size:A4; margin:10mm; }
+  body, #informe { background:#f0f7ee; color:#132c22; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+  body:has(#informe) header, body:has(#informe) main > h1 { display:none; }
+  #informe { margin:0; padding:0; font-size:10pt; }
+  #informe .report-heading,#informe .report-summary { break-inside:avoid; }
+  #informe .report-section dl { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+
+@media screen {
+  :root { --ink:#16332a; --accent:#187450; --line:#d6e7db; }
+  body { background:radial-gradient(ellipse at top right,#daeee0 0,transparent 36rem),#f2f7f3; }
+  header { background:#103b2e; border-bottom:3px solid #53bb8d; }
+  .site-brand { color:#fff; text-decoration:none; display:inline-flex; align-items:center; gap:.7rem; font-size:1.1rem; }
+  .brand-mark { display:grid; place-items:center; background:#d9f0e2; color:#174b38; width:2rem; height:2rem; border-radius:.55rem; font-weight:800; }
+  h1 { color:#123629; }
+  .account { background:#ffffffda; border:1px solid var(--line); border-radius:1rem; padding:.65rem .85rem; margin:1rem 0 1.5rem; }
+  .account button { background:#e8f3ec; color:#184a36; border:1px solid #d3e6da; }
+  .account button:hover { background:#d5ebde; }
+  .module-intro { margin:0; max-width:44rem; }
+  .dashboard-grid,.equipment-grid { display:grid; gap:1.15rem; margin-top:1.15rem; }
+  .dashboard-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr)); }
+  .equipment-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .interactive-card {
+    --card-accent:#196a4b; --card-tint:#e3f3e9;
+    display:flex; flex-direction:column; gap:1rem; padding:1.4rem;
+    min-height:17rem; border:1px solid var(--line); border-radius:1.35rem;
+    background:white; box-shadow:0 .5rem 1.3rem #204b3310;
+    transition:transform .19s ease,box-shadow .19s ease,border-color .19s ease;
+  }
+  .interactive-card[data-module="equipos"] { --card-accent:#21547b; --card-tint:#e4eff9; }
+  .interactive-card[data-module="obra"] { --card-accent:#7b4611; --card-tint:#fbecd9; }
+  .card-art {
+    width:100%; height:6.65rem; display:grid; place-items:center;
+    background:linear-gradient(135deg,var(--card-tint),#fff 160%); color:var(--card-accent);
+    border-radius:.9rem; overflow:hidden; border:1px solid #16332a12;
+  }
+  .card-art .equipment-icon { background:none; color:inherit; height:100%; max-height:6.65rem; max-width:14rem; }
+  .module-icon { font-size:3.35rem; line-height:1; }
+  .card-art > * { transition:transform .19s ease; }
+  .interactive-card strong { line-height:1.12; font-size:clamp(1.35rem,3vw,1.8rem); color:var(--ink); }
+  .card-copy { display:grid; gap:.4rem; }
+  .card-copy > span { color:#465b52; }
+  .card-action { display:block; margin-top:auto; padding-top:.8rem; font-weight:750; color:var(--card-accent); border-top:1px solid var(--line); }
+  .interactive-card:focus-visible { outline:3px solid #187450; outline-offset:4px; }
+  .interactive-card:active { transform:scale(.985); }
+  .equipment-grid [hidden],.equipment-controls[hidden],.equipment-empty[hidden] { display:none; }
+  .equipment-controls { display:flex; flex-wrap:wrap; gap:.65rem; margin-top:1.1rem; }
+  .equipment-controls button { color:#184a36; background:#fff; border:1px solid #bfd9c9; border-radius:2rem; }
+  .equipment-controls button[aria-pressed="true"] { background:#174c37; color:#fff; border-color:#174c37; }
+  .equipment-empty { padding:1rem; background:#fff; border:1px solid var(--line); border-radius:.75rem; }
+  @media (hover:hover) {
+    .interactive-card:hover { transform:translateY(-5px); border-color:var(--card-accent); box-shadow:0 .95rem 1.8rem #204b3325; }
+    .interactive-card:hover .card-art > * { transform:scale(1.07); }
+  }
+  @media (max-width:40rem) {
+    .equipment-grid { grid-template-columns:1fr; }
+    .interactive-card { min-height:15rem; padding:1.05rem; }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    .interactive-card,.card-art > * { transition:none; }
+    .interactive-card:hover,.interactive-card:active,.interactive-card:hover .card-art > * { transform:none; }
+  }
+}
+[hidden] { display:none !important; }
+@media screen {
+  .app-nav { position:sticky; top:0; z-index:4; background:#fff; border-bottom:1px solid #d6e7db; box-shadow:0 4px 14px #174b3810; }
+  .app-nav .nav-links { display:flex; flex-wrap:wrap; gap:.4rem; margin:0 auto; max-width:70.5rem; padding:.55rem 1.25rem; }
+  .nav-links a { color:#214a39; text-decoration:none; font-weight:650; border-radius:.6rem; padding:.55rem .8rem; }
+  .nav-links a:hover { background:#edf6ef; }
+  .nav-links a[aria-current] { background:#164c37; color:white; }
+  .login-screen { min-height:100vh; min-height:100dvh; display:grid; place-items:center; }
+  .login-screen main { width:min(100%,29rem); margin:auto; padding:1.25rem; }
+  .login-shell { background:#fff; border:1px solid #d6e7db; border-radius:1.4rem; box-shadow:0 20px 65px #174b3822; padding:clamp(1.4rem,5vw,2.4rem); }
+  .login-shell h1 { font-size:clamp(2rem,5vw,2.7rem); margin-top:1.25rem; }
+  .login-brand { display:flex; align-items:center; gap:.65rem; color:#174b38; font-weight:800; }
+  .login-shell .login { margin-top:.8rem; }
+  .login-shell .login input { border:1px solid #93b1a1; border-radius:.65rem; min-height:2.8rem; }
+  .password-wrap { position:relative; display:block; }
+  .password-wrap input { padding-right:3.3rem; }
+  .password-wrap .password-toggle { position:absolute; right:.2rem; top:50%; transform:translateY(-50%); display:grid; place-items:center; width:2.6rem; height:2.5rem; padding:0; color:#245441; background:#eef6f0; }
+  .password-toggle svg { width:1.25rem; height:1.25rem; }
+  .password-toggle[aria-pressed="true"] .eye-slash { display:none; }
+  .caps-warning { padding:.55rem .7rem; background:#fff2d7; color:#633e06; border-radius:.5rem; margin:0; font-size:.87rem; }
+  .login-submit { min-height:2.9rem; margin-top:.3rem; }
+  .interactive-card .card-art { height:8rem; background:linear-gradient(145deg,var(--card-tint),#fff 170%); }
+  .card-art .equipment-icon { width:100%; max-width:15rem; height:100%; max-height:7.75rem; padding:.3rem .8rem; }
+  .interactive-card:has([data-art="domat"]) { --card-tint:#d9f1e3; }
+  .interactive-card:has([data-art="minicargador"]) { --card-tint:#fff0c6; }
+  .interactive-card:has([data-art="torre-grua"]) { --card-tint:#e0edff; }
+  .interactive-card:has([data-art="bomba"]) { --card-tint:#fae1e6; }
+  @media (max-width:42rem) {
+    .app-nav .nav-links { gap:.2rem; padding:.35rem .66rem; }
+    .nav-links a { padding:.46rem .57rem; font-size:.87rem; }
+  }
+}
+@media print { .app-nav { display:none; } }
+.element-picker { margin:0; min-width:0; border:1px solid var(--line); border-radius:.8rem; padding:.75rem; }
+.element-picker legend { font-weight:750; padding:0 .35rem; }
+.element-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(7.65rem,1fr)); gap:.56rem; }
+.sample-form .element-card { position:relative; display:grid; justify-items:center; align-content:center; gap:.15rem; padding:.65rem .3rem; background:#eef7f1; border:1px solid #bcd7c7; color:#195c42; border-radius:.65rem; cursor:pointer; text-align:center; }
+.element-card svg { width:3.75rem; height:3.3rem; }
+.sample-form .element-card input { position:absolute; top:.32rem; left:.38rem; width:1rem; height:1rem; accent-color:#187450; }
+.element-card:has(:checked) { border:2px solid #187450; background:#dceddf; }
+.element-card:focus-within { outline:2px solid #187450; outline-offset:2px; }
+.concept-preview { background:#e5f1e9; border-left:4px solid #187450; padding:.75rem 1rem; border-radius:.4rem; }
+.concept-preview p { margin:.3rem 0 0; }
+.concrete-row-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.55rem; }
+.concrete-row-actions form { margin:0; }
+button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9b6af; }
+.concrete-edit { padding:.4rem .65rem; background:#e5f1e9; border-radius:.5rem; }
+#identificacion-elemento { background:#eaf5ef; color:#174b38; font-weight:750; }
+ .photo-card { min-width:0; margin:0; padding:0 .95rem .95rem; background:#fff; border:1px solid #d4e3dd; border-radius:.85rem; }
+.photo-card legend { color:#193a2e; padding:0 .35rem; font-weight:800; font-size:1rem; }
+.sample-form .photo-zone { position:relative; display:grid; place-items:center; min-height:12.4rem; margin:.25rem 0 .72rem; padding:1rem; border:2px dashed #a5bab0; border-radius:.75rem; background:#f3f7f5; cursor:pointer; text-align:center; overflow:hidden; }
+.photo-zone:hover,.photo-zone:focus-within { border-color:#187450; background:#eaf5ef; }
+.photo-zone:focus-within { outline:2px solid #187450; outline-offset:2px; }
+.photo-placeholder { display:grid; justify-items:center; gap:.3rem; color:#36554a; }
+.photo-placeholder svg { width:2.4rem; height:2.4rem; margin-bottom:.2rem; color:#267158; }
+.photo-placeholder small { color:#53695f; font-weight:400; font-size:.86rem; }
+.sample-form .photo-zone input,.sample-form .photo-camera input { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
+.photo-actions { display:flex; flex-wrap:wrap; gap:.55rem; }
+.sample-form .photo-actions label { display:inline-flex; align-items:center; position:relative; padding:.55rem .85rem; border-radius:.55rem; background:#fff; color:#17513b; border:1px solid #9ebfaf; cursor:pointer; }
+.sample-form .photo-actions .photo-camera { background:#176444; color:#fff; border-color:#176444; }
+.photo-actions label:focus-within { outline:2px solid #187450; outline-offset:2px; }
+.photo-actions .photo-remove { background:#fff; color:#74291e; border:1px solid #dbb5ae; }
+.photo-status { margin:.65rem 0 0; font-size:.85rem; color:#496357; }
+.photo-card .photo-zone .evidence { max-height:17rem; max-width:100%; margin:0; object-fit:contain; }
+
+.concrete-start { margin:1rem 0 1.5rem; }
+.concrete-start .concrete-primary { display:block; min-height:3.25rem; padding:.85rem 1.2rem; }
+.concrete-choice { display:flex; flex-wrap:wrap; gap:.65rem; min-width:0; padding:.85rem; border:1px solid var(--line); border-radius:.65rem; background:#eaf5ef; }
+.concrete-choice legend { padding:0 .3rem; font-weight:750; }
+.sample-form .concrete-choice label { display:flex; align-items:center; gap:.45rem; padding:.45rem .8rem; background:white; border:1px solid #b7d6c6; border-radius:.55rem; cursor:pointer; }
+.sample-form .concrete-choice input { width:1rem; height:1rem; accent-color:#187450; }
+.concrete-choice label:has(:checked) { outline:2px solid #187450; }
+.concrete-primary { background:#187450; color:white; padding:.7rem 1rem; border-radius:.65rem; font-weight:750; text-decoration:none; }
+.sample-form .sample-switch { display:flex; align-items:center; gap:.6rem; padding:.75rem; border:1px solid var(--line); border-radius:.6rem; background:#eaf5ef; }
+.sample-switch input { width:1.2rem; height:1.2rem; accent-color:#187450; }
+#fecha-fundida { padding:.5rem; border:1px solid #93b1a1; border-radius:.45rem; }
+@media screen {
+  :root {
+    --ink:#17332d; --accent:#187353; --line:#d7e5df;
+    --surface:#fff; --canvas:#edf4f0; --muted:#48635a; --gold:#d6ac55;
+  }
+  body { background:var(--canvas); color:var(--ink); }
+  .app-screen { min-height:100vh; }
+  .app-screen > header { background:#112e28; border-bottom:2px solid var(--gold); padding:.78rem max(1rem,calc((100vw - 88rem)/2)); }
+  .site-brand { display:inline-flex; gap:.85rem; align-items:center; font-size:1.18rem; }
+  .site-logo { width:3.15rem; height:3.15rem; border:2px solid #d9eadf; border-radius:.7rem; }
+  .app-screen > main { width:100%; max-width:76rem; margin:0 auto; padding:1.25rem clamp(1rem,3vw,2.5rem) 3.5rem; min-width:0; }
+  .app-nav { background:#fff; top:0; box-shadow:0 8px 24px #0c33250b; }
+  .app-nav .nav-links { width:100%; max-width:none; padding:.6rem .8rem; gap:.4rem; }
+  .app-nav .nav-links a { min-height:2.65rem; display:flex; align-items:center; justify-content:center; white-space:nowrap; border:1px solid transparent; }
+  .app-nav .nav-links a:hover { border-color:var(--line); color:#14533e; }
+  .app-nav .nav-links a[aria-current] { background:#dff0e7; color:#114e3a; border-color:#b9dbc9; box-shadow:none; }
+  .page-heading {
+    display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:1rem;
+    border:1px solid var(--line); background:var(--surface); border-radius:1.12rem;
+    padding:clamp(1rem,2.8vw,1.8rem); margin-bottom:1.25rem;
+  }
+  .page-heading h1 { font-size:clamp(1.62rem,3vw,2.6rem); margin:0; color:var(--ink); line-height:1.14; letter-spacing:-.045em; }
+  .dashboard-screen .page-heading {
+    background:radial-gradient(ellipse at 86% 30%,#27594a,transparent 62%),linear-gradient(125deg,#112e28,#1a4938);
+    border:0; border-bottom:4px solid var(--gold); padding:clamp(1.5rem,4vw,3rem);
+    box-shadow:0 10px 30px #0f3b2926;
+  }
+  .dashboard-screen .page-heading h1 { color:#fff; font-size:clamp(2rem,4vw,3.4rem); }
+  .page-heading .account { display:flex; justify-content:flex-end; gap:.65rem; margin:0; padding:0; border:0; background:transparent; }
+  .account .account-identity { display:flex; flex-direction:column; gap:.1rem; font-weight:700; line-height:1.2; overflow-wrap:anywhere; }
+  .account .account-identity small { color:var(--muted); font-weight:500; font-size:.79rem; }
+  .dashboard-screen .account-identity { color:white; }
+  .dashboard-screen .account-identity small { color:#cce8db; }
+  .page-heading .account button { white-space:nowrap; min-height:2.55rem; border-radius:.6rem; }
+  .dashboard-grid,.equipment-grid { gap:clamp(.8rem,2vw,1.2rem); }
+  .interactive-card { padding:1rem; gap:.85rem; border-radius:1rem; box-shadow:0 8px 21px #193f3210; overflow:hidden; }
+  .interactive-card .card-art { height:9.2rem; border:0; border-radius:.8rem; }
+  .interactive-card .card-art .equipment-icon { max-width:16rem; max-height:8.7rem; }
+  .interactive-card .card-copy { padding:.1rem .25rem; }
+  .interactive-card strong { font-size:clamp(1.3rem,2.6vw,1.7rem); }
+  .interactive-card .card-action {
+    padding:.7rem .82rem; border:0; border-radius:.65rem;
+    color:var(--card-accent); background:var(--card-tint);
+  }
+  .interactive-card:hover .card-action { background:var(--card-accent); color:#fff; }
+  .interactive-card[data-alert="true"] { border-color:#cf9790; }
+  .interactive-card[data-alert="true"] .card-action { background:#fbeae8; color:#8b2f25; }
+  .module:not(#informe) { background:var(--surface); padding:clamp(1rem,2.7vw,1.6rem); border-radius:1rem; box-shadow:0 6px 20px #16392c0a; }
+  .module.equipment-alert:not(#informe) { background:#fff1ef; border-color:#ba4033; }
+  .module h2 { font-size:clamp(1.18rem,2.4vw,1.5rem); letter-spacing:-.025em; }
+  .module .sample-form,.module .check-form { gap:1.05rem; }
+  .module .sample-group,.module .element-picker,.module .check-point { background:#f8fbf9; border-color:#cbded4; }
+  .sample-form input:not([type=radio]):not([type=checkbox]):not([type=file]),
+  .sample-form select,.sample-form textarea,.check-form select,.check-form textarea,.check-form input:not([type=hidden]) {
+    min-height:2.8rem; border-color:#b2c8be; border-radius:.62rem; background:#fff; color:var(--ink);
+  }
+  .sample-form :is(input,select,textarea):focus-visible,.check-form :is(input,select,textarea):focus-visible {
+    outline:2px solid #187353; outline-offset:2px;
+  }
+  .sample-form input[readonly] { background:#eef6f1 !important; }
+  .photo-card { border-color:#c3d9ce; border-radius:.95rem; }
+  .sample-form .photo-zone { background:#edf5f0; border-color:#9db9aa; }
+  .table-wrap { border:1px solid var(--line); border-radius:.75rem; }
+  .table-wrap thead th { background:#e7f2ec; color:#183f30; }
+  .table-wrap tbody tr:nth-child(even) { background:#f7fbf8; }
+  .table-wrap tbody tr:hover { background:#eef6f1; }
+  .report-actions button,.concrete-primary,.login-submit { border-radius:.65rem; font-weight:750; }
+  .login-screen { background:radial-gradient(ellipse at 18% 18%,#347763 0,transparent 45%),linear-gradient(140deg,#102d26,#164435 65%,#2c5948); }
+  .login-screen main { width:min(100%,30rem); }
+  .login-shell { border:0; border-top:4px solid var(--gold); border-radius:1.3rem; box-shadow:0 25px 65px #00180f66; }
+  .login-brand { gap:.9rem; padding:0 0 .8rem; border-bottom:1px solid var(--line); font-size:1.15rem; }
+  .login-shell .login-submit { min-height:3rem; }
+  @media (min-width:64rem) {
+    .app-screen { display:grid; grid-template-columns:minmax(11rem,13.5rem) minmax(0,1fr); grid-template-rows:auto 1fr; }
+    .app-screen > header { grid-column:1 / -1; }
+    .app-screen > .app-nav { grid-column:1; grid-row:2; align-self:start; border-right:1px solid var(--line); border-bottom:0; min-height:100vh; padding:1.15rem .75rem; }
+    .app-nav .nav-links { flex-direction:column; padding:0; }
+    .app-nav .nav-links a { justify-content:flex-start; padding-left:1rem; }
+    .app-screen > main { grid-column:2; grid-row:2; }
+  }
+  .domat-table table { min-width:39rem; border-collapse:collapse; }
+  .domat-table :is(th,td) { border:1px solid #c9d9d1; padding:.45rem; }
+  .domat-table :is(th,td):is(:nth-child(1),:nth-child(3),:nth-child(4),:nth-child(5)) { text-align:center; white-space:nowrap; }
+  .domat-table tbody th { width:36%; text-align:left; font-weight:650; }
+  .domat-table td:last-child { min-width:9rem; }
+  .check-form .domat-table input[type=radio] { width:1.15rem; height:1.15rem; min-height:0; accent-color:#187450; }
+  .check-form .domat-table textarea { min-height:2.05rem; }
+  .check-form .domat-table .domat-pending { display:flex; flex-direction:row; align-items:center; font-size:.75rem; font-weight:500; margin-top:.25rem; }
+  @media (max-width:42rem) {
+    .app-nav .nav-links { flex-wrap:nowrap; overflow-x:auto; padding:.38rem .55rem; }
+    .app-nav .nav-links a { padding:.4rem .6rem; }
+    .page-heading .account { justify-content:space-between; width:100%; }
+    .interactive-card .card-art { height:7.3rem; }
+    .interactive-card .card-art .equipment-icon { max-height:7rem; }
+    .module .table-wrap { max-width:100%; }
+  }
+  @media (prefers-reduced-motion:reduce) { .interactive-card,.interactive-card .card-art > * { transition:none; } }
+}
+@media print {
+  body:has(#informe) .page-heading { display:none; }
+}
+
+.work-shortcuts a { display:inline-block; padding:.55rem .8rem; border-radius:.65rem; background:#e2f1e8; color:#184b36; font-weight:750; text-decoration:none; }
+.work-gantt-wrap { overflow:auto; margin-top:.85rem; }
+.work-gantt { min-width:660px; }
+.gantt-row { display:grid; grid-template-columns:12rem minmax(0,1fr); align-items:center; gap:1.3rem; padding:.5rem 2.6rem .5rem .3rem; border-bottom:1px solid var(--line); }
+.gantt-row small { display:block; color:#446055; }
+.gantt-axis,.gantt-track { position:relative; }
+.gantt-axis { height:1.3rem; }
+.gantt-axis span { position:absolute; font-size:.73rem; transform:translateX(-50%); white-space:nowrap; }
+.gantt-track { height:2rem; border-radius:.25rem; background:repeating-linear-gradient(90deg,#f0f7f2 0,#f0f7f2 calc(25% - 1px),#b9d3c4 25%); }
+.gantt-bar { position:absolute; min-width:3px; height:.45rem; border-radius:.3rem; }
+.gantt-bar.planned { top:.35rem; background:#286e56; }
+.gantt-bar.actual { top:1.15rem; background:#b87725; }
+.gantt-legend { display:flex; flex-wrap:wrap; gap:.8rem; font-size:.87rem; }
+.gantt-legend span:before { content:""; display:inline-block; width:.72rem; height:.72rem; border-radius:.15rem; margin-right:.35rem; }
+.gantt-legend .planned:before { background:#286e56; }
+.gantt-legend .actual:before { background:#b87725; }
+.sample-form .work-check { display:flex; align-items:center; gap:.55rem; margin:.45rem 0; }
+.sample-form .work-check input { width:1rem; min-height:1rem; accent-color:#187450; }
+.work-list { padding-left:1.25rem; }
+.work-list li { padding:.2rem 0; }
+"""
+
+
+MODULE_ART = {
+    "concreto": '<path fill="#2a8060" d="M31 65 44 32h30l13 33z"/><path fill="#174f3e" d="M26 65h65v8H26zM45 26h27v7H45z"/><path fill="#d89a3d" d="m102 70 18-49 5 2-18 49z"/><path fill="#66ae87" d="M92 72h39v5H92z"/>',
+    "equipos": '<path fill="#386e9e" d="M24 66h10l8-29h39l13 27h16l13 10H25z"/><path fill="#acd5eb" d="m47 43-5 19h38l-8-19z"/><path fill="#e2a64b" d="m75 62 43 4 23-13-9 24h-26z"/><circle fill="#243f53" cx="46" cy="73" r="12"/><circle fill="#243f53" cx="84" cy="73" r="12"/>',
+    "obra": '<path fill="#b96d3c" d="M26 74h104v8H26zM40 38h54v36H40z"/><path fill="#dba458" d="M90 24h27v50H90zM38 33h57v7H38z"/><path fill="#fff0ce" d="M48 47h12v10H48zm19 0h12v10H67zm-19 15h12v10H48zm19 0h12v10H67zm30-30h12v9H97zm0 15h12v9H97zm0 15h12v9H97z"/><path fill="#844828" d="M101 15h5v13h-5z"/>',
+}
+
+
+def module_art(key):
+    return '<svg class="equipment-icon" viewBox="0 0 160 88" aria-hidden="true" focusable="false">' + MODULE_ART[key] + '</svg>'
+
+
+def app_navigation(username, token, path):
+    destinations = [("/", "Inicio")]
+    destinations.extend(
+        (route, label) for route, (label, _) in MODULES.items()
+        if route in MODULE_ACCESS[role_of(username)]
+    )
+    if username == ADMIN_USERNAME:
+        destinations.append(("/usuarios", "Usuarios"))
+    links = []
+    for route, label in destinations:
+        marker = ' aria-current="page"' if path == route else (
+            ' aria-current="location"' if route != "/" and path.startswith(route + "/") else ""
+        )
+        links.append(f'<a href="{route}"{marker}>{label}</a>')
+    return f"""
+<nav class="app-nav" aria-label="Navegación principal"><div class="nav-links">{''.join(links)}</div></nav>
+""", f"""
+<div class="account">
+<span class="account-identity">{escape(username)}<small>{ROLES[role_of(username)]}</small></span>
+<form method="post" action="/salir">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<button type="submit">Cerrar sesión</button>
+</form>
+</div>
+"""
+
+
+CR_LOGO_BASE64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAgMDAwMDBAcFBAQEBAkGBwUHCgkLCwoJCgoMDREODAwQDAoKDhQPEBESExMTCw4UFhQSFhESExL/2wBDAQMDAwQEBAgFBQgSDAoMEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhL/wAARCAHgAeADASIAAhEBAxEB/8QAHgABAAEEAwEBAAAAAAAAAAAAAAkBBgcIAgUKBAP/xABqEAABAwMCBAMDBQcKDBELBQEBAAIDBAUGBxEIEiExCRNBIlFhFBUycYEjQlJicpGhFhczQ4KSlLGztBgZJCY2VmOToqPB0iU4RFNVV2RlZnN0dXaDssPTKEZUhZWkwtHh8PE1N0WGteT/xAAbAQEAAgMBAQAAAAAAAAAAAAAAAwQCBQYBB//EAD4RAAICAgAEAgYHBgYDAAMAAAABAgMEEQUSITFBUQYTImFxoRUyM0JSscEHFGKB0fAjJJHC4fElNHIWorL/2gAMAwEAAhEDEQA/AJUEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBVHdUQdEAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAFUd1REAREQBERAEREAREQBERAEREAREQBERAERO3dAEXU5Jltkw63OuGW3e2WWgZ9KquNWymiH7p5AWvOa+I/oNhjnxx5dJkNRGSDFYbfLVj7JNmxn98pa6bLPqRbMJ2wh9Z6NnEWgOQeMDg1JI4YxgeW3NgPsvrKmmowfsDpCFZ1b4xs7n/AOhmlcIj3/1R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LaeioadsEMIJJIaxoAHUk9B3JXYom3rQ0giIvD0IiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiAIiIAiIgCIiA//9k="
+CR_LOGO_SIZE = (480, 480)
+
+
+def cr_logo(css_class):
+    return (
+        f'<img class="{css_class}" src="data:image/jpeg;base64,{CR_LOGO_BASE64}" '
+        'alt="Cristhian Reyes, Ingeniero Civil">'
+    )
+
+
+def page(title, content, navigation="", account="", login=False):
+    brand = cr_logo("site-logo") + "<span>Gestión de Obra</span>"
+    header = f'<header><a class="site-brand" href="/">{brand}</a></header>'
+    heading = f"<h1>{title}</h1>"
+    body_class = "login-screen" if login else "app-screen dashboard-screen" if title == "Panel de trabajo" else "app-screen"
+    if login:
+        header = ""
+        panel = f'<div class="login-shell"><div class="login-brand">{brand}</div>{heading}{content}</div>'
+    else:
+        panel = f'<div class="page-heading">{heading}{account}</div>{content}'
+    return f"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} | Gestión de Obra</title>
+<style>{STYLE}</style>
+</head>
+<body class="{body_class}">
+{header}{navigation}
+<main>{panel}</main>
+</body>
+</html>"""
+
+
+SAMPLES_DB = Path(__file__).with_name("asentamientos.sqlite3")
+PHOTO_PREFIX = "data:image/jpeg;base64,"
+
+
+SAMPLE_GROUPS = (
+    ("Identificación y trazabilidad", (
+        ("obra", "Obra o proyecto"),
+        ("eje_alfabetico", "Eje alfabético"),
+        ("eje_numerico", "Eje numérico"),
+        ("codigo_muestra", "Código de muestra"),
+        ("proveedor", "Identificación de la planta en obra"),
+        ("vehiculo_descarga", "Vehículo de descarga"),
+        ("lote", "Lote o bache"),
+    )),
+    ("Producción en obra", (
+        ("mezcla", "Diseño de mezcla"),
+        ("volumen", "Volumen del bache o vaciado (m³)"),
+    )),
+    ("Muestreo y ensayo", (
+        ("punto_muestreo", "Punto de toma de la muestra"),
+        ("hora_muestreo", "Hora de muestreo"),
+        ("clima", "Condición climática"),
+        ("objetivo", "Valor especificado"),
+        ("tolerancia", "Tolerancia especificada"),
+        ("forma", "Forma observada del asentamiento"),
+    )),
+    ("Moldeo en camisas y seguimiento", (
+        ("cantidad_muestras", "Cantidad de muestras"),
+        ("especimenes", "Códigos de las muestras"),
+        ("dictamen", "Concepto del responsable sobre el asentamiento"),
+        ("acciones", "Acciones, novedades y seguimiento"),
+    )),
+)
+DISCHARGE_VEHICLES = ("Bache", "Bomba", "Autobomba", "Mixer")
+LONG_SAMPLE_FIELDS = {"dictamen", "acciones", "especimenes"}
+OTHER_TEST_FIELDS = (
+    ("contenido_aire", "Contenido de aire (%)"),
+    ("temperatura_concreto", "Temperatura del concreto (°C)"),
+    ("temperatura_ambiente", "Temperatura ambiente (°C)"),
+    ("otros_resultados", "Otros ensayos y resultados"),
+)
+
+
+def additional_test_results(metadata):
+    return [(label, metadata[key]) for key, label in OTHER_TEST_FIELDS if metadata.get(key)]
+
+
+
+DESIGNATIONS = ("Jefe del Área", "Laboratorista", "Responsable del laboratorio", "Jefe de planta")
+NORMS = {
+    "NTC 396": "Determinación del asentamiento del concreto.",
+    "NTC 550": "Elaboración y curado de especímenes de concreto en obra.",
+    "NTC 3357": "Determinación de la temperatura del concreto fresco.",
+    "NTC 1032": "Contenido de aire del concreto fresco por el método de presión.",
+}
+AXES_ALPHA = tuple(f"Eje {chr(i)}-{chr(i + 1)}" for i in range(65, 90))
+AXES_NUMBER = tuple(f"Eje {i}-{i + 1}" for i in range(1, 100))
+COMMON_SAMPLE = {"eje_alfabetico", "eje_numerico", "mezcla", "objetivo", "tolerancia"}
+
+
+def assignment(username):
+    with connect(SAMPLES_DB) as db:
+        row = db.execute("SELECT designation FROM concrete_assignments WHERE username = ?", (username,)).fetchone()
+    return row[0] if row else DESIGNATIONS[0 if username in (ADMIN_USERNAME, LEGACY_ADMIN) else 1]
+
+
+def mix_resistance(name):
+    with connect(SAMPLES_DB) as db:
+        row = db.execute("SELECT resistance FROM concrete_designs WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else ""
+
+
+def concrete_admin_update(accounts, form):
+    def value(key):
+        return form.get(key, [""])[0].strip()
+
+    action = value("accion")
+    if action == "diseno":
+        name, strength = value("nombre_diseno"), value("resistencia_diseno")
+        if not 1 <= len(name) <= 100 or len(strength) > 60:
+            raise ValueError("Escribe un nombre de diseño y una resistencia válida si aplica.")
+        try:
+            with connect(SAMPLES_DB) as db:
+                db.execute("INSERT INTO concrete_designs(name, resistance) VALUES (?, ?)", (name, strength))
+        except IntegrityError:
+            raise ValueError("Ya existe un diseño con ese nombre.") from None
+    elif action == "cargo":
+        username, designation = value("usuario_cargo"), value("cargo_registro")
+        if username not in accounts.usernames() or designation not in DESIGNATIONS:
+            raise ValueError("Selecciona una cuenta y un cargo del listado.")
+        with connect(SAMPLES_DB) as db:
+            db.execute("INSERT OR REPLACE INTO concrete_assignments VALUES (?, ?)", (username, designation))
+    else:
+        raise ValueError("Acción inválida.")
+
+
+def mix_names():
+    with connect(SAMPLES_DB) as db:
+        return [row[0] for row in db.execute("SELECT name FROM concrete_designs ORDER BY name COLLATE NOCASE")]
+
+
+def select_options(name, options, selected="", blank="Seleccionar"):
+    items = "".join(
+        f'<option value="{escape(value, quote=True)}"{" selected" if value == selected else ""}>{escape(label)}</option>'
+        for value, label in options
+    )
+    return f'<select name="{name}"><option value="">{escape(blank)}</option>{items}</select>'
+
+
+CONCRETE_TYPES = {
+    "plastico": ("Plástico", "slump"),
+    "convencional": ("Convencional", "slump"),
+    "outinord": ("Outinord", "slump"),
+    "grouting": ("Grouting", "slump"),
+    "pobre": ("Pobre o de limpieza", "slump"),
+    "estructural": ("Estructural", "slump"),
+    "no_estructural": ("No estructural", "slump"),
+    "bombeable": ("Bombeable", "slump"),
+    "vaciado_directo": ("De vaciado directo", "slump"),
+    "fluido": ("Fluido medido por slump", "slump"),
+    "alta_resistencia": ("De alta resistencia", "slump"),
+    "alto_desempeno": ("De alto desempeño", "slump"),
+    "resistencia_temprana": ("De resistencia temprana", "slump"),
+    "bajo_calor": ("De bajo calor de hidratación", "slump"),
+    "masivo": ("Masivo", "slump"),
+    "pavimento": ("Para pavimento", "slump"),
+    "prefabricado": ("Para prefabricados", "slump"),
+    "fibras": ("Reforzado con fibras", "slump"),
+    "aire_incorporado": ("Con aire incorporado", "slump"),
+    "ligero": ("Liviano medido por slump", "slump"),
+    "pesado": ("Pesado", "slump"),
+    "agregado_reciclado": ("Con agregado reciclado", "slump"),
+    "proyectado_humedo": ("Proyectado por vía húmeda", "slump"),
+    "tremie_slump": ("Para colocación tremie medido por slump", "slump"),
+    "decorativo": ("Decorativo o pigmentado", "slump"),
+    "baja_permeabilidad": ("De baja permeabilidad", "slump"),
+    "otro_slump": ("Otro concreto por slump", "slump"),
+    "autonivelante": ("Autonivelante", "expansion"),
+    "autocompactante": ("Autocompactante", "expansion"),
+    "fibras_autocompactante": ("Autocompactante con fibras", "expansion"),
+    "ligero_autocompactante": ("Autocompactante liviano", "expansion"),
+    "alta_resistencia_autocompactante": ("Autocompactante de alta resistencia", "expansion"),
+    "tremie_expansion": ("Para colocación tremie medido por expansión", "expansion"),
+    "otro_expansion": ("Otro concreto por expansión", "expansion"),
+}
+MEASUREMENT_SETTINGS = {
+    "slump": ("Asentamiento", "in", "1", tuple(str(Decimal(i) / 4) for i in range(49))),
+    "expansion": ("Expansión", "cm", "5", tuple(str(i) for i in range(30, 81))),
+}
+
+
+def measurement_option(value, unit):
+    if unit == "cm":
+        return f"{value} cm"
+    amount = Decimal(value)
+    whole = int(amount)
+    fraction = {Decimal("0.25"): "1/4", Decimal("0.5"): "1/2", Decimal("0.75"): "3/4"}
+    rest = amount - whole
+    if not rest:
+        return f'{whole}"'
+    if rest not in fraction:
+        return f"{value} in (valor anterior)"
+    return f'{whole}" {fraction[rest]}' if whole else f'{fraction[rest]}"'
+
+
+def measurement_choices(presets, value=""):
+    if not value or value in presets or not fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,4})?", value):
+        return presets
+    return tuple(sorted((*presets, value), key=Decimal))
+
+
+def measurement_method(metadata):
+    return metadata.get("metodo_medicion", "slump")
+
+
+def measurement_settings(metadata):
+    return MEASUREMENT_SETTINGS[measurement_method(metadata)]
+
+
+def measurement_value(reading, metadata):
+    amount = Decimal(reading)
+    if not metadata.get("unidad_asentamiento"):
+        return amount / Decimal("2.54")
+    return amount
+
+
+def measurement_label(reading, metadata):
+    value = measurement_value(reading, metadata)
+    label = format(value, "f") if metadata.get("unidad_asentamiento") else f"{value:.2f}"
+    return label.rstrip("0").rstrip(".") if "." in label else label
+
+
+def sample_field_label(key, metadata):
+    value = metadata[key]
+    if key in ("objetivo", "tolerancia") and not metadata.get("unidad_asentamiento"):
+        try:
+            return measurement_label(value, metadata)
+        except InvalidOperation:
+            return f"{value} (dato histórico sin conversión)"
+    return value
+
+
+def record_designation(metadata, username):
+    return metadata.get("cargo_registro") or assignment(username)
+
+
+def norm_summary(metadata):
+    norms = metadata.get("normas")
+    if norms is None:
+        return metadata.get("referencia", "")
+    return " | ".join(f"{code} · {NORMS.get(code, 'Referencia histórica consignada.')}" for code in norms)
+
+
+CONCRETE_ELEMENTS = {
+    "viga": ("Viga", "M12 30h50v13H12zm7-3h36v3H19z"),
+    "columna": ("Columna", "M26 8h20v43H26zm-7 43h34v5H19z"),
+    "placa": ("Placa o losa", "M6 38l31-20 29 12-33 21zM6 40l27 13 33-21v5L33 58 6 45z"),
+    "zapata": ("Zapata", "M27 11h18v21H27zM20 32h32l12 15H8zm-12 17h56v7H8z"),
+    "muro": ("Muro", "M12 18l42-8v45l-42 8zM56 11l7 5v43l-7-4z"),
+    "pilote": ("Pilote", "M27 15h18v32l-9 12-9-12zm0-4c0-5 18-5 18 0s-18 5-18 0z"),
+    "escalera": ("Escalera", "M8 49h13V37h14V26h14V15h15v15L27 57H8z"),
+    "otro": ("Otro", "M13 20h46v34H13zm5-6h36v4H18z"),
+}
+
+
+def element_identification(element, metadata):
+    axes = (metadata.get("eje_alfabetico"), metadata.get("eje_numerico"))
+    return " · ".join(part for part in (element, *axes) if part)
+
+
+def concrete_element_picker(values):
+    selected = values.get("tipo_elemento", [""])[0]
+    cards = []
+    for key, (label, shape) in CONCRETE_ELEMENTS.items():
+        checked = " checked" if key == selected else ""
+        cards.append(
+            f'<label class="element-card"><input type="radio" name="tipo_elemento" value="{key}" data-element-label="{escape(label, quote=True)}"{checked}>'
+            f'<svg viewBox="0 0 72 66" fill="currentColor" aria-hidden="true"><path d="{shape}"/></svg>'
+            f'<span>{label}</span></label>'
+        )
+    return '<fieldset class="wide element-picker"><legend>Tipo de elemento</legend><div class="element-grid">' + "".join(cards) + "</div></fieldset>"
+
+
+def concrete_comparison(reading, metadata):
+    try:
+        target = measurement_value(metadata.get("objetivo") or "", metadata)
+        tolerance = measurement_value(metadata.get("tolerancia") or "", metadata)
+    except InvalidOperation:
+        return "Sin criterio comparable"
+    if not target.is_finite() or not tolerance.is_finite() or target < 0 or tolerance < 0:
+        return "Sin criterio comparable"
+    return "Dentro del intervalo" if max(Decimal(0), target - tolerance) <= measurement_value(reading, metadata) <= target + tolerance else "Fuera del intervalo"
+
+
+CONCEPT_OBSERVATIONS = {
+    "uniforme": "Se observó un asentamiento uniforme.",
+    "lateral": "Se observó desplazamiento lateral durante la prueba.",
+    "colapso": "Se observó colapso de la muestra durante la prueba.",
+    "segregacion": "Se observó separación visible de los componentes de la mezcla.",
+    "exudacion": "Se registró agua libre en la superficie de la muestra.",
+    "extension_regular": "La expansión observada fue uniforme alrededor del centro de la muestra.",
+    "extension_irregular": "Se observó una expansión asimétrica de la muestra.",
+    "mezcla_seca": "Durante la observación de campo se registró una consistencia visual rígida.",
+    "mezcla_fluida": "Durante la observación de campo se registró una consistencia visual fluida.",
+}
+CONCEPT_ACTIONS = {
+    "revisar": "Se recomienda revisar el resultado con el responsable de obra.",
+    "repetir": "Se propone repetir el ensayo conforme al procedimiento aplicable.",
+    "seguir": "Se propone dar seguimiento a la siguiente descarga.",
+    "completar": "Se propone completar el objetivo o la tolerancia faltantes.",
+    "documentar": "Se propone documentar la decisión de obra para este registro.",
+}
+
+
+# Field labels describe what the operator saw; the report renders the corresponding technical terminology.
+FIELD_CONTROL = {
+    "estado_descarga": ("¿En qué momento se tomó la lectura?", {
+        "inicio": ("Al empezar la descarga", "La lectura se realizó al inicio de la descarga."),
+        "durante": ("Mientras descargaban", "La lectura se realizó durante la descarga."),
+        "final": ("Al terminar la descarga", "La lectura se realizó al final de la descarga."),
+        "sin_dato": ("No se anotó", "El momento de la descarga no quedó documentado."),
+    }),
+    "aspecto_borde": ("¿Cómo se veía el borde o el contorno?", {
+        "regular": ("Parejo", "El contorno de la muestra presentó una geometría regular."),
+        "irregular": ("Disparejo", "El contorno de la muestra presentó irregularidades visibles."),
+        "desprende": ("Se desprendieron partes", "Se observaron desprendimientos en el contorno de la muestra."),
+        "sin_dato": ("No lo revisé", "La condición del contorno no fue evaluada."),
+    }),
+    "incidencia_ensayo": ("¿Pasó algo durante la prueba?", {
+        "ninguna": ("Sin interrupciones", "Durante el ensayo no se consignaron interrupciones."),
+        "espera": ("Hubo espera antes de medir", "Se registró un tiempo de espera previo a la lectura; su duración no se deduce del registro."),
+        "interrupcion": ("Se interrumpió la prueba", "Se registró una interrupción durante la ejecución del ensayo."),
+        "repeticion": ("Se hizo otra lectura", "El operador dejó constancia de una lectura repetida en campo."),
+        "sin_dato": ("No se anotó", "Las incidencias del ensayo no quedaron documentadas."),
+    }),
+}
+
+
+def field_control_phrases(metadata):
+    return [
+        choices[metadata[key]][1] for key, (_, choices) in FIELD_CONTROL.items()
+        if metadata.get(key) in choices
+    ]
+
+
+def field_control_inputs(values):
+    return "".join(
+        f'<label>{prompt}{select_options(key, ((code, option[0]) for code, option in choices.items()), values.get(key, [""])[0], "Seleccionar si aplica")}</label>'
+        for key, (prompt, choices) in FIELD_CONTROL.items()
+    )
+
+
+def technical_appearance(metadata):
+    flow = {
+        "Baja": "El operador clasificó la fluidez observada como baja.",
+        "Media": "El operador clasificó la fluidez observada como media.",
+        "Alta": "El operador clasificó la fluidez observada como alta.",
+    }.get(metadata.get("fluidez_observada"), "")
+    appearance = {
+        "Homogéneo": "En la inspección visual se registró un aspecto homogéneo.",
+        "Con segregación visible": "En la inspección visual se registró segregación visible de la mezcla.",
+        "Con exudación visible": "En la inspección visual se registró exudación visible en la superficie.",
+    }.get(metadata.get("aspecto_observado"), "")
+    return " ".join(filter(None, (flow, appearance)))
+
+
+def guided_concept(metadata):
+    return " ".join(filter(None, (
+        CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
+        metadata.get("concepto_nota", "").strip(),
+        CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), ""),
+    )))
+
+
+OBSERVATION_LABELS = {
+    "uniforme": "La mezcla bajó de forma pareja",
+    "lateral": "La mezcla se desplazó hacia un lado",
+    "colapso": "La muestra se derrumbó",
+    "segregacion": "Se separó la piedra de la pasta",
+    "exudacion": "Se vio agua en la superficie",
+    "extension_regular": "La mezcla se abrió parejo hacia los lados",
+    "extension_irregular": "La mezcla se abrió más hacia un lado",
+    "mezcla_seca": "La mezcla se veía bastante firme",
+    "mezcla_fluida": "La mezcla se veía muy suelta",
+}
+ACTION_LABELS = {
+    "revisar": "Consultar al responsable de obra",
+    "repetir": "Proponer repetir la prueba",
+    "seguir": "Revisar la próxima descarga",
+    "completar": "Confirmar el valor pedido o la tolerancia",
+    "documentar": "Registrar la decisión de obra",
+}
+FIELD_CHOICES = {
+    "vehiculo_descarga": DISCHARGE_VEHICLES,
+    "punto_muestreo": ("Salida de planta", "Punto de descarga", "Antes de bombeo", "Después de bombeo", "Sitio de colocación", "Otro punto"),
+    "clima": ("Soleado", "Parcialmente nublado", "Nublado", "Lluvia ligera", "Lluvia fuerte", "Otra condición"),
+    "forma": ("Cónica", "Desplazamiento lateral", "Colapso", "Extensión uniforme", "Extensión irregular", "Sin verificar"),
+}
+FIELD_NOTES = {
+    "normal": "Sin novedades observadas durante la prueba.",
+    "interrumpida": "Se registró una interrupción durante la prueba.",
+    "espera": "Se registró espera antes de iniciar la prueba.",
+    "muestra_moldeada": "Las muestras moldeadas quedaron identificadas.",
+    "requiere_revision": "Se reportó una novedad para revisión del responsable.",
+}
+
+
+def preserved_select(key, choices, value, blank="Seleccionar"):
+    options = [(label, label) for label in choices]
+    if value and value not in choices:
+        options.append((value, value + " (registro anterior)"))
+    return select_options(key, options, value, blank)
+
+
+def concept_builder(values):
+    observation = select_options(
+        "concepto_observacion", OBSERVATION_LABELS.items(),
+        values.get("concepto_observacion", [""])[0], "Seleccionar observación",
+    )
+    action = select_options(
+        "concepto_accion", ACTION_LABELS.items(),
+        values.get("concepto_accion", [""])[0], "Seleccionar seguimiento",
+    )
+    return f"""
+<fieldset class="wide sample-form sample-group concept-builder">
+<legend>Observaciones del ensayo</legend>
+{field_control_inputs(values)}
+<label>¿Qué viste en la prueba?{observation}</label>
+<label>¿Qué se debe hacer después?{action}</label>
+<div class="wide concept-preview"><b>Borrador automático</b>
+<p id="concepto-borrador" class="notes">Selecciona lo que observaste y el siguiente paso.</p></div>
+</fieldset>
+"""
+
+
+def concrete_analysis(reading, metadata):
+    measured = measurement_value(reading, metadata)
+    metric, unit, _, _ = measurement_settings(metadata)
+    measured_text = f"{measurement_label(reading, metadata)} {unit}"
+    design = metadata.get("mezcla")
+    context = f" para el diseño {design}" if design else ""
+    reading_sentence = f"El control de consistencia del concreto fresco{context} registró un valor de {metric.lower()} de {measured_text}."
+    result = concrete_comparison(reading, metadata)
+    if result == "Sin criterio comparable":
+        assessment = "La medición queda documentada para trazabilidad. La evaluación frente al diseño requiere un objetivo y una tolerancia comparables."
+    else:
+        target = measurement_value(metadata["objetivo"], metadata)
+        tolerance = measurement_value(metadata["tolerancia"], metadata)
+        lower, upper = max(Decimal(0), target - tolerance), target + tolerance
+        deviation = measured - target
+        movement = ("coincide con el valor especificado" if not deviation else
+                    f"se sitúa {abs(deviation):.2f} {unit} {'por encima' if deviation > 0 else 'por debajo'} del valor especificado")
+        assessment = (
+            f"La lectura {movement} ({target:.2f} {unit}). "
+            f"Frente al intervalo de control de {lower:.2f} a {upper:.2f} {unit}, "
+            f"la lectura {'se encuentra dentro del criterio consignado' if result == 'Dentro del intervalo' else 'presenta una desviación respecto al criterio consignado'}."
+        )
+    shape = metadata.get("forma", "").strip()
+    shape_note = f"Se registró una forma {shape.lower().rstrip('.')}." if shape else ""
+    follow_up = (
+        "Se recomienda remitir el resultado al responsable de obra para revisión."
+        if result == "Fuera del intervalo" and not metadata.get("concepto_accion") else ""
+    )
+    result_detail = " ".join((reading_sentence, assessment))
+    shape_key = {
+        "Desplazamiento lateral": "lateral", "Colapso": "colapso",
+        "Extensión uniforme": "extension_regular", "Extensión irregular": "extension_irregular",
+    }.get(shape)
+    if (shape_key and shape_key == metadata.get("concepto_observacion")) or shape == "Sin verificar":
+        shape_note = ""
+    observations = " ".join(filter(None, (
+        *field_control_phrases(metadata), shape_note,
+        CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
+    )))
+    action = CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), follow_up)
+    return "\n".join(filter(None, (
+        result_detail,
+        f"Observación de campo. {observations}" if observations else "",
+        f"Seguimiento. {action}" if action else "",
+        metadata.get("concepto_nota", "").strip(),
+        metadata.get("dictamen", "").strip(),
+    )))
+
+
+def sample_extra_fields(values):
+    groups = []
+    for title, fields in SAMPLE_GROUPS:
+        items = []
+        for key, label in fields:
+            if key in COMMON_SAMPLE or key in ("dictamen", "acciones", "cantidad_muestras"):
+                continue
+            raw = values.get(key, [""])[0]
+            value = escape(raw, quote=True)
+            if key == "especimenes":
+                count = values.get("cantidad_muestras", [""])[0]
+                if not count and raw.isdecimal() and 1 <= int(raw) <= 30:
+                    count, raw = raw, ""
+                quantity = select_options("cantidad_muestras", ((str(i), str(i)) for i in range(1, 31)), count)
+                items.append(f'<label>Cantidad de muestras{quantity}</label>')
+                items.append(f'<label>Códigos de las muestras (opcional)<input name="especimenes" maxlength="1000" value="{escape(raw, quote=True)}" placeholder="Ej. C-01, C-02"></label>')
+                continue
+            if key in FIELD_CHOICES:
+                control = preserved_select(key, FIELD_CHOICES[key], raw)
+            elif key == "hora_muestreo":
+                control = f'<input type="time" name="{key}" value="{value}">'
+            else:
+                control = f'<input name="{key}" maxlength="160" value="{value}">'
+            items.append(f'<label>{label}{control}</label>')
+        groups.append(f'<fieldset class="wide sample-form sample-group"><legend>{title}</legend>{"".join(items)}</fieldset>')
+    return "".join(groups)
+
+
+def report_fields(fields):
+    return "<dl>" + "".join(
+        f'<div><dt>{escape(label)}</dt><dd class="notes">{escape(value) if value else "Sin consignar"}</dd></div>'
+        for label, value in fields
+    ) + "</dl>"
+
+
+def init_samples():
+    with connect(SAMPLES_DB) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS samples (
+                id INTEGER PRIMARY KEY,
+                sample_date TEXT NOT NULL, sample_time TEXT NOT NULL,
+                remision TEXT NOT NULL, elemento TEXT NOT NULL,
+                slump TEXT NOT NULL, observaciones TEXT NOT NULL,
+                photo TEXT NOT NULL, username TEXT NOT NULL
+            )
+        """)
+        db.execute("CREATE TABLE IF NOT EXISTS concrete_designs (name TEXT PRIMARY KEY COLLATE NOCASE, resistance TEXT NOT NULL DEFAULT '')")
+        db.execute("CREATE TABLE IF NOT EXISTS concrete_assignments (username TEXT PRIMARY KEY, designation TEXT NOT NULL)")
+        columns = {column[1] for column in db.execute("PRAGMA table_info(samples)")}
+        if "deleted_at" not in columns:
+            db.execute("ALTER TABLE samples ADD COLUMN deleted_at TEXT")
+        if "revision" not in columns:
+            db.execute("ALTER TABLE samples ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        if "metadata" not in columns:
+            db.execute("ALTER TABLE samples ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
+
+
+def can_build_concrete_report(username):
+    return bool(username) and (username == ADMIN_USERNAME or assignment(username) == "Jefe de planta")
+
+
+def load_concrete_edit(identifier):
+    with connect(SAMPLES_DB) as db:
+        row = db.execute("""
+            SELECT sample_date, sample_time, remision, elemento, slump, observaciones, photo, metadata, revision
+            FROM samples WHERE id = ? AND deleted_at IS NULL
+        """, (identifier,)).fetchone()
+    if row is None:
+        return None
+    day, hour, remision, element, reading, notes, photo, raw, revision = row
+    metadata = json.loads(raw)
+    kind = metadata.get("tipo_elemento", "")
+    prefix = CONCRETE_ELEMENTS.get(kind, ("", ""))[0]
+    detail = element
+    if prefix and kind != "otro":
+        if element == prefix:
+            detail = ""
+        elif element.startswith(prefix + " · "):
+            detail = element[len(prefix) + 3:]
+    values = {key: [value] for key, value in metadata.items() if isinstance(value, str)}
+    for key in ("objetivo", "tolerancia"):
+        if metadata.get(key):
+            converted = sample_field_label(key, metadata)
+            values[key] = [converted if fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,4})?", converted) else ""]
+    values.update({
+        "fecha": [day], "hora": [hour], "remisión": [remision], "elemento": [detail],
+        "asentamiento": [measurement_label(reading, metadata)], "observaciones": [notes], "foto": [photo],
+        "hacer_muestra": ["si" if concrete_record_type(metadata) == "Asentamiento y muestra" else "no"],
+        "hacer_otros_ensayos": ["si" if additional_test_results(metadata) or metadata.get("foto_aire") or metadata.get("foto_temperatura") else "no"],
+        "normas": [code for code in metadata.get("normas", []) if code in NORMS],
+        "revision": [str(revision)],
+    })
+    return values
+
+
+FLUIDITY_OPTIONS = ("Baja", "Media", "Alta", "No evaluada")
+ASPECT_OPTIONS = ("Homogéneo", "Con segregación visible", "Con exudación visible", "No evaluado")
+
+
+def checked_photo(data):
+    if data and (not data.startswith(PHOTO_PREFIX) or pdf_jpeg(data) is None):
+        raise ValueError("Selecciona una fotografía JPEG válida.")
+    return data
+
+
+def save_sample(form, user, identifier=None):
+    def field(name, limit, required=True):
+        value = form.get(name, [""])[0].strip()
+        if len(value) > limit or (required and not value):
+            raise ValueError("Revisa el campo " + name + ".")
+        return value
+
+    prior = {}
+    prior_element = ""
+    prior_reading = ""
+    prior_notes = ""
+    if identifier is not None:
+        revision = field("revision", 12)
+        if not revision.isascii() or not revision.isdecimal():
+            raise ValueError("Versión de registro inválida.")
+        with connect(SAMPLES_DB) as db:
+            row = db.execute("SELECT metadata, revision, elemento, slump, observaciones FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
+        if row is None or row[1] != int(revision):
+            raise ValueError("El registro cambió o fue eliminado. Regresa al historial y ábrelo de nuevo.")
+        prior = json.loads(row[0])
+        prior_element = row[2]
+        prior_reading = measurement_label(row[3], prior)
+        prior_notes = row[4]
+    day, hour = field("fecha", 10), field("hora", 5)
+    if not valid_fundida_day(day):
+        raise ValueError("Ingresa una fecha válida para la fundida.")
+    time.fromisoformat(hour)
+    type_key = field("tipo_concreto", 24, False)
+    if type_key and type_key not in CONCRETE_TYPES:
+        raise ValueError("Selecciona un tipo de concreto válido.")
+    method = CONCRETE_TYPES[type_key][1] if type_key else measurement_method(prior)
+    metric, unit, default_tolerance, presets = MEASUREMENT_SETTINGS[method]
+    raw_reading = field("asentamiento", 8).replace(",", ".")
+    if not fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,4})?", raw_reading):
+        raise ValueError(f"Ingresa un valor numérico en {unit} para {metric.lower()}.")
+    reading = Decimal(raw_reading)
+    if not reading.is_finite() or reading < 0:
+        raise ValueError(f"Ingresa un valor en {unit} mayor o igual a cero.")
+    if type_key and reading not in tuple(map(Decimal, presets)):
+        unchanged = identifier is not None and method == measurement_method(prior) and reading == Decimal(prior_reading)
+        if not unchanged:
+            raise ValueError(f"Selecciona el valor medido de {metric.lower()} en la lista.")
+    remision = field("remisión", 80, False)
+    element_type = field("tipo_elemento", 20, False)
+    if element_type and element_type not in CONCRETE_ELEMENTS:
+        raise ValueError("Selecciona un tipo de elemento válido.")
+    detail = field("elemento", 120, False)
+    if element_type and element_type != "otro":
+        elemento = prior_element if prior.get("tipo_elemento") == element_type else CONCRETE_ELEMENTS[element_type][0]
+    elif detail:
+        elemento = detail
+    else:
+        raise ValueError("Selecciona un tipo de elemento o escribe cuál se fundió.")
+    choice = field("hacer_muestra", 2, False)
+    if choice not in ("", "si", "no"):
+        raise ValueError("Selecciona si se tomó una muestra de concreto.")
+    metadata = {
+        key: field(key, 1000 if key in LONG_SAMPLE_FIELDS else 160, False)
+        for _, group in SAMPLE_GROUPS for key, _ in group
+    } if choice == "si" else {}
+    if choice == "si":
+        count = field("cantidad_muestras", 2, False)
+        if count and count not in tuple(str(n) for n in range(1, 31)):
+            raise ValueError("Selecciona la cantidad de muestras de la lista.")
+        if not count and not metadata["especimenes"]:
+            raise ValueError("Selecciona la cantidad de muestras.")
+        metadata["cantidad_muestras"] = count
+        for key, options in FIELD_CHOICES.items():
+            if metadata[key] and metadata[key] not in options and metadata[key] != prior.get(key):
+                raise ValueError(f"Selecciona una opción válida para {key.replace('_', ' ')}.")
+    sample_hour = metadata.get("hora_muestreo")
+    if sample_hour and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", sample_hour):
+        raise ValueError("Selecciona una hora de muestreo válida.")
+    metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE})
+    for key, options in (("eje_alfabetico", AXES_ALPHA), ("eje_numerico", AXES_NUMBER), ("mezcla", (*mix_names(), prior.get("mezcla", "")))):
+        if metadata[key] and metadata[key] not in options:
+            raise ValueError("Selecciona una opción válida para " + key.replace("_", " ") + ".")
+    if type_key:
+        target = metadata["objetivo"]
+        previous = sample_field_label("objetivo", prior) if prior.get("objetivo") else ""
+        preserved_target = identifier is not None and method == measurement_method(prior) and target == previous
+        if target and target not in presets and not preserved_target:
+            raise ValueError("Selecciona un valor especificado de la lista del método elegido.")
+        metadata["tolerancia"] = default_tolerance
+    else:
+        # Older forms and historical records still accept their saved numeric criteria.
+        for key in ("objetivo", "tolerancia"):
+            if metadata[key]:
+                raw = metadata[key].replace(",", ".")
+                if not fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,4})?", raw):
+                    raise ValueError(f"Ingresa un valor válido en {unit} para {key}.")
+                metadata[key] = raw
+    metadata["tipo_concreto"] = type_key
+    metadata["metodo_medicion"] = method
+    norms = list(dict.fromkeys(form.get("normas", [])))
+    if any(code not in NORMS for code in norms) or len(norms) > len(NORMS):
+        raise ValueError("Selecciona las normas del listado.")
+    metadata["tipo_elemento"] = element_type
+    metadata["resistencia"] = (
+        prior.get("resistencia", "") if identifier is not None and metadata["mezcla"] == prior.get("mezcla", "")
+        else mix_resistance(metadata["mezcla"])
+    )
+    for key, options in (("concepto_observacion", CONCEPT_OBSERVATIONS), ("concepto_accion", CONCEPT_ACTIONS)):
+        selected = field(key, 30, False) if key in form else prior.get(key, "")
+        if selected and selected not in options:
+            raise ValueError("Selecciona una opción válida para construir el concepto técnico.")
+        metadata[key] = selected
+    metadata["concepto_nota"] = prior.get("concepto_nota", "")
+    metadata["dictamen"] = prior.get("dictamen", "")
+    metadata["acciones"] = prior.get("acciones", "")
+    norms.extend(code for code in prior.get("normas", []) if code not in NORMS)
+    for key in ("referencia", "frente"):
+        if key in prior:
+            metadata[key] = prior[key]
+    metadata.update(unidad_asentamiento=unit, cargo_registro=prior.get("cargo_registro") or assignment(user), normas=norms)
+    metadata["tipo_registro"] = "muestra" if choice == "si" else "asentamiento"
+
+
+    extra = field("hacer_otros_ensayos", 2, False)
+    if extra not in ("", "si", "no"):
+        raise ValueError("Indica si se realizaron otros ensayos.")
+    if extra == "si":
+        tests = {
+            key: field(key, 2000 if key == "otros_resultados" else 12, False)
+            for key, _ in OTHER_TEST_FIELDS
+        }
+        if not any(tests.values()) and not any(form.get(key, [""])[0] for key in ("foto_aire", "foto_temperatura")):
+            raise ValueError("Registra al menos un resultado en otros ensayos.")
+        for key, label in OTHER_TEST_FIELDS[:3]:
+            if tests[key]:
+                raw = tests[key].replace(",", ".")
+                if not fullmatch(r"[+-]?[0-9]+(?:[.][0-9]+)?", raw):
+                    raise ValueError(f"Ingresa un valor numérico en {label}.")
+                value = Decimal(raw)
+                if key == "contenido_aire" and not 0 <= value <= 100:
+                    raise ValueError("Ingresa el contenido de aire como un porcentaje entre 0 y 100.")
+                tests[key] = format(value, "f")
+        metadata.update(tests)
+    for key, options in (("fluidez_observada", FLUIDITY_OPTIONS), ("aspecto_observado", ASPECT_OPTIONS)):
+        choice = field(key, 50, False)
+        if choice and choice not in options:
+            raise ValueError("Selecciona una opción válida de fluidez o aspecto.")
+        metadata[key] = choice
+    for key in ("foto_aire", "foto_temperatura"):
+        metadata[key] = checked_photo(field(key, 1_200_000, False)) if extra == "si" else ""
+    for key, (_, choices) in FIELD_CONTROL.items():
+        selected = field(key, 30, False) if key in form else prior.get(key, "")
+        if selected and selected not in choices:
+            raise ValueError("Selecciona las condiciones de campo del listado.")
+        metadata[key] = selected
+    note_code = field("novedad_campo", 30, False)
+    if note_code and note_code not in FIELD_NOTES:
+        raise ValueError("Selecciona una novedad del listado.")
+    metadata["novedad_campo"] = note_code
+    notes = FIELD_NOTES.get(note_code, field("observaciones", 2000, False))
+    if identifier is not None and not note_code and not prior.get("novedad_campo"):
+        notes = prior_notes
+    photo = checked_photo(field("foto", 1_200_000, False))
+    if identifier is not None:
+        with connect(SAMPLES_DB) as db:
+            changed = db.execute("""
+                UPDATE samples SET sample_date=?, sample_time=?, remision=?, elemento=?, slump=?,
+                    observaciones=?, photo=?, metadata=?, revision=revision+1 WHERE id=? AND revision=? AND deleted_at IS NULL
+            """, (day, hour, remision, elemento, format(reading, "f"), notes, photo,
+                  json.dumps(metadata, ensure_ascii=False), identifier, int(revision))).rowcount
+        if not changed:
+            raise ValueError("El registro cambió o fue eliminado. Regresa al historial y ábrelo de nuevo.")
+        return identifier
+    with connect(SAMPLES_DB) as db:
+        result = db.execute("""
+            INSERT INTO samples
+            (sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (day, hour, remision, elemento, format(reading, "f"), notes, photo, user,
+              json.dumps(metadata, ensure_ascii=False)))
+        return result.lastrowid
+
+
+def photo_control(key, title, value=""):
+    if not value.startswith(PHOTO_PREFIX) or len(value) > 1_200_000 or not fullmatch(r"[A-Za-z0-9+/=]+", value[len(PHOTO_PREFIX):]):
+        value = ""
+    encoded = escape(value, quote=True)
+    image_attrs = f'src="{encoded}"' if encoded else "hidden"
+    safe_title = escape(title)
+    return f"""
+<fieldset class="photo-card wide" data-photo>
+<legend id="foto-titulo-{key}">{safe_title}</legend>
+<label class="photo-zone">
+<span class="photo-placeholder" data-photo-placeholder {'hidden' if value else ''}>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 6l1.5-2h7L17 6h3a2 2 0 0 1 2 2v11H2V8a2 2 0 0 1 2-2z"/><circle cx="12" cy="12" r="3.5"/></svg>
+<strong>Seleccionar o tomar fotografía</strong>
+<small>Toca el recuadro para elegir una foto o usa el botón de cámara.</small>
+</span>
+<img class="evidence" alt="Vista previa de la evidencia" {image_attrs}>
+<input id="foto-galeria-{key}" type="file" accept="image/*" aria-labelledby="foto-titulo-{key} foto-seleccionar-{key}">
+</label>
+<div class="photo-actions">
+<label id="foto-seleccionar-{key}" for="foto-galeria-{key}">Seleccionar foto</label>
+<label class="photo-camera">Tomar foto<input type="file" accept="image/*" capture="environment" aria-label="Tomar fotografía" aria-describedby="foto-titulo-{key}"></label>
+<button type="button" class="photo-remove" data-remove {'hidden' if not value else ''}>Quitar foto</button>
+</div>
+<input type="hidden" name="{key}" value="{encoded}">
+<p class="photo-status" role="status">{"Fotografía adjunta." if value else "Aún no hay foto adjunta."}</p>
+</fieldset>
+"""
+
+
+
+PHOTO_SCRIPT = """
+<script>
+(() => {
+  const submit = document.getElementById('guardar');
+  const pending = new Set();
+  for (const card of document.querySelectorAll('[data-photo]')) {
+    const inputs = card.querySelectorAll('input[type=file]');
+    const encoded = card.querySelector('input[type=hidden]');
+    const preview = card.querySelector('img');
+    const placeholder = card.querySelector('[data-photo-placeholder]');
+    const status = card.querySelector('.photo-status');
+    const remove = card.querySelector('[data-remove]');
+    let version = 0;
+    remove.addEventListener('click', () => {
+      version++;
+      pending.delete(card);
+      submit.disabled = pending.size > 0;
+      encoded.value = '';
+      preview.removeAttribute('src');
+      preview.hidden = remove.hidden = true;
+      placeholder.hidden = false;
+      for (const input of inputs) input.value = '';
+      status.textContent = 'Aún no hay foto adjunta.';
+    });
+    for (const input of inputs) input.addEventListener('change', async () => {
+      const file = input.files[0];
+      if (!file) return;
+      const attempt = ++version;
+      pending.add(card);
+      submit.disabled = true;
+      status.textContent = 'Preparando fotografía…';
+      try {
+        const bitmap = await createImageBitmap(file);
+        if (attempt !== version) { bitmap.close(); return; }
+        const canvas = document.createElement('canvas');
+        let data = '';
+        for (const [side, quality] of [[720, .64], [640, .55], [560, .49], [480, .45], [400, .41], [320, .38], [256, .34], [192, .28]]) {
+          const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+          const context = canvas.getContext('2d');
+          context.fillStyle = '#fff';
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          data = canvas.toDataURL('image/jpeg', quality);
+          if (data.length <= 24 * 1024) break;
+        }
+        bitmap.close();
+        encoded.value = data;
+        preview.src = encoded.value;
+        preview.hidden = remove.hidden = false;
+        placeholder.hidden = true;
+        status.textContent = 'Fotografía adjunta.';
+      } catch {
+        if (attempt === version) status.textContent = 'No se pudo abrir esta foto. Elige otra imagen.';
+      } finally {
+        if (attempt === version) {
+          input.value = '';
+          pending.delete(card);
+          submit.disabled = pending.size > 0;
+        }
+      }
+    });
+  }
+})();
+</script>
+"""
+
+
+def concrete_today():
+    return datetime.now(timezone(timedelta(hours=-5))).date().isoformat()
+
+
+def valid_fundida_day(value):
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def concrete_record_type(metadata):
+    if metadata.get("tipo_registro") == "muestra" or metadata.get("especimenes") or metadata.get("cantidad_muestras"):
+        return "Asentamiento y muestra"
+    return "Solo asentamiento"
+
+
+def concrete_history(day, saved=False, token="", username="", deleted=False):
+    can_report = can_build_concrete_report(username)
+    create_mix = '<a class="back" href="/concreto/disenos">Diseños de mezcla</a>' if username == ADMIN_USERNAME else ""
+    pdf_button = '<button type="submit" formaction="/concreto/fundida/pdf">Generar informe PDF</button>' if can_report else ""
+    def actions(identifier, revision):
+        report = f'<a href="/concreto/informe/{identifier}">Ver informe</a>' if can_report else ""
+        return f"""
+<div class="concrete-row-actions"><a class="concrete-edit" href="/concreto/editar/{identifier}">Editar</a>{report}
+<form method="post" action="/concreto/eliminar/{identifier}" class="concrete-delete-form">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<input type="hidden" name="revision" value="{revision}">
+<input type="hidden" name="confirmar" value="">
+<button class="concrete-delete" type="submit">Eliminar</button>
+</form></div>"""
+    with connect(SAMPLES_DB) as db:
+        recent = db.execute("""
+            SELECT id, sample_time, remision, elemento, slump, metadata, revision
+            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time DESC, id DESC
+        """, (day,)).fetchall()
+    rows = "".join(
+        f'<tr><td>{escape(hour)}</td><td>{escape(remision) or "—"}</td>'
+        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td>{measurement_label(reading, json.loads(metadata))} {measurement_settings(json.loads(metadata))[1]}</td>'
+        f'<td>{concrete_record_type(json.loads(metadata))}</td>'
+        f'<td>{actions(sample_id, revision)}</td></tr>'
+        for sample_id, hour, remision, element, reading, metadata, revision in recent
+    )
+    history = (
+        '<div class="table-wrap"><table><thead><tr><th>Hora</th><th>Remisión</th>'
+        '<th>Elemento</th><th>Medición</th><th>Tipo de registro</th><th>Registro</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table></div>' if rows else '<p>No hay pruebas ni muestras registradas para esta fecha.</p>'
+    )
+    status = '<p role="status">Registro guardado.</p>' if saved else '<p role="status">Registro eliminado.</p>' if deleted else ""
+    return f"""
+<form class="concrete-start" method="get" action="/concreto/registrar">
+<input type="hidden" name="fecha" value="{day}">
+<button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
+</form>
+{create_mix}
+<section class="module"><h2>Historial de pruebas y muestras</h2>
+{status}
+<form method="get" action="/concreto" class="report-actions">
+<label for="fecha-fundida">Fecha de la fundida</label>
+<input id="fecha-fundida" type="date" name="fecha" value="{day}" required>
+<button type="submit">Consultar fecha</button>
+{pdf_button}
+</form>
+{history}</section>
+<script>
+for (const form of document.querySelectorAll('.concrete-delete-form')) {{
+  form.addEventListener('submit', event => {{
+    if (!window.confirm('¿Estás seguro de eliminar este archivo?')) {{
+      event.preventDefault();
+      return;
+    }}
+    form.elements.confirmar.value = 'si';
+  }});
+}}
+</script>
+"""
+
+
+def fundida_sector_key(row, metadata):
+    return (metadata.get("obra") or "", element_identification(row[3], metadata),
+            metadata.get("frente") or "")
+
+
+FUNDIDA_ENGINEER = "Cristhian Fernando Reyes Florez"
+FUNDIDA_ENGINEER_ROLE = "Ingeniero civil - Jefe de aseguramiento de calidad del concreto"
+FUNDIDA_ENGINEER_LICENSE = "161037-0686953 TLM"
+
+
+def engineering_criterion(reading, metadata):
+    classification = concrete_comparison(reading, metadata)
+    if classification == "Sin criterio comparable":
+        return "Evaluación pendiente. Verificar el objetivo y la tolerancia aplicables al diseño y al elemento."
+    _, unit, _, _ = measurement_settings(metadata)
+    measured = measurement_value(reading, metadata)
+    target = measurement_value(metadata["objetivo"], metadata)
+    tolerance = measurement_value(metadata["tolerancia"], metadata)
+    low, high = max(Decimal(0), target - tolerance), target + tolerance
+    delta = measured - target
+    decision = "DENTRO DEL INTERVALO" if low <= measured <= high else "FUERA DEL INTERVALO"
+    explanation = (f"Objetivo {target:.2f} {unit}; tolerancia ±{tolerance:.2f} {unit}; "
+                   f"límites aplicados {low:.2f} a {high:.2f} {unit}; "
+                   f"desviación medida menos objetivo: {delta:+.2f} {unit}.")
+    if measured < low:
+        explanation += f" La lectura es {low - measured:.2f} {unit} inferior al límite mínimo."
+    elif measured > high:
+        explanation += f" La lectura supera el límite máximo en {measured - high:.2f} {unit}."
+    return f"{decision}. {explanation}"
+
+
+def fundida_follow_up(entries, ratings):
+    queues = {
+        "Fuera del intervalo": [],
+        "Sin criterio comparable": [],
+    }
+    attention = []
+    for (row, metadata), state in zip(entries, ratings):
+        reference = f"{row[0]:05d} ({row[1]})"
+        if state in queues:
+            queues[state].append(reference)
+        if (metadata.get("concepto_observacion") in {"lateral", "colapso", "segregacion", "exudacion", "extension_irregular"}
+            or metadata.get("aspecto_observado") in {"Con segregación visible", "Con exudación visible"}
+            or metadata.get("incidencia_ensayo") in {"interrupcion", "repeticion"}):
+            attention.append(reference)
+    actions = []
+    if queues["Fuera del intervalo"]:
+        actions.append(("Desviaciones de consistencia", "", f"Registros {', '.join(queues['Fuera del intervalo'])}. "
+                        "Contrastar la remisión, el diseño y el criterio de obra; documentar la disposición de cada registro."))
+    if queues["Sin criterio comparable"]:
+        actions.append(("Criterio pendiente de verificación", "", f"Registros {', '.join(queues['Sin criterio comparable'])}. "
+                        "Verificar el objetivo y la tolerancia antes de emitir el concepto de cumplimiento de la medición."))
+    if attention:
+        actions.append(("Hallazgos de campo para revisión", "", f"Registros {', '.join(attention)}. "
+                        "Revisar la observación y el soporte disponible antes de cerrar el registro."))
+    return actions
+
+
+def sector_control_rows(group):
+    readings = {}
+    classifications = []
+    samples = 0
+    documented = 0
+    flagged = []
+    for row, metadata in group:
+        key = (metadata.get("mezcla") or "Diseño sin identificar", measurement_method(metadata))
+        readings.setdefault(key, []).append(measurement_value(row[4], metadata))
+        classification = concrete_comparison(row[4], metadata)
+        classifications.append(classification)
+        if classification == "Fuera del intervalo":
+            flagged.append(f"{row[0]:05d}")
+        documented += bool(metadata.get("foto_aire") or metadata.get("foto_temperatura") or row[6])
+        samples += concrete_record_type(metadata) == "Asentamiento y muestra"
+    rows = [
+        ("Alcance del control", "", f"{len(group)} mediciones de concreto fresco y {samples} registros con toma de muestra."),
+    ]
+    for (design, method), values in readings.items():
+        metric, unit, _, _ = MEASUREMENT_SETTINGS[method]
+        statistics = f"{design} · {metric.lower()} · {len(values)} lecturas. Rango observado: {min(values):.2f} a {max(values):.2f} {unit}."
+        if len(values) > 1 and design != "Diseño sin identificar":
+            average = sum(values) / len(values)
+            statistics += f" Promedio descriptivo: {average:.2f} {unit}; amplitud: {max(values)-min(values):.2f} {unit}."
+        rows.append(("Resultados por diseño y método", "", statistics))
+    rows.append(("Evaluación del sector", "",
+        f"{classifications.count('Dentro del intervalo')} dentro del criterio registrado, "
+        f"{classifications.count('Fuera del intervalo')} fuera y "
+        f"{classifications.count('Sin criterio comparable')} pendientes de comparación."
+    ))
+    if flagged:
+        rows.append(("Registros para revisión", "", "Fuera del intervalo consignado: " + ", ".join(flagged) + "."))
+    if documented:
+        rows.append(("Soporte fotográfico", "", f"{documented} de {len(group)} registros tienen evidencia fotográfica."))
+    return rows
+
+
+def concrete_design_page(token, saved=False, error="", values=None):
+    values = values or {}
+    notice = (
+        f'<p class="error" role="alert">{escape(error)}</p>' if error else
+        '<p role="status">Diseño de mezcla creado correctamente.</p>' if saved else ""
+    )
+    name = escape(values.get("nombre_diseno", [""])[0], quote=True)
+    resistance = escape(values.get("resistencia_diseno", [""])[0], quote=True)
+    with connect(SAMPLES_DB) as db:
+        designs = db.execute("SELECT name, resistance FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
+    registered = "".join(
+        f'<li><b>{escape(label)}</b>{(" · " + escape(value)) if value else ""}</li>'
+        for label, value in designs
+    ) or "<li>Aún no hay diseños registrados.</li>"
+    return f"""
+<a class="back" href="/concreto">Volver a Concreto</a>
+<section class="module"><h2>Crear diseño de mezcla</h2>
+{notice}
+<form class="sample-form" action="/concreto/disenos" method="post">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<label>Nombre del diseño<input name="nombre_diseno" maxlength="100" value="{name}" required></label>
+<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" maxlength="60" value="{resistance}" placeholder="Ej. 4000 psi"></label>
+<div class="wide"><button type="submit">Guardar diseño de mezcla</button></div></form></section>
+<section class="module"><h2>Diseños disponibles para el laboratorista</h2><ul>{registered}</ul></section>
+"""
+
+
+def fundida_report(day):
+    with connect(SAMPLES_DB) as db:
+        records = db.execute("""
+            SELECT id, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
+            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time, id
+        """, (day,)).fetchall()
+    if not records:
+        return None
+    entries = [(row[:-1], json.loads(row[-1])) for row in records]
+    ratings = [concrete_comparison(row[4], metadata) for row, metadata in entries]
+    readings = {}
+    for row, metadata in entries:
+        readings.setdefault(measurement_method(metadata), []).append(measurement_value(row[4], metadata))
+    sample_total = sum(concrete_record_type(meta) == "Asentamiento y muestra" for _, meta in entries)
+    projects = sorted({meta["obra"] for _, meta in entries if meta.get("obra")}, key=str.casefold)
+    references = sorted({part for _, meta in entries for part in norm_summary(meta).split(" | ") if part})
+    first, last = records[0][1], records[-1][1]
+    summary = [
+        ("Jornada", "", f"{len(entries)} mediciones de concreto fresco · {sample_total} con muestra moldeada · Horario: {first} a {last}."),
+        *((f"Rango de {MEASUREMENT_SETTINGS[method][0].lower()}", "", f"De {min(values):.2f} a {max(values):.2f} {MEASUREMENT_SETTINGS[method][1]}.")
+          for method, values in readings.items()),
+    ]
+    if projects:
+        summary.insert(0, ("Obra", "", " · ".join(projects)))
+    if references:
+        summary.append(("Normas registradas", "", " ".join(part.rstrip(".") + "." for part in references)))
+    groups = {}
+    for entry in entries:
+        groups.setdefault(fundida_sector_key(*entry), []).append(entry)
+    summary.insert(0, ("Sectores de fundida", "", f"{len(groups)} grupos por elemento y eje."))
+    summary.append(("Base de evaluación", "", "Cada lectura se contrasta con el objetivo y la tolerancia de su registro. El asentamiento y la expansión se presentan por separado. Los promedios por diseño son descriptivos y la revisión de conformidad se realiza por lectura."))
+    inside = ratings.count("Dentro del intervalo")
+    outside = ratings.count("Fuera del intervalo")
+    missing = ratings.count("Sin criterio comparable")
+    summary.append((
+        "Resultado del control de consistencia", "",
+        f"{inside} dentro del intervalo, {outside} fuera y {missing} sin criterio comparable. "
+        f"Se pudieron comparar {inside + outside} de {len(entries)} registros."
+    ))
+    sections = [
+        ("01 · Resumen ejecutivo de la fundida", summary),
+        ("02 · Alcance y método de evaluación", [
+            ("Objeto", "", "Documentar el control de concreto fresco de la jornada y vincular cada resultado con el sector, el diseño, la evidencia disponible y el registro de obra."),
+            ("Criterio de evaluación", "", "La desviación es el valor medido menos el objetivo. Los límites se obtienen aplicando la tolerancia consignada al objetivo, con límite inferior mínimo igual a cero. Los límites forman parte del intervalo."),
+            ("Alcance de los resultados", "", "Las comparaciones corresponden a la consistencia del concreto fresco. Las lecturas de aire y temperatura se presentan como datos de campo. El informe no emite una aceptación estructural ni resultados de resistencia a compresión."),
+        ]),
+    ]
+    cards = {}
+    previous = {}
+    for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
+        location = " · ".join(filter(None, (project, element, area)))
+        sections.append((f"Sector {sector:02d} · Elemento y eje", [
+            ("Identificación de la fundida", "", location),
+            *sector_control_rows(group),
+        ]))
+        for row, metadata in group:
+            identifier, hour, remision, element, reading, notes, photo, username = row
+            metric, unit, _, _ = measurement_settings(metadata)
+            title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}  |  {measurement_label(reading, metadata)} {unit}"
+            concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
+            details = [concrete_type]
+            details.extend(f"{label}: {value}" for label, value in (
+                ("Remisión", remision), ("Bache", metadata.get("lote")), ("Mezcla", metadata.get("mezcla")), ("Resistencia de diseño", metadata.get("resistencia")),
+                ("Descarga", metadata.get("vehiculo_descarga")), ("Volumen (m³)", metadata.get("volumen")),
+                ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
+            ) if value)
+            rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
+            rows.append(("Evaluación técnica de la medición", "", concrete_analysis(reading, metadata)))
+            comparison_key = (metadata.get("obra"), element_identification(element, metadata),
+                              metadata.get("mezcla"), metadata.get("tipo_concreto"), measurement_method(metadata))
+            value = measurement_value(reading, metadata)
+            if comparison_key[2] and comparison_key in previous:
+                previous_hour, last_value = previous[comparison_key]
+                rows.append(("Variación entre mediciones", "", f"{value - last_value:+.2f} {unit} frente al registro de las {previous_hour} del mismo elemento, diseño y método."))
+            previous[comparison_key] = (hour, value)
+            appearance = technical_appearance(metadata)
+            if appearance:
+                rows.append(("Fluidez y aspecto visual", "", appearance))
+            rows.append(("Verificación cuantitativa del criterio de diseño", "", engineering_criterion(reading, metadata)))
+            if metadata.get("otros_resultados"):
+                rows.append(("Otros ensayos", "", metadata["otros_resultados"]))
+            sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
+            if sample:
+                rows.append(("Muestra moldeada", "", sample))
+            notes_and_actions = "\n".join(filter(None, (notes, metadata.get("acciones"))))
+            if notes_and_actions:
+                rows.append(("Observaciones de campo", "", notes_and_actions))
+            if norm_summary(metadata):
+                rows.append(("Referencias consignadas", "", norm_summary(metadata)))
+            rows.append(("Responsable del registro", "", record_designation(metadata, username)))
+            cards[title] = (
+                metric, pdf_jpeg(photo) if photo else None,
+                pdf_jpeg(metadata["foto_aire"]) if metadata.get("foto_aire") else None,
+                pdf_jpeg(metadata["foto_temperatura"]) if metadata.get("foto_temperatura") else None,
+                (metadata.get("contenido_aire", ""), metadata.get("temperatura_concreto", ""), metadata.get("temperatura_ambiente", "")),
+            )
+            sections.append((title, rows))
+    follow_up = fundida_follow_up(entries, ratings)
+    if not follow_up:
+        follow_up.append(("Revisión de la jornada", "", "Los registros comparados están dentro de los intervalos consignados y no se identificaron hallazgos en las categorías automáticas de seguimiento."))
+    sections.extend([
+        ("Conclusión técnica de la jornada", [
+            ("Consistencia del concreto fresco", "", f"De {len(entries)} registros, {inside} quedaron dentro de su intervalo, {outside} fuera y {missing} pendientes por falta de criterio comparable."),
+            ("Interpretación", "", "Los resultados deben leerse por elemento, eje, diseño y método de medición. La disposición de los resultados y la aceptación de obra requieren decisión documentada del responsable."),
+        ]),
+        ("Seguimiento y cierre", follow_up),
+    ])
+    return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None, sections, cards=cards)
+
+
+def pdf_jpeg(photo):
+    # Read JPEG frame dimensions and color channels for direct PDF embedding.
+    try:
+        data = b64decode(photo[len(PHOTO_PREFIX):], validate=True)
+    except ValueError:
+        return None
+    offset = 2
+    frames = {0xC0, 0xC1, 0xC2}
+    while offset + 4 <= len(data) and data[offset] == 0xFF:
+        marker = data[offset + 1]
+        if marker == 0xFF:
+            offset += 1
+            continue
+        size = int.from_bytes(data[offset + 2:offset + 4], "big")
+        if size < 2 or offset + 2 + size > len(data):
+            return None
+        if marker in frames and size >= 8:
+            height = int.from_bytes(data[offset + 5:offset + 7], "big")
+            width = int.from_bytes(data[offset + 7:offset + 9], "big")
+            channels = data[offset + 9]
+            if width and height and data[offset + 4] == 8 and channels in (1, 3):
+                return data, width, height, channels
+            return None
+        if marker == 0xDA:
+            return None
+        offset += size + 2
+    return None
+
+
+def concrete_page(token, day="", values=None, error="", username="", identifier=None):
+    values = values or {}
+    def attr(name, default=""):
+        return escape(values.get(name, [default])[0], quote=True)
+    feedback = f'<p class="wide error" role="alert">{escape(error)}</p>' if error else ""
+    action_url = f"/concreto/editar/{identifier}" if identifier is not None else "/concreto/asentamientos"
+    heading = "Editar asentamiento" if identifier is not None else "Registrar Asentamiento Nuevo"
+    revision_input = f'<input type="hidden" name="revision" value="{attr("revision")}">' if identifier is not None else ""
+    fluidity = select_options("fluidez_observada", ((v, v) for v in FLUIDITY_OPTIONS), values.get("fluidez_observada", [""])[0])
+    aspect = select_options("aspecto_observado", ((v, v) for v in ASPECT_OPTIONS), values.get("aspecto_observado", [""])[0])
+
+    now = datetime.now(timezone(timedelta(hours=-5)))
+    def choices(name, target, legend):
+        selected = values.get(name, ["no"])[0]
+        options = "".join(
+            f'<label><input type="radio" name="{name}" value="{value}" aria-controls="{target}"'
+            f'{" checked" if value == selected else ""}><span>{text}</span></label>'
+            for value, text in (("si", "Sí"), ("no", "No"))
+        )
+        return f'<fieldset class="wide concrete-choice" data-target="{target}"><legend>{legend}</legend>{options}</fieldset>'
+
+    def common_select(key, label, labels, blank="Seleccionar"):
+        selected = values.get(key, [""])[0]
+        return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
+
+    names = mix_names()
+    old_mix = values.get("mezcla", [""])[0]
+    if identifier is not None and old_mix and old_mix not in names:
+        names.append(old_mix)
+    selected_norms = values.get("normas", [])
+    norm_fields = "".join(
+        f'<label>Norma {i + 1}{select_options("normas", ((code, f"{code} · {label}") for code, label in NORMS.items()), selected_norms[i] if i < len(selected_norms) else "", "Sin seleccionar")}</label>'
+        for i in range(len(NORMS))
+    )
+    test_fields = "".join(
+        f'<label>{label}<input name="{key}" inputmode="decimal" maxlength="12" value="{attr(key)}"></label>'
+        for key, label in OTHER_TEST_FIELDS[:3]
+    )
+    type_key = values.get("tipo_concreto", ["convencional" if identifier is None else ""])[0]
+    method = CONCRETE_TYPES[type_key][1] if type_key in CONCRETE_TYPES else values.get("metodo_medicion", ["slump"])[0]
+    metric, unit, default_tolerance, presets = MEASUREMENT_SETTINGS[method]
+    type_options = select_options("tipo_concreto", ((key, label) for key, (label, _) in CONCRETE_TYPES.items()), type_key, "Seleccionar tipo")
+    specified = values.get("objetivo", [""])[0]
+    measured = values.get("asentamiento", [""])[0]
+    def options_for(value, options, suffix):
+        return select_options(
+            value, ((option, measurement_option(option, suffix)) for option in options),
+            measured if value == "asentamiento" else specified,
+        )
+    target_select = options_for("objetivo", measurement_choices(presets, specified), unit)
+    measured_select = options_for("asentamiento", measurement_choices(presets, measured), unit).replace("<select ", "<select required ", 1)
+    measurement_config = json.dumps({
+        "types": {key: data[1] for key, data in CONCRETE_TYPES.items()},
+        "settings": {
+            key: (label, suffix, tolerance, [(value, measurement_option(value, suffix)) for value in options])
+            for key, (label, suffix, tolerance, options) in MEASUREMENT_SETTINGS.items()
+        },
+        "initialMethod": method,
+        "initialTarget": [specified, measurement_option(specified, unit)] if specified in measurement_choices(presets, specified) else None,
+        "initialMeasured": [measured, measurement_option(measured, unit)] if measured in measurement_choices(presets, measured) else None,
+        "historicalTolerance": values.get("tolerancia", [""])[0] if not type_key else "",
+    })
+    shown_tolerance = default_tolerance if type_key else values.get("tolerancia", [""])[0]
+    chosen_type = values.get("tipo_elemento", [""])[0]
+    chosen_name = (
+        CONCRETE_ELEMENTS[chosen_type][0] if chosen_type in CONCRETE_ELEMENTS and chosen_type != "otro"
+        else values.get("elemento", [""])[0].strip()
+    )
+    identification = element_identification(chosen_name, {
+        key: values.get(key, [""])[0] for key in ("eje_alfabetico", "eje_numerico")
+    }) if chosen_name else ""
+    return f"""
+<a class="back" href="/concreto?fecha={day or concrete_today()}">Volver al historial</a>
+<section class="module"><h2>{heading}</h2>
+<form method="post" action="{action_url}" class="sample-form">
+{revision_input}
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+{feedback}
+<label>Fecha del ensayo<input type="date" name="fecha" value="{attr('fecha', day or now.strftime('%Y-%m-%d'))}" required></label>
+<label>Hora del ensayo<input type="time" name="hora" value="{attr('hora', now.strftime('%H:%M'))}" required></label>
+<label>Número de remisión interna (si aplica)<input name="remisión" maxlength="80" value="{attr('remisión')}"></label>
+{concrete_element_picker(values)}
+{common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
+{common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
+<label class="wide" id="otro-elemento">Nombre del elemento si elegiste Otro
+<input name="elemento" maxlength="120" value="{attr('elemento')}" placeholder="Ej. ménsula"></label>
+<label class="wide">Identificación del elemento
+<input id="identificacion-elemento" readonly value="{escape(identification, quote=True)}" placeholder="Se completa al seleccionar el elemento y los ejes"></label>
+<label>Tipo de concreto{type_options}</label>
+<label><span id="medicion-etiqueta">{metric} · valor medido ({unit})</span>{measured_select}</label>
+{common_select("mezcla", "Diseño de mezcla", names, "Seleccionar diseño")}
+<label><span id="objetivo-etiqueta">{metric} · valor especificado ({unit})</span>{target_select}</label>
+<label>Tolerancia del método
+<input id="tolerancia-visible" value="{escape(('±' + shown_tolerance + ' ' + unit) if shown_tolerance else 'Sin consignar', quote=True)}" readonly>
+<input type="hidden" name="tolerancia" value="{escape(shown_tolerance, quote=True)}"></label>
+<label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
+<fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
+{photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
+{choices("hacer_muestra", "campos-muestra", "¿Se va a hacer una muestra de concreto?")}
+<div class="wide sample-form" id="campos-muestra">{sample_extra_fields(values)}</div>
+{choices("hacer_otros_ensayos", "campos-otros-ensayos", "¿Se van a hacer otros ensayos?")}
+<div class="wide sample-form sample-group" id="campos-otros-ensayos">
+{test_fields}
+{photo_control("foto_aire", "Foto de contenido de aire", values.get("foto_aire", [""])[0])}
+{photo_control("foto_temperatura", "Foto de la temperatura", values.get("foto_temperatura", [""])[0])}
+<label class="wide">Otros ensayos y resultados
+<textarea name="otros_resultados" maxlength="2000" rows="3" placeholder="Nombre del ensayo, resultado y unidad">{attr('otros_resultados')}</textarea></label>
+</div>
+<label>Fluidez observada{fluidity}</label>
+<label>Aspecto observado{aspect}</label>
+{concept_builder(values)}
+<label class="wide">Novedad durante la prueba
+{select_options("novedad_campo", FIELD_NOTES.items(), values.get("novedad_campo", [""])[0], "Seleccionar si aplica")}</label>
+<div class="wide"><button id="guardar" type="submit">Guardar registro</button></div>
+</form>
+</section>
+{PHOTO_SCRIPT}
+<script>
+(() => {{
+  for (const choice of document.querySelectorAll('.concrete-choice')) {{
+    const fields = document.getElementById(choice.dataset.target);
+    const controls = fields.querySelectorAll('input, select, textarea');
+    const specimens = fields.querySelector('[name="especimenes"]');
+    function update() {{
+      const enabled = choice.querySelector('input:checked')?.value === 'si';
+      fields.hidden = !enabled;
+      for (const control of controls) control.disabled = !enabled;
+      if (specimens) specimens.required = enabled;
+    }}
+    choice.addEventListener('change', update);
+    update();
+  }}
+  const identification = document.getElementById('identificacion-elemento');
+  const concreteForm = identification.closest('form');
+  const other = document.getElementById('otro-elemento');
+  const otherInput = concreteForm.elements.elemento;
+  function updateIdentification() {{
+    const selected = concreteForm.querySelector('[name="tipo_elemento"]:checked');
+    const manual = selected?.value === 'otro' || (!selected && otherInput.value.trim() !== '');
+    other.hidden = !manual;
+    otherInput.disabled = !manual;
+    otherInput.required = selected?.value === 'otro';
+    const name = manual ? otherInput.value.trim() : selected?.dataset.elementLabel;
+    const axes = [concreteForm.elements.eje_alfabetico.value, concreteForm.elements.eje_numerico.value];
+    identification.value = name ? [name, ...axes].filter(Boolean).join(' · ') : '';
+  }}
+  concreteForm.addEventListener('input', updateIdentification);
+  concreteForm.addEventListener('change', updateIdentification);
+  updateIdentification();
+  const config = {measurement_config.replace("<", "\u003c")};
+  const type = concreteForm.elements.tipo_concreto;
+  let activeMethod = config.initialMethod;
+  function updateMeasurement() {{
+    const method = config.types[type.value] || config.initialMethod;
+    const [label, unit, tolerance, targets] = config.settings[method];
+    const sameMethod = method === activeMethod;
+    for (const [control, initial] of [
+      [concreteForm.elements.objetivo, config.initialTarget],
+      [concreteForm.elements.asentamiento, config.initialMeasured]
+    ]) {{
+      const previous = sameMethod ? control.value : '';
+      const allowed = [...targets];
+      if (method === config.initialMethod && initial && !allowed.some(([value]) => value === initial[0])) {{
+        allowed.push(initial);
+        allowed.sort((a, b) => Number(a[0]) - Number(b[0]));
+      }}
+      control.replaceChildren(new Option('Seleccionar', ''), ...allowed.map(([value, text]) => new Option(text, value)));
+      if (allowed.some(([value]) => value === previous)) control.value = previous;
+    }}
+    activeMethod = method;
+    const shownTolerance = type.value ? tolerance : config.historicalTolerance;
+    concreteForm.elements.tolerancia.value = shownTolerance;
+    document.getElementById('tolerancia-visible').value = shownTolerance ? '±' + shownTolerance + ' ' + unit : 'Sin consignar';
+    document.getElementById('foto-titulo-foto').textContent = 'Foto de ' + label;
+    document.getElementById('medicion-etiqueta').textContent = label + ' · valor medido (' + unit + ')';
+    document.getElementById('objetivo-etiqueta').textContent = label + ' · valor especificado (' + unit + ')';
+  }}
+  type.addEventListener('change', updateMeasurement);
+  updateMeasurement();
+  const builder = document.querySelector('.concept-builder');
+  if (!builder) return;
+  const form = builder.closest('form');
+  const preview = document.getElementById('concepto-borrador');
+  const observationPhrases = {json.dumps(CONCEPT_OBSERVATIONS, ensure_ascii=False)};
+  const actionPhrases = {json.dumps(CONCEPT_ACTIONS, ensure_ascii=False)};
+  const controls = {json.dumps({key: {code: value[1] for code, value in choices.items()} for key, (_, choices) in FIELD_CONTROL.items()}, ensure_ascii=False)};
+  function updateConcept() {{
+    const measured = form.elements.asentamiento.value.trim();
+    const observation = form.elements.concepto_observacion.selectedOptions[0];
+    const action = form.elements.concepto_accion.selectedOptions[0];
+    preview.textContent = [
+      measured ? config.settings[activeMethod][0] + ': ' + form.elements.asentamiento.selectedOptions[0].textContent + '.' : '',
+      ...Object.entries(controls).map(([key, phrases]) => phrases[form.elements[key].value] || ''),
+      observationPhrases[observation?.value] || '',
+      actionPhrases[action?.value] || '',
+      'Al guardar, se agregará la comparación si hay objetivo y tolerancia.'
+    ].filter(Boolean).join(' ');
+  }}
+  form.addEventListener('input', updateConcept);
+  form.addEventListener('change', updateConcept);
+  updateConcept();
+}})();
+</script>
+"""
+
+
+def users_page(accounts, token, saved=False, error="", updated=False):
+    feedback = (
+        f'<p class="error" role="alert">{escape(error)}</p>' if error else
+        '<p role="status">Usuario creado correctamente.</p>' if saved else '<p role="status">Cambios guardados.</p>' if updated else ""
+    )
+    rows = "".join(
+        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(assignment(username))}</td></tr>'
+        for username in accounts.usernames()
+    )
+    names = accounts.usernames()
+    users = select_options("usuario_cargo", ((name, name) for name in names))
+    jobs = select_options("cargo_registro", ((job, job) for job in DESIGNATIONS))
+    designs = "".join(f"<li>{escape(name)}</li>" for name in mix_names()) or "<li>Sin diseños registrados.</li>"
+    return f"""
+<a class="back" href="/">Volver al inicio</a>
+<section class="module"><h2>Crear usuario operativo</h2>
+{feedback}
+<form class="sample-form" action="/usuarios" method="post">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<label>Usuario<input name="usuario" minlength="3" maxlength="40" autocomplete="off" required></label>
+<label>Contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password" required></label>
+<div class="wide"><button type="submit">Crear usuario</button></div>
+</form></section>
+<section class="module"><h2>Usuarios registrados</h2>
+<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Perfil</th><th>Cargo en Concreto</th></tr></thead>
+<tbody>{rows}</tbody></table></div></section>
+<section class="module"><h2>Cargo en Concreto</h2>
+<form class="sample-form" action="/usuarios" method="post">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<input type="hidden" name="accion" value="cargo">
+<label>Cuenta{users}</label><label>Cargo para el informe{jobs}</label>
+<div class="wide"><button type="submit">Asignar cargo</button></div>
+</form></section>
+<section class="module"><h2>Diseños de mezcla</h2>
+<form class="sample-form" action="/usuarios" method="post">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<input type="hidden" name="accion" value="diseno">
+<label>Nombre del diseño<input name="nombre_diseno" maxlength="100" required></label>
+<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" maxlength="60"></label>
+<div class="wide"><button type="submit">Crear diseño de mezcla</button></div>
+</form><ul>{designs}</ul></section>
+"""
+
+
+def sample_report(sample_id):
+    with connect(SAMPLES_DB) as db:
+        row = db.execute("""
+            SELECT sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
+            FROM samples WHERE id = ? AND deleted_at IS NULL
+        """, (sample_id,)).fetchone()
+        if row is None:
+            return None
+        day, hour, remision, element, reading, notes, photo, username, raw_metadata = row
+        metadata = json.loads(raw_metadata)
+        project = metadata.get("obra", "").casefold()
+        series = [(day, hour, remision, measurement_label(reading, metadata))]
+        if project:
+            for d, h, r, measured, stored in db.execute("""
+                SELECT sample_date, sample_time, remision, slump, metadata FROM samples
+                WHERE elemento = ? COLLATE NOCASE AND deleted_at IS NULL AND (sample_date, sample_time, id) < (?, ?, ?)
+                ORDER BY sample_date DESC, sample_time DESC, id DESC
+            """, (element, day, hour, sample_id)):
+                if json.loads(stored).get("obra", "").casefold() == project and measurement_method(json.loads(stored)) == measurement_method(metadata):
+                    series.append((d, h, r, measurement_label(measured, json.loads(stored))))
+                    if len(series) == 5:
+                        break
+    details = report_fields((
+        ("Fecha del ensayo", day), ("Hora del ensayo", hour), ("Remisión interna", remision),
+        ("Elemento", element_identification(element, metadata)), ("Tipo de registro", concrete_record_type(metadata)), ("Tipo de concreto", CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]), ("Responsable del registro", record_designation(metadata, username)),
+    ))
+    sections = []
+    for number, (title, group) in enumerate(SAMPLE_GROUPS, start=2):
+        filled = [
+            (label, sample_field_label(key, metadata))
+            for key, label in group if metadata.get(key)
+        ]
+        if title == "Producción en obra" and metadata.get("resistencia"):
+            filled.append(("Resistencia de diseño", metadata["resistencia"]))
+        if not filled:
+            continue
+        body = report_fields(filled)
+        sections.append(f'<section class="report-section"><h3>{number}. {title}</h3>{body}</section>')
+    tests = additional_test_results(metadata)
+    test_section = f'<section class="report-section"><h3>Otros ensayos</h3>{report_fields(tests)}</section>' if tests else ""
+    bars = "".join(
+        f'<li><span>{escape(d)} {escape(h)}{(" · " + escape(r)) if r else ""}</span>'
+        f'<b>{escape(v)} {measurement_settings(metadata)[1]}</b></li>'
+        for d, h, r, v in reversed(series)
+    )
+    evidence = f'<img class="evidence" src="{escape(photo, quote=True)}" alt="Fotografía del ensayo de asentamiento">' if photo else '<p>Sin fotografía adjunta.</p>'
+    return f"""
+<div class="report-actions"><a href="/concreto">Volver a Concreto</a>
+<button type="button" onclick="window.print()">Imprimir / guardar PDF</button>
+<button type="button" onclick="const report = document.querySelector('#informe'); if (report.requestFullscreen) report.requestFullscreen().catch(() => window.print()); else window.print()">Proyectar informe</button></div>
+<article class="module" id="informe">
+<div class="report-heading"><div>
+<p class="report-brand">Gestión de Obra · Control de concreto en obra</p>
+<h2>Informe de {measurement_settings(metadata)[0].lower()}</h2>
+<p>{escape(metadata.get('obra') or 'Obra sin consignar')} · {escape(metadata.get('frente') or 'Frente sin consignar')}</p></div>
+<div class="report-id">{cr_logo("report-logo")}<b>Registro {sample_id:05d}</b><span>{escape(day)} · {escape(hour)}</span></div></div>
+<div class="report-summary">
+<div><span>{measurement_settings(metadata)[0]} · valor medido</span><p class="reading">{measurement_label(reading, metadata)} <small>{measurement_settings(metadata)[1]}</small></p></div>
+<div><span>Valor especificado</span><b>{escape(sample_field_label('objetivo', metadata)) + ' ' + measurement_settings(metadata)[1] if metadata.get('objetivo') else 'Sin consignar'}</b></div>
+<div><span>Elemento</span><b>{escape(element_identification(element, metadata))}</b></div>
+</div>
+<section class="report-section"><h3>1. Datos del registro</h3>{details}</section>
+{''.join(sections)}
+{test_section}
+<section class="report-section"><h3>Normas consignadas</h3><p>{escape(norm_summary(metadata)) or "Sin consignar."}</p></section>
+<section class="report-section"><h3>Concepto técnico del registro</h3><p class="notes">{escape(concrete_analysis(reading, metadata))}</p></section>
+<section class="report-section"><h3>Observaciones de campo</h3><p class="notes">{escape(notes) or 'Sin observaciones consignadas.'}</p></section>
+<section class="report-section"><h3>Evidencia fotográfica</h3>{evidence}</section>
+<section class="report-section"><h3>Historial del mismo método de medición</h3>
+<p>{'Mediciones registradas para la misma obra y elemento.' if project else 'Medición de esta muestra. Consigna la obra en los nuevos registros para agrupar el historial.'}</p>
+<ul class="series">{bars}</ul></section>
+</article>
+"""
+
+
+EQUIPMENT_DB = Path(__file__).with_name("equipos.sqlite3")
+# ! identifies safety-related points; ? identifies configuration-dependent points.
+EQUIPMENT = {
+    "domat": ("Planta mezcladora Domat de 1 m³", (
+        ("Inspección preoperacional", (
+            "!Bastidor, apoyos, escaleras y barandas",
+            "!Paradas de emergencia, guardas y enclavamientos",
+            "!Tablero eléctrico, cableado y puesta a tierra visibles",
+            "Tolvas y compuertas de agregados",
+            "!Banda transportadora, rodillos y protecciones",
+            "?!Silo de cemento, tornillo sinfín y guardas",
+            "Básculas, celdas de carga e indicación en Dosimat",
+            "Alimentación y dosificación de agua",
+            "?Depósitos, bombas y líneas de aditivos",
+            "?!Accionamientos neumáticos o hidráulicos y fugas visibles",
+            "!Mezclador de 1 m³, tapas y compuerta de descarga",
+        )),
+    )),
+    "minicargador": ("Mini Cargador Caterpillar", (
+        ("Motor y refrigeración", (
+            "Motor diésel", "Varilla de aceite", "Filtro de aceite", "Filtro de combustible",
+            "Separador de agua", "Tanque de combustible", "!Manguera de combustible", "Tapa de combustible",
+            "Filtro de aire", "Radiador", "Ventilador", "Correa del ventilador", "Mangueras de refrigeración",
+            "Depósito de refrigerante", "Silenciador", "?Protector térmico del escape",
+        )),
+        ("Hidráulica y traslación", (
+            "Depósito hidráulico", "Filtro hidráulico", "!Bomba hidráulica", "!Válvula de control",
+            "!Mangueras hidráulicas", "!Racores hidráulicos", "!Cilindros de levante",
+            "!Vástagos de levante", "!Cilindros de inclinación", "!Vástagos de inclinación",
+            "?!Acople hidráulico auxiliar", "!Motores de traslación", "?!Cadena de transmisión",
+            "?!Ejes de rueda", "?!Cubos", "?!Neumáticos", "?!Llantas", "?!Tuercas de rueda",
+            "?!Orugas", "?!Rodillos de oruga", "?!Tensor de oruga", "!Freno de estacionamiento",
+        )),
+        ("Bastidor e implemento", (
+            "!Bastidor", "!Brazos de levante", "!Pasadores de brazos", "!Bujes de brazos",
+            "!Retenedores de pasadores", "!Placa de acople rápido", "!Pasadores de bloqueo del implemento",
+            "?!Actuador del acople rápido", "?!Cucharón", "?Cuchilla del cucharón", "?Dientes del cucharón",
+            "!Puntal de soporte de brazos", "!Peldaños", "!Asideros",
+        )),
+        ("Cabina, mandos y eléctrico", (
+            "!Estructura ROPS/FOPS", "!Asiento y fijación", "!Cinturón", "!Hebilla", "!Barra de seguridad",
+            "!Sensor de asiento", "!Joysticks", "?!Pedales", "?!Puerta de cabina", "?!Salida de emergencia",
+            "Batería", "Bornes de batería", "Alternador", "Motor de arranque", "Fusibles", "Tablero de instrumentos",
+            "!Bocina", "!Alarma de retroceso", "!Faros", "?!Espejos", "?!Cámara de retroceso",
+        )),
+    )),
+    "torre-grua": ("Torre Grúa", (
+        ("Estructura, base y accesos", (
+            "!Bastidor de base", "!Pernos de anclaje", "!Tuercas de anclaje", "!Tramos del mástil",
+            "!Pernos de unión del mástil", "!Pasadores de unión", "!Seguros de pasadores", "?!Arriostres",
+            "!Pluma", "!Contrapluma", "?!Tirantes", "!Contrapesos", "!Fijaciones de contrapesos",
+            "!Escalera de mástil", "!Plataformas", "!Barandas",
+        )),
+        ("Izaje, giro y carro", (
+            "!Cable de izaje", "!Terminal del cable", "!Tambor de izaje", "!Poleas de izaje",
+            "!Guardacables", "!Motor de izaje", "!Reductor de izaje", "!Freno de izaje",
+            "!Bloque de gancho", "!Gancho", "!Pestillo del gancho", "!Corona de giro",
+            "!Piñón de giro", "!Motor de giro", "!Reductor de giro", "!Freno de giro",
+            "?!Carro de pluma", "?!Ruedas del carro", "?!Cable de carro", "?!Tambor de carro",
+            "?!Motor de carro", "?!Topes de carro", "?!Cabrestante de variación de pluma",
+        )),
+        ("Mandos, eléctrico y limitadores", (
+            "?!Cabina del operador", "!Palancas de mando", "!Parada de emergencia", "!Tablero eléctrico",
+            "!Cable de alimentación", "!Conductor de tierra", "?!Colector giratorio",
+            "!Limitador de carga", "!Limitador de momento", "!Final de carrera superior de izaje",
+            "!Final de carrera inferior de izaje", "?!Finales de carrera del carro",
+            "?!Indicador de radio", "?!Indicador de ángulo de pluma", "?!Control anticolisión",
+            "!Anemómetro", "!Alarma sonora", "?!Radio de comunicación", "!Placa de capacidades",
+        )),
+    )),
+    "bomba": ("Bomba Estacionaria", (
+        ("Chasis, motor y alimentación", (
+            "!Bastidor", "?!Patas de apoyo", "?!Enganche de remolque", "?!Eje de remolque", "?!Ruedas de transporte",
+            "?Motor diésel", "?Tanque de combustible", "?!Líneas de combustible", "?Filtro de combustible",
+            "?Filtro de aire", "?Radiador", "?Ventilador", "?Batería", "?Alternador",
+            "?!Motor eléctrico", "?!Cable de alimentación", "?!Conductor de tierra",
+        )),
+        ("Tolva y piezas de bombeo", (
+            "Tolva de recepción", "!Rejilla de tolva", "!Interruptor de rejilla", "!Eje agitador",
+            "Paletas del agitador", "Motor del agitador", "Bujes y sellos del agitador",
+            "?!Válvula S de transferencia", "?!Cilindro de cambio de válvula", "?Placa de desgaste",
+            "?Anillo de corte", "?Anillo de empuje", "?Pistones de concreto",
+            "?!Cilindros de transporte de concreto", "?!Cilindros hidráulicos de accionamiento",
+            "?Caja de agua", "?Depósito de lubricación", "?Bomba de engrase",
+        )),
+        ("Hidráulica, mandos y protecciones", (
+            "Depósito hidráulico", "Filtro hidráulico", "!Bomba hidráulica principal",
+            "?!Acumulador hidráulico", "!Mangueras hidráulicas", "!Racores hidráulicos", "Enfriador de aceite",
+            "!Manómetro de presión", "!Bloque de válvulas hidráulicas", "!Tablero de mando", "?!Control remoto",
+            "!Pulsador de parada de emergencia", "!Guardas exteriores", "!Alarma sonora",
+        )),
+        ("Línea de concreto", (
+            "!Boca de salida", "!Reductor de salida", "!Tramos rectos de tubería", "!Codos de tubería",
+            "!Manguera de impulsión", "!Manguera terminal", "!Abrazaderas", "!Juntas de unión",
+            "!Pasadores de seguridad", "!Soportes de línea", "!Anclajes de línea",
+        )),
+    )),
+}
+
+def equipment_points(groups):
+    for system, components in groups:
+        for component in components:
+            label = component.lstrip("!?")
+            flags = component[:len(component) - len(label)]
+            yield system, label, "!" in flags, "?" in flags
+
+
+CHECK_STATES = {
+    "ok": "Conforme",
+    "pending": "Sin verificar",
+    "issue": "Novedad",
+    "critical": "Crítico",
+    "na": "No aplica",
+}
+INSPECTION_STATES = {
+    0: ("Sin novedades registradas", "ok"),
+    1: ("Inspección incompleta", "pending"),
+    2: ("Revisión requerida", "issue"),
+    3: ("Intervención inmediata", "critical"),
+}
+
+
+SILHOUETTES = {
+    "domat": '<path d="M8 70h144v5H8zM12 30h47l-8 18H20zm10 19h4v21h-4zm23 0h5v21h-5zM49 65l57-28 3 6-58 28zm55-47h28v25l-7 11h-14l-7-11zm5 36h4v16h-4zm14 0h4v16h-4zm13 2h12v14h-12z"/>',
+    "minicargador": '<path d="M24 54h10l9-28h39l14 27h16l12 11h16l9-10v18h-30l-15-10H26zm25-23-6 19h35l-9-19zm39 21 31 9-3 6-29-7z" fill-rule="evenodd"/><circle cx="46" cy="68" r="13"/><circle cx="83" cy="68" r="13"/>',
+    "torre-grua": '<path d="M43 75h38v5H43zM56 22h5v53h-5zm12 0h5v53h-5zM16 21h132v5H16zm3 5h17v7H19zm101 1h3v30h-3z"/><path d="M58 25l12 11-12 11 12 11-12 11m-40-46L63 5l80 18m-21 32v8q0 8 7 6l2-4" fill="none" stroke="currentColor" stroke-width="3"/>',
+    "bomba": '<path d="M16 61h101l22 9v4H16zm10-31h59v31H26zm65 9h28l-7 23H94zM34 24h44v6H34zm13 16v3h25v-3zm0 9v3h25v-3z" fill-rule="evenodd"/><circle cx="56" cy="73" r="10"/><circle cx="93" cy="73" r="10"/><path d="M112 48h20q10 0 10-9V19" fill="none" stroke="currentColor" stroke-width="6"/>',
+}
+
+
+EQUIPMENT_ART_COLORS = {
+    "domat": ("#267557", "#356353"),
+    "minicargador": ("#cb861d", "#303b43"),
+    "torre-grua": ("#3473ab", "#234767"),
+    "bomba": ("#b94754", "#394453"),
+}
+
+
+def equipment_icon(key):
+    color, details = EQUIPMENT_ART_COLORS[key]
+    silhouette = SILHOUETTES[key].replace("<circle ", f'<circle fill="{details}" ')
+    silhouette = silhouette.replace('stroke="currentColor"', f'stroke="{details}"')
+    return (
+        f'<svg class="equipment-icon" data-art="{key}" viewBox="0 0 160 88" aria-hidden="true" '
+        f'focusable="false" fill="{color}">{silhouette}</svg>'
+    )
+
+
+def check_answers(data):
+    for answer in json.loads(data):
+        label, state = answer[:2]
+        yield label, state, answer[2] if len(answer) > 2 else ""
+
+
+def inspection_pdf(key, identifier):
+    with connect(EQUIPMENT_DB) as db:
+        row = db.execute("""
+            SELECT reviewed_at, username, answers, notes, severity, action, closed_by,
+                   closed_at, operator_name, operator_id, operator_job, signed_at
+            FROM inspections WHERE equipment = ? AND id = ?
+        """, (key, identifier)).fetchone()
+    if row is None:
+        return None
+    when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at = row
+    rows = list(check_answers(answers))
+    system_by_label = {label: system for system, label, _, _ in equipment_points(EQUIPMENT[key][1])}
+    grouped = {}
+    for number, (label, state, observation) in enumerate(rows, 1):
+        system = system_by_label.get(label, "Verificación por componente")
+        grouped.setdefault(system, []).append(
+            (f"{number}. {label}", CHECK_STATES[state], observation)
+        )
+    sections = [
+        ("Datos de la inspección", [
+            ("Máquina", "", EQUIPMENT[key][0]),
+            ("Fecha y hora", "", when),
+            ("Operador", "", operator or "Sin consignar"),
+            ("Responsable del registro", "", user),
+            ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
+        ]),
+        *grouped.items(),
+        ("Novedades generales", [("Observaciones del turno", "", notes or "Sin novedades registradas.")]),
+    ]
+    if severity == 3:
+        sections.append(("Seguimiento de alerta crítica", [
+            ("Estado de la alerta", "Cerrada" if closed_at else "Activa",
+             f"{closed_at} · {closer}" if closed_at else "Intervención inmediata pendiente de cierre."),
+            ("Intervención documentada", "", action or "Sin intervención registrada."),
+        ]))
+    sections.append(("Firma del operador", [
+        ("Nombre", "", operator or "Sin datos en el registro original"),
+        ("Cédula y cargo", "", f"{document or 'Sin dato'} · {job or 'Sin dato'}"),
+        ("Validación", "Confirmada" if signed_at else "Sin firma",
+         f"{user} · {signed_at} · Hora de Colombia" if signed_at else f"Cuenta de registro: {user}"),
+    ]))
+    compact = key == "domat" and list(grouped) == ["Inspección preoperacional"]
+    if compact:
+        sections[0] = ("Datos de identificación", [
+            ("Máquina", "", EQUIPMENT[key][0]),
+            ("Fecha y hora", "", when),
+            ("Responsable del checklist", "", operator or user),
+            ("Resultado", INSPECTION_STATES[severity][0], f"{len(rows)} puntos"),
+        ])
+    return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(), compact=compact)
+
+
+def pdf_text(x, y, value, size=9, font="F1", color="0.08 0.19 0.14"):
+    encoded = value.encode("cp1252", errors="replace")
+    safe = encoded.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+    return f"{color} rg BT /{font} {size} Tf {x} {y} Td (".encode() + safe + b") Tj ET"
+
+
+CR_PDF_LOGO_BASE64 = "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"
+CR_PDF_LOGO_SIZE = (180, 180)
+
+
+def pdf_logo_command():
+    width, height = CR_LOGO_SIZE
+    scale = min(82 / width, 84 / height)
+    shown_w, shown_h = width * scale, height * scale
+    return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
+
+
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False):
+    cards = cards or {}
+    fundida = identifier is None
+    photo_pages = {}
+    pages = []
+    commands = []
+    y = 0
+
+    def start_page():
+        nonlocal commands, y
+        commands = [
+            b"0.94 0.97 0.93 rg 0 0 595 842 re f",
+            b"0.07 0.23 0.16 rg 0 736 595 106 re f",
+            b"0.32 0.71 0.53 rg 0 837 595 5 re f",
+            pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.68 0.93 0.80"),
+            pdf_text(40, 783, "Informe ejecutivo de obra" if executive else "Informe diario de fundida" if fundida else "Checklist de maquinaria" if compact else "Checklist de inspección", 23, "F2", "1 1 1"),
+            pdf_text(40, 758, equipment, 12, "F1", "1 1 1"),
+            *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.82 0.93 0.86")] if fundida and not executive else []),
+            pdf_text(359, 810, "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "1 1 1"),
+            pdf_logo_command(),
+        ]
+        pages.append(commands)
+        y = 713
+
+    def section_header(title, continued=False):
+        nonlocal y
+        commands.append(f"0.83 0.91 0.84 rg 40 {y - 22} 515 23 re f".encode())
+        label = f"{title} (continuación)" if continued else title
+        commands.append(pdf_text(48, y - 15, label, 11, "F2"))
+        y -= 24
+        if compact:
+            return
+        headers = ((48, "DATO"), (238, "DETALLE")) if fundida else ((48, "PUNTO DE CONTROL"), (238, "ESTADO"), (348, "DETALLE / OBSERVACIONES"))
+        for x, label in headers:
+            commands.append(pdf_text(x, y - 12, label, 7, "F2", "0.24 0.36 0.29"))
+        y -= 19
+
+    def narrative_header(title, continued=False):
+        nonlocal y
+        label = f"{title} (continuación)" if continued else title
+        commands.append(f"0.83 0.91 0.84 rg 40 {y - 22} 515 23 re f".encode())
+        commands.append(pdf_text(48, y - 15, label, 11, "F2"))
+        y -= 39
+
+    def evidence_panel_height(evidence):
+        return 155 if evidence[3] else 122 if evidence[1] or evidence[2] else 72
+
+    def card_evidence(evidence):
+        nonlocal y
+        metric, concrete_photo, air_photo, temperature_photo, results = evidence
+        air, temperature, ambient = results
+        height = evidence_panel_height(evidence)
+        commands.append(f"0.89 0.94 0.90 rg 40 {y-height} 515 {height} re f".encode())
+        for index, (label, photo) in enumerate(((f"Foto de {metric.lower()}", concrete_photo),
+                ("Foto del contenido de aire", air_photo), ("Temperatura del concreto", temperature_photo))):
+            x = 40 + index * 171
+            commands.append(pdf_text(x + 8, y - 15, label, 9, "F2"))
+            if photo:
+                _, width, photo_height, _ = photo
+                scale = min(150 / width, (height - (70 if index == 2 else 25)) / photo_height)
+                w, h = width * scale, photo_height * scale
+                image_name = f"Img{len(photo_pages.setdefault(len(pages), [])) + 1}"
+                photo_pages[len(pages)].append((image_name, photo))
+                commands.append(f"q {w:.2f} 0 0 {h:.2f} {x+(171-w)/2:.2f} {y-(68 if index == 2 else 21)-h:.2f} cm /{image_name} Do Q".encode())
+            elif index < 2:
+                commands.append(pdf_text(x + 8, y - 34, "Sin foto adjunta", 9))
+        commands.append(pdf_text(390, y - 32, f"{temperature} °C" if temperature else "Sin consignar", 10))
+        commands.append(pdf_text(390, y - 48, f"Aire: {air} %" if air else "Aire: sin consignar", 9))
+        if ambient:
+            commands.append(pdf_text(390, y - 63, f"Ambiente: {ambient} °C", 9))
+        for x in (40, 211, 382, 555):
+            commands.append(f"0.72 0.83 0.74 RG {x} {y} m {x} {y-height} l S".encode())
+        y -= height
+        commands.append(f"0.72 0.83 0.74 RG 40 {y} m 555 {y} l S".encode())
+        y -= 14
+
+    matrix_edges = (40, 72, 250, 280, 310, 362, 555)
+
+    def checklist_grid(title, continued=False):
+        nonlocal y
+        text = title + (" (continuación)" if continued else "")
+        commands.append(f"0.86 0.92 0.88 rg 40 {y - 20} 515 21 re f".encode())
+        commands.append(pdf_text(47, y - 14, text, 10, "F2"))
+        y -= 20
+        commands.append(f"0.92 0.96 0.93 rg 40 {y - 20} 515 20 re f".encode())
+        for x, label in zip((46, 79, 258, 289, 315, 368), ("N.º", "COMPONENTE / CONDICIÓN A REVISAR", "SÍ", "NO", "NO APLICA", "OBSERVACIONES")):
+            commands.append(pdf_text(x, y - 13, label, 7, "F2"))
+        draw_grid(y, 20)
+        y -= 20
+
+    def draw_grid(top, height):
+        commands.append(f"0.57 0.67 0.61 RG 0.45 w 40 {top-height} 515 {height} re S".encode())
+        for x in matrix_edges[1:-1]:
+            commands.append(f"{x} {top} m {x} {top-height} l S".encode())
+        commands.append(b"1 w")
+
+    def checklist_matrix(title, rows):
+        nonlocal y
+        if y < 136:
+            start_page()
+        checklist_grid(title)
+        for label, state, observation in rows:
+            number, _, component = label.partition(". ")
+            mark = {"Conforme": 265, "Novedad": 295, "Crítico": 295, "No aplica": 334}.get(state)
+            if state in ("Crítico", "Sin verificar"):
+                observation = f"{state}. {observation}".strip()
+            columns = [
+                wrap(component, 38 if compact else 30) or [component],
+                [line for paragraph in observation.splitlines() for line in (wrap(paragraph, 33) or [""])] or [""],
+            ]
+            for offset in range(0, max(map(len, columns)), 20):
+                chunk = [col[offset:offset + 20] for col in columns]
+                height = max(20, max(map(len, chunk)) * 10 + 8)
+                if y - height < 61:
+                    start_page()
+                    checklist_grid(title, continued=True)
+                draw_grid(y, height)
+                if not offset:
+                    commands.append(pdf_text(47, y - 13, number, 8))
+                    if mark:
+                        commands.append(pdf_text(mark - 2, y - 13, "X", 9, "F2",
+                                                 "0.58 0.12 0.10" if state == "Crítico" else "0.08 0.19 0.14"))
+                for x, lines in zip((79, 368), chunk):
+                    for index, line in enumerate(lines):
+                        commands.append(pdf_text(x, y - 13 - index * 10, line, 8))
+                y -= height
+        y -= 12
+
+    def close_card(top):
+        bottom = max(52, y + 2)
+        commands.append(f"0.35 0.56 0.43 RG 0.9 w 40 {bottom} 515 {top-bottom} re S 1 w".encode())
+
+    start_page()
+    if fundida:
+        for title, rows in sections:
+            card = cards.get(title)
+            if card:
+                evidence_height = evidence_panel_height(card)
+                line_count = sum(
+                    max(1, len(wrap(paragraph, 58)))
+                    for _, _, value in rows for paragraph in value.splitlines()
+                )
+                required_height = 39 + evidence_height + 14 + 24 * len(rows) + 14 * line_count + 62
+                if y < min(required_height, 713):
+                    start_page()
+            elif y < 116:
+                start_page()
+            card_top = y + 1
+            narrative_header(title)
+            if card:
+                card_evidence(card)
+            for label, _, value in rows:
+                lines = [
+                    line for paragraph in value.splitlines()
+                    for line in (wrap(paragraph, 58) or [""])
+                ]
+                if y < 85:
+                    if card:
+                        close_card(card_top)
+                    start_page()
+                    card_top = y + 1
+                    narrative_header(title, continued=True)
+                commands.append(pdf_text(48, y, label, 10, "F2"))
+                y -= 15
+                for line in lines:
+                    if y < 62:
+                        if card:
+                            close_card(card_top)
+                        start_page()
+                        card_top = y + 1
+                        narrative_header(title, continued=True)
+                    commands.append(pdf_text(48, y, line, 10))
+                    y -= 14
+                if card:
+                    commands.append(f"0.76 0.86 0.78 RG 40 {y+5} m 555 {y+5} l S".encode())
+                y -= 9
+            if card:
+                close_card(card_top)
+            y -= 5
+        if not executive:
+            if y < 230:
+                start_page()
+            narrative_header("Responsable de la sustentación y entrega")
+            commands.extend([
+                pdf_text(48, y, FUNDIDA_ENGINEER, 12, "F2"),
+                pdf_text(48, y - 20, FUNDIDA_ENGINEER_ROLE, 10),
+                pdf_text(48, y - 39, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 10),
+                f"0.45 0.64 0.50 RG 48 {y-107} m 318 {y-107} l S".encode(),
+                pdf_text(48, y - 123, "Firma", 9),
+            ])
+    else:
+        for title, rows in sections:
+            if title in matrix_sections:
+                checklist_matrix(title, rows)
+                continue
+            for index, row in enumerate(rows):
+                widths = (21, 35) if fundida else (21, 12, 23)
+                values = (row[0], row[2]) if fundida else row
+                cols = [
+                    [line for paragraph in value.splitlines() or [""] for line in (wrap(paragraph, width) or [""])]
+                    for value, width in zip(values, widths)
+                ]
+                for offset in range(0, max(map(len, cols)), 20):
+                    chunk = [col[offset:offset + 20] for col in cols]
+                    row_height = max(20 if compact else 28, max(map(len, chunk)) * 12 + (6 if compact else 12))
+                    first_row = index == 0 and offset == 0
+                    if y - row_height - ((24 if compact else 43) if first_row else 0) < 61:
+                        start_page()
+                        section_header(title, continued=not first_row)
+                    elif first_row:
+                        section_header(title)
+                    if index % 2 == 0:
+                        commands.append(f"0.89 0.94 0.90 rg 40 {y - row_height} 515 {row_height} re f".encode())
+                    columns = ((48, "F2"), (238, "F1")) if fundida else ((48, "F2"), (238, "F2"), (348, "F1"))
+                    for (x, font), lines in zip(columns, chunk):
+                        for line_number, line in enumerate(lines):
+                            commands.append(pdf_text(x, y - 13 - line_number * 12, line, 9, font))
+                    y -= row_height
+                    commands.append(f"0.72 0.83 0.74 RG 40 {y} m 555 {y} l S".encode())
+            y -= 8 if compact else 14
+
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+    ]
+    logo = b64decode(CR_PDF_LOGO_BASE64)
+    logo_width, logo_height = CR_PDF_LOGO_SIZE
+    logo_id = len(objects) + 1
+    logo_header = (f"<< /Type /XObject /Subtype /Image /Width {logo_width} /Height {logo_height} "
+                   f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(logo)} >>")
+    objects.append(logo_header.encode() + b"\nstream\n" + logo + b"\nendstream")
+    page_ids = []
+    for page_number, commands in enumerate(pages, 1):
+        commands.append(b"0.72 0.83 0.74 RG 40 49 m 555 49 l S")
+        commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
+        commands.append(pdf_text(483, 34, f"Página {page_number} / {len(pages)}", 8))
+        stream = compress(b"\n".join(commands), level=9)
+        refs = [f"/CRLogo {logo_id} 0 R"]
+        if page_number in photo_pages:
+            for name, (data, width, height, channels) in photo_pages[page_number]:
+                refs.append(f"/{name} {len(objects) + 1} 0 R")
+                color = "/DeviceGray" if channels == 1 else "/DeviceRGB"
+                image_header = (f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+                                f"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode /Length {len(data)} >>")
+                objects.append(image_header.encode() + b"\nstream\n" + data + b"\nendstream")
+        xobjects = f"/XObject << {' '.join(refs)} >>"
+        page_id = len(objects) + 1
+        page_ids.append(f"{page_id} 0 R")
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} >> /Contents {page_id + 1} 0 R >>".encode()
+        )
+        objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(page_ids)}] /Count {len(page_ids)} >>".encode()
+    output = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(output))
+        output.extend(f"{i} 0 obj\n".encode() + obj + b"\nendobj\n")
+    start = len(output)
+    output.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        output.extend(f"{offset:010d} 00000 n \n".encode())
+    output.extend(f"trailer\n<< /Root 1 0 R /Size {len(offsets)} >>\nstartxref\n{start}\n%%EOF\n".encode())
+    return bytes(output)
+
+
+def init_equipment():
+    with connect(EQUIPMENT_DB) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS inspections (
+                id INTEGER PRIMARY KEY, equipment TEXT NOT NULL,
+                reviewed_at TEXT NOT NULL, username TEXT NOT NULL,
+                answers TEXT NOT NULL, notes TEXT NOT NULL, severity INTEGER NOT NULL,
+                action TEXT, closed_by TEXT, closed_at TEXT
+            )
+        """)
+        columns = {column[1] for column in db.execute("PRAGMA table_info(inspections)")}
+        for column in ("operator_name", "operator_id", "operator_job", "signed_at"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE inspections ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        db.execute("CREATE INDEX IF NOT EXISTS equipment_history ON inspections(equipment, id)")
+
+
+def local_timestamp():
+    return datetime.now(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def save_inspection(key, form, username):
+    _, items = EQUIPMENT[key]
+    operator = tuple(form.get(field, [""])[0].strip() for field in ("operador", "identificacion", "cargo"))
+    if any(not value or len(value) > limit for value, limit in zip(operator, (120, 40, 100))):
+        raise ValueError("Completa el nombre, la identificación y el cargo del operador.")
+    day = form.get("fecha", [""])[0]
+    hour = form.get("hora", [""])[0]
+    if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) or not fullmatch(r"[0-9]{2}:[0-9]{2}", hour):
+        raise ValueError("Registra la fecha y la hora de la inspección.")
+    timestamp = f"{date.fromisoformat(day)} {time.fromisoformat(hour):%H:%M}:00"
+    answers = []
+    severity = 0
+    for i, (_, label, safety_related, optional) in enumerate(equipment_points(items)):
+        state = form.get(f"item{i}", [""])[0]
+        if state not in CHECK_STATES or (state == "na" and not optional):
+            raise ValueError("Selecciona un estado para cada punto del checklist.")
+        if state == "issue" and safety_related:
+            state = "critical"
+        level = {"ok": 0, "na": 0, "pending": 1, "issue": 2, "critical": 3}[state]
+        severity = max(severity, level)
+        observation = form.get(f"obs{i}", [""])[0].strip()
+        if len(observation) > 600:
+            raise ValueError("Cada observación admite hasta 600 caracteres.")
+        if state == "na" and not observation:
+            raise ValueError(f"Indica por qué no aplica: {label}.")
+        if state in ("issue", "critical") and not observation:
+            raise ValueError(f"Describe el hallazgo en {label}.")
+        answers.append((label, state, observation))
+    notes = form.get("novedades", [""])[0].strip()
+    if len(notes) > 2000:
+        raise ValueError("Las novedades admiten hasta 2.000 caracteres.")
+    with connect(EQUIPMENT_DB) as db:
+        db.execute("""
+            INSERT INTO inspections(equipment, reviewed_at, username, answers, notes, severity,
+                                    operator_name, operator_id, operator_job, signed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp()))
+
+
+def close_alert(key, form, username):
+    identifier = form.get("alerta", [""])[0]
+    action = form.get("intervencion", [""])[0].strip()
+    if not identifier.isascii() or not identifier.isdecimal() or len(identifier) > 18:
+        raise ValueError("Alerta inválida.")
+    if not 1 <= len(action) <= 1000:
+        raise ValueError("Registra la intervención realizada y la verificación del responsable.")
+    with connect(EQUIPMENT_DB) as db:
+        updated = db.execute("""
+            UPDATE inspections SET action = ?, closed_by = ?, closed_at = ?
+            WHERE id = ? AND equipment = ? AND severity = 3 AND closed_at IS NULL
+        """, (action, username, local_timestamp(), int(identifier), key))
+        if updated.rowcount != 1:
+            raise ValueError("La alerta ya se cerró o no corresponde a este equipo.")
+
+
+def equipment_overview():
+    cards = []
+    with connect(EQUIPMENT_DB) as db:
+        for key, (name, _) in EQUIPMENT.items():
+            latest = db.execute(
+                "SELECT severity FROM inspections WHERE equipment = ? ORDER BY id DESC LIMIT 1", (key,)
+            ).fetchone()
+            active = db.execute(
+                "SELECT COUNT(*) FROM inspections WHERE equipment = ? AND severity = 3 AND closed_at IS NULL",
+                (key,),
+            ).fetchone()[0]
+            if active:
+                label, style = f"Alertas críticas activas: {active}", "critical"
+            elif latest and latest[0] == 3:
+                label, style = "Última alerta cerrada", "pending"
+            elif latest:
+                label, style = INSPECTION_STATES[latest[0]]
+            else:
+                label, style = "Sin inspecciones", "pending"
+            cards.append(
+                f'<a class="card interactive-card" data-alert="{str(bool(active)).lower()}" href="/equipos/{key}">'
+                f'<span class="card-art">{equipment_icon(key)}</span><strong>{name}</strong>'
+                f'<span class="equipment-state {style}">{label}</span>'
+                '<span class="card-action">Abrir ficha</span></a>'
+            )
+    return f"""
+<a class="back" href="/">Volver al inicio</a>
+<div id="equipment-controls" class="equipment-controls" role="group" aria-label="Filtrar equipos" hidden>
+<button type="button" aria-pressed="true" data-filter="all">Todos</button>
+<button type="button" aria-pressed="false" data-filter="alerts">Con alertas críticas</button>
+</div>
+<nav id="equipment-grid" class="equipment-grid" aria-label="Equipos">{''.join(cards)}</nav>
+<p id="equipment-empty" class="equipment-empty" role="status" hidden>No hay equipos con alertas críticas activas.</p>
+<script>
+(() => {{
+  const controls = document.getElementById('equipment-controls');
+  const buttons = controls.querySelectorAll('[data-filter]');
+  const cards = document.querySelectorAll('#equipment-grid [data-alert]');
+  const empty = document.getElementById('equipment-empty');
+  controls.hidden = false;
+  for (const button of buttons) {{
+    button.addEventListener('click', () => {{
+      const alertsOnly = button.dataset.filter === 'alerts';
+      let visible = 0;
+      for (const card of cards) {{
+        card.hidden = alertsOnly && card.dataset.alert !== 'true';
+        if (!card.hidden) visible++;
+      }}
+      for (const option of buttons) {{
+        option.setAttribute('aria-pressed', String(option === button));
+      }}
+      empty.hidden = visible !== 0;
+    }});
+  }}
+}})();
+</script>
+"""
+
+
+def domat_checklist_table(items, values):
+    rows = []
+    for i, (_, label, _, optional) in enumerate(equipment_points(items)):
+        selected = values.get(f"item{i}", [""])[0]
+        observation = escape(values.get(f"obs{i}", [""])[0])
+        def choice(value, caption, enabled=True):
+            checked = " checked" if value == selected else ""
+            disabled = " disabled" if not enabled else ""
+            return (f'<input type="radio" name="item{i}" value="{value}" '
+                    f'aria-label="{escape(caption + ": " + label, quote=True)}"{checked}{disabled}'
+                    f'{" required" if value == "ok" else ""}>')
+        rows.append(
+            f'<tr><td>{i + 1}</td><th scope="row">{escape(label)}</th>'
+            f'<td>{choice("ok", "Sí")}</td><td>{choice("issue", "No")}</td>'
+            f'<td>{choice("na", "No aplica", optional) if optional else "—"}</td>'
+            f'<td><textarea name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
+            f'<label class="domat-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
+        )
+    return ('<div class="table-wrap domat-table"><table aria-label="Checklist diario de la planta Domat">'
+            '<thead><tr><th>N.º</th><th>Condición a revisar</th><th>Sí</th><th>No</th>'
+            '<th>No aplica</th><th>Observaciones</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
+
+
+def equipment_detail(key, token, username, feedback="", error=False, day="", values=None):
+    name, items = EQUIPMENT[key]
+    values = values or {}
+    now = local_timestamp()
+    def attr(field, default=""):
+        return escape(values.get(field, [default])[0], quote=True)
+    with connect(EQUIPMENT_DB) as db:
+        active = db.execute("""
+            SELECT id, reviewed_at, notes, answers FROM inspections
+            WHERE equipment = ? AND severity = 3 AND closed_at IS NULL ORDER BY id DESC
+        """, (key,)).fetchall()
+        history = db.execute("""
+            SELECT id, reviewed_at, username, answers, notes, severity, action, closed_by,
+                   closed_at, operator_name, operator_id, operator_job, signed_at
+            FROM inspections WHERE equipment = ? AND (? = '' OR substr(reviewed_at, 1, 10) = ?)
+            ORDER BY reviewed_at DESC, id DESC
+        """, (key, day, day)).fetchall()
+    token_input = f'<input type="hidden" name="sesion" value="{escape(token, quote=True)}">'
+    alerts = []
+    for identifier, date, notes, answers in active:
+        findings = "".join(
+            f'<li>{escape(label)}{": " + escape(obs) if obs else ""}</li>'
+            for label, state, obs in check_answers(answers) if state == "critical"
+        )
+        close_form = ""
+        if username == ADMIN_USERNAME:
+            close_form = f"""
+<form method="post" action="/equipos/{key}/cerrar" class="check-form">
+{token_input}<input type="hidden" name="alerta" value="{identifier}">
+<label>Intervención realizada y verificación del responsable
+<textarea name="intervencion" maxlength="1000" rows="2" required></textarea></label>
+<div><button type="submit">Registrar intervención y cerrar alerta</button></div>
+</form>"""
+        alerts.append(f'<section class="module equipment-alert" role="alert">'
+                      f'<h2>Intervención inmediata</h2><p>{escape(date)}</p><ul>{findings}</ul>'
+                      f'<p class="notes">{escape(notes)}</p>'
+                      '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
+                      f'{close_form}</section>')
+    checklist = {}
+    for i, (system, label, important, optional) in enumerate(equipment_points(items)):
+        selected = values.get(f"item{i}", [""])[0]
+        options = "".join(
+            f'<option value="{value}"{" selected" if value == selected else ""}>{caption}</option>'
+            for value, caption in CHECK_STATES.items() if value != "na" or optional
+        )
+        checklist.setdefault(system, []).append(
+            f'<fieldset class="check-point" id="componente-{i + 1}"><legend>{i + 1}. {escape(label)}'
+            f'{" · Seguridad" if important else ""}</legend>'
+            f'<label>Estado<select name="item{i}" required><option value="">Seleccionar estado</option>{options}</select></label>'
+            f'<label>Observaciones<textarea name="obs{i}" rows="2" maxlength="600">{attr(f"obs{i}")}</textarea></label></fieldset>'
+        )
+    grouped_checklist = "".join(
+        f'<section class="equipment-check-group"><h3>{escape(system)} '
+        f'<small>({len(points)} puntos)</small></h3>{"".join(points)}</section>'
+        for system, points in checklist.items()
+    )
+    domat = key == "domat"
+    if domat:
+        grouped_checklist = domat_checklist_table(items, values)
+    operator_fields = f"""
+<label>Nombre del operador<input name="operador" maxlength="120" value="{attr('operador')}" required></label>
+<label>Cédula<input name="identificacion" maxlength="40" value="{attr('identificacion')}" required></label>
+<label>Cargo<input name="cargo" maxlength="100" value="{attr('cargo')}" required></label>
+"""
+    guidance = ("Marca Sí cuando el punto esté conforme y No cuando encuentres una novedad. "
+                "Cuando un punto no pueda revisarse, marca Sin verificar en Observaciones. "
+                "Justifica las respuestas No y No aplica."
+                if domat else
+                "Registra cada pieza desde los puntos de inspección autorizados. Marca Sin verificar si requiere desmontaje o acceso restringido. Justifica las novedades y los componentes opcionales no instalados.")
+    records = []
+    for identifier, when, reviewer, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at in history:
+        label = INSPECTION_STATES[severity][0]
+        points = "".join(
+            f'<li>{escape(text)} — {CHECK_STATES[state]}'
+            f'{": " + escape(observation) if observation else ""}</li>'
+            for text, state, observation in check_answers(answers)
+        )
+        operator_details = " · ".join(escape(value) for value in (operator, document, job) if value)
+        closure = (
+            f'<p class="notes">Cierre por {escape(closer)} · {escape(closed_at)}<br>{escape(action)}</p>'
+            if closed_at else ""
+        )
+        signature = (
+            f'Firma confirmada por {escape(reviewer)} · {escape(signed_at)}'
+            if signed_at else 'Sin firma registrada.'
+        )
+        records.append(f'<details><summary>{escape(when)} · {escape(reviewer)} · {label}</summary>'
+                       f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
+                       f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}</details>' )
+    message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
+    return f"""
+<a class="back" href="/equipos">Volver a Equipos</a>
+{message}{''.join(alerts)}
+<section class="module"><h2>{"Checklist diario de maquinaria" if domat else "Checklist diario de piezas"}</h2>
+<p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
+<form class="check-form" method="post" action="/equipos/{key}/inspecciones">
+{token_input}
+<div class="sample-form">
+<label>{"Máquina" if domat else "Equipo"}<input value="{escape(name, quote=True)}" readonly></label>
+<label>Fecha<input type="date" name="fecha" value="{attr('fecha', now[:10])}" required></label>
+<label>Hora<input type="time" name="hora" value="{attr('hora', now[11:16])}" required></label>
+{operator_fields if domat else ""}
+</div>
+{grouped_checklist}
+<label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
+<fieldset class="check-point signature-block">
+<legend>Firma del operador</legend>
+{operator_fields if not domat else ""}
+<label>Contraseña de la cuenta activa
+<input name="firma" type="password" autocomplete="current-password" maxlength="128" required></label>
+<p class="wide">Al firmar, confirmas esta inspección con la cuenta <b>{escape(username)}</b>.</p>
+</fieldset>
+<div><button type="submit">Firmar y guardar inspección</button></div>
+</form></section>
+<section class="module"><h2>Historial de inspecciones</h2>
+<form class="report-actions" method="get" action="/equipos/{key}">
+<label>Filtrar por fecha <input type="date" name="dia" value="{escape(day, quote=True)}"></label>
+<button type="submit">Filtrar</button><a href="/equipos/{key}">Ver todos</a></form>
+{''.join(records) or '<p>Aún no hay inspecciones registradas.</p>'}</section>
+"""
+
+
+WORK_DB = Path(__file__).with_name("obra.sqlite3")
+WORK_CATEGORIES = ("Preliminares", "Movimiento de tierras", "Cimentación", "Estructura", "Concreto",
+                   "Mampostería", "Instalaciones", "Acabados", "Urbanismo", "Otros")
+WORK_UNITS = ("m³", "m²", "m", "kg", "t", "und", "jornada", "hora", "global", "Otra")
+WORK_EVENTS = ("Avance", "Retraso", "Incidencia técnica", "Suministro", "Equipo", "Calidad", "Seguridad", "Otro")
+WORK_CONCEPTS = {
+    "programa": ("Contrastar avance y programación", "Se recomienda contrastar las cantidades ejecutadas con el cronograma vigente por frente y actividad."),
+    "restricciones": ("Revisar restricciones del siguiente corte", "Se propone verificar las restricciones de personal, equipos y suministro antes de programar el siguiente corte."),
+    "calidad": ("Revisar hallazgos y registros de calidad", "Se recomienda cerrar las novedades de calidad con sus registros y evidencia de seguimiento."),
+    "equipos": ("Revisar disponibilidad de equipos", "Se propone verificar la disponibilidad de los equipos y el cierre de las alertas aplicables."),
+    "cantidades": ("Conciliar cantidades con el responsable", "Se recomienda conciliar las cantidades del corte con el responsable de la actividad antes de su validación."),
+}
+
+
+def init_work():
+    with connect(WORK_DB) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS activities (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                area TEXT NOT NULL, responsible TEXT NOT NULL, unit TEXT NOT NULL,
+                plan_quantity TEXT NOT NULL, plan_start TEXT NOT NULL, plan_end TEXT NOT NULL,
+                notes TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS work_cuts (
+                id INTEGER PRIMARY KEY, activity_id INTEGER NOT NULL REFERENCES activities(id),
+                cut_day TEXT NOT NULL, quantity TEXT NOT NULL, notes TEXT NOT NULL,
+                request_id TEXT NOT NULL UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS work_cuts_activity ON work_cuts(activity_id, cut_day);
+            CREATE TABLE IF NOT EXISTS work_events (
+                id INTEGER PRIMARY KEY, event_day TEXT NOT NULL,
+                activity_id INTEGER REFERENCES activities(id), category TEXT NOT NULL,
+                notes TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE
+            );
+        """)
+
+
+def work_number(value):
+    label = format(value, "f")
+    return label.rstrip("0").rstrip(".") if "." in label else label
+
+
+def work_field(form, key, limit, required=True):
+    value = form.get(key, [""])[0].strip()
+    if len(value) > limit or (required and not value):
+        raise ValueError("Completa o corrige el campo " + key.replace("_", " ") + ".")
+    return value
+
+
+def work_date(form, key):
+    value = work_field(form, key, 10)
+    if not valid_fundida_day(value):
+        raise ValueError("Selecciona una fecha válida.")
+    return value
+
+
+def work_quantity(form, key):
+    value = work_field(form, key, 18).replace(",", ".")
+    if not fullmatch(r"[0-9]{1,12}(?:[.][0-9]{1,4})?", value) or Decimal(value) <= 0:
+        raise ValueError("Registra una cantidad positiva, con hasta cuatro decimales.")
+    return work_number(Decimal(value))
+
+
+def save_work(form, action):
+    with connect(WORK_DB) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        if action == "actividad":
+            start, end = work_date(form, "inicio"), work_date(form, "fin")
+            if end < start:
+                raise ValueError("La fecha de fin debe ser igual o posterior a la de inicio.")
+            category = work_field(form, "capitulo", 40)
+            unit = work_field(form, "unidad", 12)
+            if category not in WORK_CATEGORIES or unit not in WORK_UNITS:
+                raise ValueError("Selecciona un capítulo y una unidad de la lista.")
+            if unit == "Otra":
+                unit = work_field(form, "otra_unidad", 24)
+            values = (work_field(form, "actividad", 140), category, work_field(form, "frente", 100, False),
+                      work_field(form, "responsable", 100, False), unit,
+                      work_quantity(form, "cantidad_programada"), start, end,
+                      work_field(form, "observaciones", 1500, False))
+            identifier = work_field(form, "id", 18, False)
+            if identifier:
+                if not fullmatch(r"[0-9]{1,18}", identifier):
+                    raise ValueError("Actividad inválida.")
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT unit FROM activities WHERE id=?", (int(identifier),)).fetchone()
+                if not existing:
+                    raise ValueError("La actividad no existe.")
+                if existing[0] != unit and db.execute("SELECT 1 FROM work_cuts WHERE activity_id=?", (int(identifier),)).fetchone():
+                    raise ValueError("La unidad de una actividad con cortes registrados no puede cambiarse.")
+                db.execute("""UPDATE activities SET name=?, category=?, area=?, responsible=?, unit=?,
+                              plan_quantity=?, plan_start=?, plan_end=?, notes=? WHERE id=?""", (*values, int(identifier)))
+            else:
+                db.execute("""INSERT INTO activities(name,category,area,responsible,unit,plan_quantity,plan_start,plan_end,notes)
+                              VALUES(?,?,?,?,?,?,?,?,?)""", values)
+            return
+        day = work_date(form, "fecha")
+        request_id = work_field(form, "solicitud", 48)
+        if not fullmatch(r"[A-Za-z0-9_-]{20,48}", request_id):
+            raise ValueError("Actualiza el formulario antes de guardar.")
+        activity = work_field(form, "actividad_id", 18, action == "corte")
+        if activity and (not fullmatch(r"[0-9]{1,18}", activity) or not db.execute("SELECT 1 FROM activities WHERE id=?", (int(activity),)).fetchone()):
+            raise ValueError("Selecciona una actividad válida.")
+        activity_id = int(activity) if activity else None
+        if action == "corte":
+            quantity = work_quantity(form, "cantidad_ejecutada")
+            notes = work_field(form, "observaciones", 1500, False)
+            db.execute("""INSERT INTO work_cuts(activity_id,cut_day,quantity,notes,request_id)
+                          VALUES(?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING""",
+                       (activity_id, day, quantity, notes, request_id))
+        else:
+            category = work_field(form, "tipo_novedad", 40)
+            if category not in WORK_EVENTS:
+                raise ValueError("Selecciona un tipo de novedad de la lista.")
+            notes = work_field(form, "detalle", 2000)
+            db.execute("""INSERT INTO work_events(event_day,activity_id,category,notes,request_id)
+                          VALUES(?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING""",
+                       (day, activity_id, category, notes, request_id))
+
+
+def work_data():
+    with connect(WORK_DB) as db:
+        db.row_factory = Row
+        db.execute("BEGIN")
+        return (
+            db.execute("SELECT * FROM activities ORDER BY plan_start, id").fetchall(),
+            db.execute("SELECT * FROM work_cuts ORDER BY cut_day,id").fetchall(),
+            db.execute("SELECT * FROM work_events ORDER BY event_day,id").fetchall(),
+        )
+
+
+def work_progress(activity, cuts, day):
+    total = sum((Decimal(cut["quantity"]) for cut in cuts), Decimal(0))
+    plan = Decimal(activity["plan_quantity"])
+    progress = total / plan * 100
+    if total >= plan:
+        state = "Meta alcanzada" if total == plan else "Por encima de la meta"
+    elif day > activity["plan_end"]:
+        state = "Fuera de plazo"
+    elif total:
+        state = "En ejecución"
+    elif day >= activity["plan_start"]:
+        state = "Sin ejecución registrada"
+    else:
+        state = "Programada"
+    return total, progress, state
+
+
+def work_gantt(activities, cuts_by_activity, current):
+    if not activities:
+        return "<p>Registra una actividad para ver el cronograma.</p>"
+    dates = [day for a in activities for day in (a["plan_start"], a["plan_end"])]
+    dates += [cut["cut_day"] for cuts in cuts_by_activity.values() for cut in cuts]
+    first, last = map(date.fromisoformat, (min(dates), max(dates)))
+    span = (last - first).days + 1
+    def track(start, end, cls, caption):
+        offset = (date.fromisoformat(start) - first).days / span * 100
+        width = ((date.fromisoformat(end) - date.fromisoformat(start)).days + 1) / span * 100
+        return f'<span class="gantt-bar {cls}" style="left:{offset:.5f}%;width:{width:.5f}%" title="{escape(caption, quote=True)}"></span>'
+    ticks = sorted({round((span - 1) * i / 4) for i in range(5)})
+    labels = "".join(
+        f'<span style="left:{offset/max(span-1,1)*100:.5f}%">{(first+timedelta(days=offset)):%d/%m/%y}</span>'
+        for offset in ticks
+    )
+    rows = []
+    for activity in activities:
+        cuts = cuts_by_activity.get(activity["id"], [])
+        total, percent, _ = work_progress(activity, cuts, current)
+        planned = track(activity["plan_start"], activity["plan_end"], "planned",
+                        f'Programación: {activity["plan_start"]} a {activity["plan_end"]}')
+        actual = ""
+        if cuts:
+            actual = track(cuts[0]["cut_day"], cuts[-1]["cut_day"], "actual",
+                           f'Ejecución registrada: {cuts[0]["cut_day"]} a {cuts[-1]["cut_day"]}')
+        rows.append(f'<div class="gantt-row"><div><b>{escape(activity["name"])}</b>'
+                    f'<small>{escape(activity["plan_start"])} a {escape(activity["plan_end"])} · {percent:.1f}% ejecutado</small></div>'
+                    f'<div class="gantt-track">{planned}{actual}</div></div>')
+    return f'<div class="work-gantt-wrap"><div class="work-gantt"><div class="gantt-row"><b>Actividad</b><div class="gantt-axis">{labels}</div></div>{"".join(rows)}</div></div>'
+
+
+def work_dashboard(token, start, end, saved="", error="", editing=None, values=None, report_choices=(), report_note=""):
+    activities, cuts, events = work_data()
+    values = values or {}
+    current = concrete_today()
+    csrf = f'<input type="hidden" name="sesion" value="{escape(token, quote=True)}">'
+    def field(key, default=""):
+        return escape(values.get(key, [default])[0], quote=True)
+    activity = next((a for a in activities if a["id"] == editing), None)
+    if activity and not values:
+        stored_unit = activity["unit"]
+        values = {k: [str(v)] for k, v in {
+            "actividad":activity["name"], "capitulo":activity["category"], "frente":activity["area"],
+            "responsable":activity["responsible"], "unidad":stored_unit if stored_unit in WORK_UNITS else "Otra",
+            "otra_unidad":"" if stored_unit in WORK_UNITS else stored_unit, "id":activity["id"],
+            "cantidad_programada":activity["plan_quantity"], "inicio":activity["plan_start"],
+            "fin":activity["plan_end"], "observaciones":activity["notes"],
+        }.items()}
+    cuts_by = {}
+    for cut in cuts:
+        cuts_by.setdefault(cut["activity_id"], []).append(cut)
+    controls = [(str(a["id"]), f'{a["name"]} · {a["unit"]}') for a in activities]
+    per_activity = []
+    for a in activities:
+        group = cuts_by.get(a["id"], [])
+        through_end = [cut for cut in group if cut["cut_day"] <= end]
+        total, percent, state = work_progress(a, through_end, end)
+        period = sum((Decimal(cut["quantity"]) for cut in through_end if cut["cut_day"] >= start), Decimal(0))
+        a_id = a["id"]
+        per_activity.append(
+            f'<tr><th scope="row">{escape(a["name"])}</th><td>{escape(a["category"])}</td>'
+            f'<td>{escape(a["plan_quantity"])} {escape(a["unit"])}</td><td>{work_number(period)}</td>'
+            f'<td>{work_number(total)}</td><td>{percent:.1f}%</td><td>{escape(state)}</td>'
+            f'<td><a href="/obra?editar={a_id}#actividad-form">Editar</a></td></tr>'
+        )
+    names = {a["id"]: a["name"] for a in activities}
+    units = {a["id"]: a["unit"] for a in activities}
+    messages = (
+        f'<p role="alert" class="error">{escape(error)}</p>' if error else
+        '<p role="status">Registro guardado.</p>' if saved else ""
+    )
+    cut_list = "".join(
+        f'<li><b>{escape(c["cut_day"])} · {escape(names[c["activity_id"]])}</b> · {escape(c["quantity"])} {escape(units[c["activity_id"]])}'
+        f'{(" · " + escape(c["notes"])) if c["notes"] else ""}</li>'
+        for c in cuts if start <= c["cut_day"] <= end
+    ) or "<li>Sin cortes en este periodo.</li>"
+    event_list = "".join(
+        f'<li><b>{escape(n["event_day"])} · {escape(n["category"])}</b> · '
+        f'{escape(names.get(n["activity_id"], "General"))} · {escape(n["notes"])}</li>'
+        for n in events if start <= n["event_day"] <= end
+    ) or "<li>Sin novedades de Obra en este periodo.</li>"
+    concept_options = "".join(
+        f'<label class="work-check"><input name="conceptos" type="checkbox" value="{code}"{" checked" if code in report_choices else ""}> {label}</label>'
+        for code, (label, _) in WORK_CONCEPTS.items()
+    )
+    return f"""
+{messages}
+<div class="work-shortcuts report-actions">
+<a href="#actividad-form">Programar actividad</a><a href="#corte-form">Registrar corte</a>
+<a href="#novedad-form">Registrar novedad</a><a href="#informe-obra">Informe ejecutivo</a>
+</div>
+<section class="module"><h2>Programación y ejecución · Gantt</h2>
+<div class="gantt-legend"><span class="planned">Programación</span><span class="actual">Periodo con ejecución registrada</span></div>
+{work_gantt(activities, cuts_by, current)}
+</section>
+<section class="module" id="informe-obra"><h2>Seguimiento e informe ejecutivo</h2>
+<form action="/obra" method="get" class="sample-form">
+<label>Desde<input name="desde" type="date" value="{start}" required></label>
+<label>Hasta<input name="hasta" type="date" value="{end}" required></label>
+<fieldset class="wide sample-group"><legend>Constructor de conceptos</legend>
+{concept_options}
+<label>Concepto adicional (opcional)<textarea name="nota" maxlength="800" rows="2">{escape(report_note)}</textarea></label>
+</fieldset>
+<div class="wide report-actions"><button type="submit">Consultar periodo</button>
+<button type="submit" formaction="/obra/informe/pdf">Descargar informe ejecutivo</button></div>
+</form>
+<div class="table-wrap"><table><thead><tr><th>Actividad</th><th>Capítulo</th><th>Programado</th><th>Cantidad del corte</th><th>Acumulado al cierre</th><th>Avance físico</th><th>Estado</th><th>Acción</th></tr></thead>
+<tbody>{''.join(per_activity) or '<tr><td colspan="8">Sin actividades programadas.</td></tr>'}</tbody></table></div>
+<h3>Cortes del periodo</h3><ul class="work-list">{cut_list}</ul>
+<h3>Novedades de Obra</h3><ul class="work-list">{event_list}</ul>
+</section>
+<section class="module" id="actividad-form"><h2>{"Editar actividad" if activity else "Programar actividad"}</h2>
+<form action="/obra/actividad" method="post" class="sample-form">{csrf}
+<input type="hidden" name="id" value="{field('id')}">
+<label>Actividad<input name="actividad" maxlength="140" value="{field('actividad')}" required></label>
+<label>Capítulo{select_options("capitulo", ((v,v) for v in WORK_CATEGORIES), values.get("capitulo", [""])[0])}</label>
+<label>Frente o elemento<input name="frente" maxlength="100" value="{field('frente')}"></label>
+<label>Responsable<input name="responsable" maxlength="100" value="{field('responsable')}"></label>
+<label>Unidad{select_options("unidad", ((v,v) for v in WORK_UNITS), values.get("unidad", [""])[0])}</label>
+<label>Unidad personalizada (si elegiste Otra)<input name="otra_unidad" maxlength="24" value="{field('otra_unidad')}"></label>
+<label>Cantidad programada<input name="cantidad_programada" inputmode="decimal" maxlength="18" value="{field('cantidad_programada')}" required></label>
+<label>Inicio programado<input name="inicio" type="date" value="{field('inicio',current)}" required></label>
+<label>Fin programado<input name="fin" type="date" value="{field('fin',current)}" required></label>
+<label class="wide">Observaciones<textarea name="observaciones" maxlength="1500" rows="2">{field('observaciones')}</textarea></label>
+<div class="wide"><button type="submit">Guardar actividad</button> {('<a href="/obra#actividad-form">Cancelar edición</a>' if activity else '')}</div>
+</form></section>
+<section class="module" id="corte-form"><h2>Registrar corte de obra</h2>
+<p>Ingresa la cantidad ejecutada en este corte. El aplicativo calcula el acumulado.</p>
+<form action="/obra/corte" method="post" class="sample-form">{csrf}
+<input type="hidden" name="solicitud" value="{token_urlsafe(20)}">
+<label>Actividad{select_options("actividad_id", controls)}</label>
+<label>Fecha del corte<input type="date" name="fecha" value="{current}" required></label>
+<label>Cantidad ejecutada<input name="cantidad_ejecutada" inputmode="decimal" maxlength="18" required></label>
+<label class="wide">Observaciones<textarea name="observaciones" maxlength="1500" rows="2"></textarea></label>
+<div class="wide"><button type="submit"{' disabled' if not activities else ''}>Guardar corte</button></div></form>
+</section>
+<section class="module" id="novedad-form"><h2>Registrar novedad</h2>
+<form action="/obra/novedad" method="post" class="sample-form">{csrf}
+<input type="hidden" name="solicitud" value="{token_urlsafe(20)}">
+<label>Fecha<input type="date" name="fecha" value="{current}" required></label>
+<label>Tipo{select_options("tipo_novedad", ((v,v) for v in WORK_EVENTS))}</label>
+<label>Actividad (opcional){select_options("actividad_id", controls, blank="Novedad general")}</label>
+<label class="wide">Descripción<textarea name="detalle" maxlength="2000" rows="3" required></textarea></label>
+<div class="wide"><button type="submit">Guardar novedad</button></div></form>
+</section>
+"""
+
+
+def work_executive_report(start, end, concepts, note):
+    activities, cuts, events = work_data()
+    names = {a["id"]: a["name"] for a in activities}
+    cuts_by = {}
+    for cut in cuts:
+        if cut["cut_day"] <= end:
+            cuts_by.setdefault(cut["activity_id"], []).append(cut)
+    period_events = [n for n in events if start <= n["event_day"] <= end]
+    period_cuts = [c for c in cuts if start <= c["cut_day"] <= end]
+    with connect(SAMPLES_DB) as db:
+        concrete = db.execute("""
+            SELECT id,sample_date,sample_time,remision,elemento,slump,observaciones,metadata
+            FROM samples WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL
+            ORDER BY sample_date,sample_time,id
+        """, (start,end)).fetchall()
+    with connect(EQUIPMENT_DB) as db:
+        equipment = db.execute("""
+            SELECT id,equipment,reviewed_at,answers,notes,severity,action,closed_at FROM inspections
+            WHERE substr(reviewed_at,1,10) BETWEEN ? AND ? OR
+                (severity=3 AND substr(reviewed_at,1,10) <= ?
+                    AND (closed_at IS NULL OR substr(closed_at,1,10) >= ?))
+            ORDER BY reviewed_at,id
+        """, (start,end,end,start)).fetchall()
+    summary = [
+        ("Periodo", "", f"{start} a {end}, inclusive."),
+        ("Registros del periodo", "", f"{len(period_cuts)} cortes, {len(period_events)} novedades de Obra y {len(concrete)} mediciones de concreto."),
+        ("Equipos", "", "Incluye inspecciones del periodo y alertas críticas vigentes o cerradas durante el intervalo."),
+        ("Base del avance", "", "El corte suma las cantidades de las fechas seleccionadas. El avance acumulado compara la ejecución hasta la fecha de cierre con la cantidad programada vigente por actividad. Las unidades se mantienen separadas."),
+    ]
+    work_rows = []
+    delayed = []
+    for a in activities:
+        group = cuts_by.get(a["id"], [])
+        total, percent, state = work_progress(a, group, end)
+        period = sum((Decimal(c["quantity"]) for c in group if c["cut_day"] >= start), Decimal(0))
+        if state == "Fuera de plazo":
+            delayed.append(a["name"])
+        details = f'{a["category"]} · Programación: {a["plan_start"]} a {a["plan_end"]}.'
+        if a["area"]:
+            details += f' Frente: {a["area"]}.'
+        if a["responsible"]:
+            details += f' Responsable: {a["responsible"]}.'
+        details += (f' Meta: {a["plan_quantity"]} {a["unit"]}; corte: {work_number(period)} {a["unit"]}; '
+                    f'acumulado: {work_number(total)} {a["unit"]}; avance: {percent:.1f} %. Estado: {state}.')
+        in_period = [c for c in group if c["cut_day"] >= start]
+        if group:
+            details += f' Primera y última ejecución registrada al cierre: {group[0]["cut_day"]} a {group[-1]["cut_day"]}.'
+        for cut in in_period:
+            details += f'\nCorte {cut["cut_day"]}: {cut["quantity"]} {a["unit"]}.'
+            if cut["notes"]:
+                details += " " + cut["notes"]
+        if a["notes"]:
+            details += "\nObservación de programación: " + a["notes"]
+        work_rows.append((f'Actividad {a["id"]:04d}', "", f'{a["name"]}. {details}'))
+    concrete_rows = []
+    concrete_flags = 0
+    for identifier, day, hour, remision, element, reading, notes, raw in concrete:
+        metadata = json.loads(raw)
+        comparison = concrete_comparison(reading, metadata)
+        concrete_flags += comparison == "Fuera del intervalo"
+        unit = measurement_settings(metadata)[1]
+        detail = f"{element_identification(element, metadata)} · {measurement_label(reading, metadata)} {unit} · {comparison}."
+        extras = [f"Remisión {remision}" if remision else "", metadata.get("mezcla", ""),
+                  notes, guided_concept(metadata)]
+        tests = additional_test_results(metadata)
+        if tests:
+            extras.append(" · ".join(f"{label}: {value}" for label, value in tests))
+        concrete_rows.append((f"Concreto {identifier:05d} · {day} {hour}", "", " ".join([detail, *filter(None, extras)])))
+    equipment_rows = []
+    open_alerts = 0
+    for identifier, key, reviewed, answers, notes, severity, action, closed_at in equipment:
+        name = EQUIPMENT.get(key, (key,))[0]
+        detail = f"{name}. {INSPECTION_STATES[severity][0]}."
+        if severity == 3:
+            if closed_at and closed_at[:10] <= end:
+                detail += f" Alerta cerrada el {closed_at}."
+                if action:
+                    detail += f" Intervención: {action}"
+            else:
+                open_alerts += 1
+                detail += " Alerta crítica vigente al cierre del periodo."
+        if notes:
+            detail += "\nNovedad general: " + notes
+        for component, state, observation in check_answers(answers):
+            if observation or state in ("issue", "critical", "pending"):
+                detail += f"\n{component}: {CHECK_STATES[state]}."
+                if observation:
+                    detail += f" {observation}"
+        equipment_rows.append((f"Inspección {identifier:05d} · {reviewed}", "", detail))
+    event_rows = [
+        (f'{n["event_day"]} · {n["category"]}', "", f'{names.get(n["activity_id"], "Novedad general")}: {n["notes"]}')
+        for n in period_events
+    ]
+    conclusions = [("Balance de seguimiento", "", f"{len(delayed)} actividades fuera de plazo al cierre, {concrete_flags} lecturas de concreto fuera del intervalo y {open_alerts} alertas críticas de equipos vigentes.")]
+    if delayed:
+        conclusions.append(("Actividades fuera de plazo", "", " · ".join(delayed)))
+    conclusions.extend(("Concepto de seguimiento", "", WORK_CONCEPTS[code][1]) for code in concepts)
+    if note:
+        conclusions.append(("Concepto adicional", "", note))
+    sections = [
+        ("01 · Resumen ejecutivo", summary),
+        ("02 · Obra: programación y cortes", work_rows or [("Actividades", "", "Sin actividades programadas.")]),
+        ("03 · Concreto: ensayos y novedades", concrete_rows or [("Registros", "", "Sin ensayos de concreto en el periodo.")]),
+        ("04 · Equipos: inspecciones y novedades", equipment_rows or [("Registros", "", "Sin inspecciones ni alertas aplicables al periodo.")]),
+        ("05 · Novedades de Obra", event_rows or [("Registros", "", "Sin novedades de Obra en el periodo.")]),
+        ("06 · Concepto ejecutivo y seguimiento", conclusions),
+    ]
+    return checklist_pdf(f"Periodo: {start} a {end}", None, sections, executive=True)
+
+
+class AppHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.respond(include_body=True)
+
+    def do_HEAD(self):
+        self.respond(include_body=False)
+
+    def session_token(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        entry = cookie.get("obra_session")
+        return entry.value if entry else ""
+
+    def redirect(self, path, token=None):
+        self.send_response(303)
+        self.send_header("Location", path)
+        self.send_header("Cache-Control", "no-store")
+        if token is not None:
+            lifetime = SESSION_SECONDS if token else 0
+            self.send_header(
+                "Set-Cookie",
+                f"obra_session={token}; Path=/; Max-Age={lifetime}; HttpOnly; SameSite=Strict" + ("; Secure" if PUBLIC_ORIGIN else ""),
+            )
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def send_page(self, status, title, content, include_body=True, login=False):
+        token = self.session_token()
+        username = self.server.accounts.current_user(token) if not login else None
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        navigation, account = app_navigation(username, token, path) if username else ("", "")
+        body = page(title, content, navigation, account, login).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        if include_body:
+            self.wfile.write(body)
+
+    def login_page(self, include_body=True, failed=False):
+        message = (
+            '<p class="error" role="alert">Usuario o contraseña incorrectos.</p>'
+            if failed else ""
+        )
+        content = f"""
+<div class="login">
+<p>Ingresa con tu cuenta para abrir el panel de trabajo.</p>
+{message}
+<form method="post" action="/ingresar">
+<label for="login-user">Usuario
+<input id="login-user" name="usuario" autocomplete="username" autocapitalize="none" maxlength="40" required></label>
+<div class="password-field">
+<label for="login-password">Contraseña</label>
+<div class="password-wrap">
+<input id="login-password" name="contrasena" type="password" autocomplete="current-password" maxlength="128" aria-describedby="login-caps" required>
+<button class="password-toggle" id="login-toggle" type="button" aria-label="Mostrar u ocultar contraseña" aria-pressed="false" aria-controls="login-password" title="Mostrar contraseña" hidden>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/><path class="eye-slash" d="m4 4 16 16"/></svg>
+</button>
+</div>
+</div>
+<p id="login-caps" class="caps-warning" role="status" hidden>Bloq Mayús está activado.</p>
+<button class="login-submit" type="submit">Ingresar</button>
+</form>
+</div>
+<script>
+(() => {{
+  const password = document.getElementById('login-password');
+  const toggle = document.getElementById('login-toggle');
+  const caps = document.getElementById('login-caps');
+  toggle.hidden = false;
+  toggle.addEventListener('click', () => {{
+    const visible = password.type === 'password';
+    password.type = visible ? 'text' : 'password';
+    toggle.setAttribute('aria-pressed', String(visible));
+    toggle.title = visible ? 'Ocultar contraseña' : 'Mostrar contraseña';
+  }});
+  const showCaps = event => {{
+    caps.hidden = !(event.getModifierState && event.getModifierState('CapsLock'));
+  }};
+  password.addEventListener('keydown', showCaps);
+  password.addEventListener('keyup', showCaps);
+  password.addEventListener('blur', () => {{ caps.hidden = true; }});
+}})();
+</script>
+"""
+        self.send_page(401 if failed else 200, "Iniciar sesión", content, include_body, login=True)
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
+        recording = path == "/concreto/asentamientos" or bool(modification)
+        work_action = fullmatch(r"/obra/(actividad|corte|novedad)", path)
+        equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar)", path)
+        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos") and not recording and not equipment_action and not work_action:
+            self.send_error(404)
+            return
+        origin = self.headers.get("Origin")
+        host, port = self.server.server_address
+        allowed_origins = (PUBLIC_ORIGIN,) if PUBLIC_ORIGIN else (f"http://{host}:{port}", f"http://localhost:{port}")
+        if origin and origin not in allowed_origins:
+            self.send_error(403)
+            return
+        length = self.headers.get("Content-Length", "")
+        if not length.isascii() or not length.isdecimal() or len(length) > 8:
+            self.send_error(400)
+            return
+        if int(length) > (12_000_000 if recording else 800_000 if equipment_action else 16384):
+            self.send_error(413)
+            return
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self.send_error(415)
+            return
+        try:
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 16 if work_action else 8 if path == "/usuarios" else 4)
+        except ValueError:
+            self.send_error(400)
+            return
+        previous_token = self.session_token()
+        accounts = self.server.accounts
+        if work_action:
+            username = accounts.current_user(previous_token)
+            submitted = form.get("sesion", [""])[0]
+            if (not username or "/obra" not in MODULE_ACCESS[role_of(username)]
+                or not compare_digest(previous_token.encode(), submitted.encode())):
+                self.send_error(403)
+                return
+            action = work_action[1]
+            try:
+                save_work(form, action)
+            except ValueError as error:
+                today = concrete_today()
+                identifier = form.get("id", [""])[0]
+                editing = int(identifier) if fullmatch(r"[0-9]{1,18}", identifier) else None
+                content = work_dashboard(previous_token, today[:8] + "01", today, error=str(error),
+                                         editing=editing, values=form if action == "actividad" else None)
+                self.send_page(400, "Obra", content)
+                return
+            self.redirect("/obra?guardado=1")
+            return
+        if equipment_action:
+            key, action = equipment_action.groups()
+            username = accounts.current_user(previous_token)
+            submitted = form.get("sesion", [""])[0]
+            if (not username or "/equipos" not in MODULE_ACCESS[role_of(username)]
+                or not compare_digest(previous_token.encode(), submitted.encode())
+                or (action == "cerrar" and username != ADMIN_USERNAME)):
+                self.send_error(403)
+                return
+            if key not in EQUIPMENT:
+                self.send_error(404)
+                return
+            try:
+                if action == "cerrar":
+                    close_alert(key, form, username)
+                else:
+                    password = form.pop("firma", [""])[0]
+                    if not accounts.verify_password(username, password):
+                        raise ValueError("La contraseña de la firma es incorrecta o está vacía. Revisa tus datos e inténtalo de nuevo.")
+                    if accounts.current_user(previous_token) != username:
+                        self.redirect("/ingresar")
+                        return
+                    save_inspection(key, form, username)
+            except ValueError as error:
+                content = equipment_detail(key, previous_token, username, str(error), error=True, values=form)
+                self.send_page(400, EQUIPMENT[key][0], content)
+                return
+            self.redirect(f"/equipos/{key}?guardado=1")
+            return
+        if path == "/concreto/disenos":
+            submitted = form.get("sesion", [""])[0]
+            if (accounts.current_user(previous_token) != ADMIN_USERNAME
+                or not compare_digest(previous_token.encode(), submitted.encode())):
+                self.send_error(403)
+                return
+            try:
+                concrete_admin_update(accounts, {**form, "accion": ["diseno"]})
+            except ValueError as error:
+                self.send_page(400, "Diseños de mezcla", concrete_design_page(previous_token, error=str(error), values=form))
+                return
+            self.redirect("/concreto/disenos?creado=1")
+            return
+        if path == "/usuarios":
+            submitted = form.get("sesion", [""])[0]
+            if (accounts.current_user(previous_token) != ADMIN_USERNAME
+                or not compare_digest(previous_token.encode(), submitted.encode())):
+                self.send_error(403)
+                return
+            username = form.get("usuario", [""])[0].strip().lower()
+            password = form.get("contrasena", [""])[0]
+            try:
+                if form.get("accion"):
+                    concrete_admin_update(accounts, form)
+                    self.redirect("/usuarios?actualizado=1")
+                    return
+                accounts.create_operator(username, password)
+            except ValueError as error:
+                self.send_page(400, "Usuarios", users_page(accounts, previous_token, error=str(error)))
+                return
+            self.redirect("/usuarios?creado=1")
+            return
+        if recording:
+            username = accounts.current_user(previous_token)
+            submitted = form.get("sesion", [""])[0]
+            if (not username or "/concreto" not in MODULE_ACCESS[role_of(username)]
+                or not compare_digest(previous_token.encode(), submitted.encode())):
+                self.send_error(403)
+                return
+            identifier = int(modification[2]) if modification else None
+            if modification and modification[1] == "eliminar":
+                revision = form.get("revision", [""])[0]
+                if not revision.isascii() or not revision.isdecimal() or len(revision) > 12:
+                    self.send_error(400)
+                    return
+                with connect(SAMPLES_DB) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT sample_date, revision FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
+                    if row is None or row[1] != int(revision):
+                        self.send_error(409, "Registro modificado o eliminado")
+                        return
+                    day = row[0]
+                    confirmed = form.get("confirmar") == ["si"]
+                    if confirmed:
+                        db.execute(
+                            "UPDATE samples SET deleted_at = ?, revision = revision + 1 "
+                            "WHERE id = ? AND deleted_at IS NULL AND revision = ?",
+                            (local_timestamp(), identifier, int(revision)),
+                        )
+                if confirmed:
+                    self.redirect(f"/concreto?fecha={day}&eliminado=1")
+                else:
+                    content = f"""
+<section class="module"><h2>¿Estás seguro de eliminar este archivo?</h2>
+<form method="post" action="/concreto/eliminar/{identifier}">
+<input type="hidden" name="sesion" value="{escape(previous_token, quote=True)}">
+<input type="hidden" name="revision" value="{revision}">
+<input type="hidden" name="confirmar" value="si">
+<button class="concrete-delete" type="submit">Sí, eliminar</button>
+<a href="/concreto?fecha={day}">Cancelar</a>
+</form></section>"""
+                    self.send_page(200, "Confirmar eliminación", content)
+                return
+            try:
+                save_sample(form, username, identifier)
+            except (ValueError, InvalidOperation) as error:
+                message = str(error) if isinstance(error, ValueError) else "Ingresa un valor válido de asentamiento."
+                content = concrete_page(previous_token, values=form, error=message, username=username, identifier=identifier)
+                self.send_page(400, "Concreto", content)
+                return
+            self.redirect(f"/concreto?fecha={form['fecha'][0].strip()}&guardado=1")
+            return
+        if path == "/salir":
+            submitted_token = form.get("sesion", [""])[0]
+            if not previous_token or not compare_digest(
+                previous_token.encode("utf-8"), submitted_token.encode("utf-8")
+            ):
+                self.send_error(403)
+                return
+            accounts.logout(previous_token)
+            self.redirect("/ingresar", "")
+            return
+
+        username = form.get("usuario", [""])[0].strip().lower()
+        password = form.get("contrasena", [""])[0]
+        client = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip() or self.client_address[0]
+        if not accounts.allow_login(client) or not LOGIN_SLOTS.acquire(blocking=False):
+            self.send_error(429, "Intenta de nuevo en un momento")
+            return
+        try:
+            token = accounts.login(username, password, previous_token)
+        finally:
+            LOGIN_SLOTS.release()
+        if token is None:
+            self.login_page(failed=True)
+            return
+        self.redirect("/", token)
+
+    def respond(self, include_body):
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        if path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            if include_body:
+                self.wfile.write(b"OK")
+            return
+        token = self.session_token()
+        username = self.server.accounts.current_user(token)
+        if not username:
+            if path == "/ingresar":
+                self.login_page(include_body)
+            else:
+                self.redirect("/ingresar")
+            return
+        if path == "/ingresar":
+            self.redirect("/")
+            return
+
+        allowed = MODULE_ACCESS[role_of(username)]
+        status = 200
+        if path == "/usuarios":
+            title = "Usuarios"
+            if username == ADMIN_USERNAME:
+                saved = urlsplit(self.path).query == "creado=1"
+                content = users_page(self.server.accounts, token, saved=saved, updated=urlsplit(self.path).query == "actualizado=1")
+            else:
+                status = 403
+                content = '<p>Esta pantalla está reservada para el administrador.</p><a href="/">Volver al inicio</a>'
+        elif path == "/equipos" and path in allowed:
+            title, content = "Equipos", equipment_overview()
+        elif path.startswith("/equipos/") and "/equipos" in allowed:
+            pdf_route = fullmatch(r"/equipos/([a-z-]+)/pdf/([0-9]{1,18})", path)
+            if pdf_route:
+                key, identifier = pdf_route.groups()
+                pdf = inspection_pdf(key, int(identifier)) if key in EQUIPMENT else None
+                if pdf is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", f'attachment; filename="checklist-{key}-{identifier}.pdf"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(pdf)))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(pdf)
+                return
+            key = path[len("/equipos/"):]
+            if key in EQUIPMENT:
+                title = EQUIPMENT[key][0]
+                feedback = "Registro guardado." if urlsplit(self.path).query == "guardado=1" else ""
+                day = parse_qs(urlsplit(self.path).query).get("dia", [""])[0]
+                if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+                    day = ""
+                content = equipment_detail(key, token, username, feedback, day=day)
+            else:
+                status, title = 404, "Equipo no encontrado"
+                content = '<a class="back" href="/equipos">Volver a Equipos</a>'
+        elif path in ("/obra", "/obra/informe/pdf"):
+            if "/obra" not in allowed:
+                self.send_error(403)
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            today = concrete_today()
+            start = query.get("desde", [today[:8] + "01"])[0]
+            end = query.get("hasta", [today])[0]
+            if not valid_fundida_day(start) or not valid_fundida_day(end) or end < start:
+                self.send_page(400, "Obra", work_dashboard(token, today[:8] + "01", today,
+                               error="Selecciona un periodo válido."), include_body)
+                return
+            concepts = list(dict.fromkeys(query.get("conceptos", [])))
+            note = query.get("nota", [""])[0].strip()
+            if len(note) > 800 or any(code not in WORK_CONCEPTS for code in concepts):
+                self.send_error(400, "Concepto invalido")
+                return
+            if path.endswith("/pdf"):
+                report = work_executive_report(start, end, concepts, note)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", f'attachment; filename="informe-obra-{start}-a-{end}.pdf"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(report)))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(report)
+                return
+            editing = query.get("editar", [""])[0]
+            editing = int(editing) if fullmatch(r"[0-9]{1,18}", editing) else None
+            title, content = "Obra", work_dashboard(token, start, end, query.get("guardado"), editing=editing, report_choices=concepts, report_note=note)
+        elif path == "/concreto/disenos":
+            if username != ADMIN_USERNAME:
+                self.send_error(403)
+                return
+            title, content = "Diseños de mezcla", concrete_design_page(token, saved=urlsplit(self.path).query == "creado=1")
+        elif path in ("/concreto", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
+            query = parse_qs(urlsplit(self.path).query)
+            day = query.get("fecha", [concrete_today()])[0]
+            if not valid_fundida_day(day):
+                self.send_error(400, "Fecha invalida")
+                return
+            if path == "/concreto/fundida/pdf":
+                if not can_build_concrete_report(username):
+                    self.send_error(403)
+                    return
+                report = fundida_report(day)
+                if report is None:
+                    title = "Informe diario de fundida"
+                    content = f'<p>No hay registros para {day}.</p><a href="/concreto?fecha={day}">Volver al historial</a>'
+                    status = 404
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/pdf")
+                    self.send_header("Content-Disposition", f'attachment; filename="fundida-{day}.pdf"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(report)))
+                    self.end_headers()
+                    if include_body:
+                        self.wfile.write(report)
+                    return
+            elif path == "/concreto/registrar":
+                title, content = "Concreto", concrete_page(token, day=day, username=username)
+            else:
+                title, content = "Concreto", concrete_history(day, query.get("guardado") == ["1"], token, username, query.get("eliminado") == ["1"])
+        elif path.startswith("/concreto/editar/") and "/concreto" in allowed:
+            match = fullmatch(r"/concreto/editar/([0-9]{1,18})", path)
+            values = load_concrete_edit(int(match[1])) if match else None
+            if values is None:
+                self.send_error(404)
+                return
+            title, content = "Concreto", concrete_page(token, day=values["fecha"][0], values=values, username=username, identifier=int(match[1]))
+        elif path.startswith("/concreto/informe/") and "/concreto" in allowed:
+            if not can_build_concrete_report(username):
+                self.send_error(403)
+                return
+            key = path.rsplit("/", 1)[-1]
+            report = sample_report(int(key)) if key.isascii() and key.isdecimal() and len(key) <= 18 else None
+            if report is None:
+                status, title = 404, "Informe no encontrado"
+                content = '<a href="/concreto">Volver a Concreto</a>'
+            else:
+                title, content = "Informe de asentamiento", report
+        elif path == "/":
+            cards = "".join(
+                f'<a class="card interactive-card" href="{route}" data-module="{route[1:]}">'
+                f'<span class="card-art">{module_art(route[1:])}</span>'
+                f'<span class="card-copy"><strong>{name}</strong><span>{MODULE_DESCRIPTIONS[route]}</span></span>'
+                f'<span class="card-action">Abrir {name}</span></a>'
+                for route, (name, _) in MODULES.items()
+                if route in allowed
+            )
+            title = "Panel de trabajo"
+            content = f'<nav class="dashboard-grid" aria-label="Módulos">{cards}</nav>'
+        else:
+            module = MODULES.get(path)
+            if module and path not in allowed:
+                status = 403
+                title = "Acceso restringido"
+                description = "Tu perfil no tiene permiso para abrir este módulo."
+            elif module:
+                title = module[0]
+                description = "Módulo listo para incorporar sus funciones."
+            else:
+                status = 404
+                title = "Página no encontrada"
+                description = "Revisa la dirección o vuelve al panel de trabajo."
+            content = (
+                f'<div class="module"><p>{description}</p>'
+                '<a href="/">Volver al inicio</a></div>'
+            )
+        self.send_page(status, title, content, include_body)
+
+
+def main():
+    hosted = bool(environ.get("PORT"))
+    if hosted and not PUBLIC_ORIGIN.startswith("https://"):
+        raise SystemExit("Define PUBLIC_ORIGIN con la URL HTTPS de la aplicación.")
+    port = int(environ.get("PORT", "8000"))
+    host = "0.0.0.0" if hosted else "127.0.0.1"
+    password = environ.get("OBRA_ADMIN_PASSWORD")
+    if not 16 <= len(password or "") <= 128:
+        raise SystemExit("Configura OBRA_ADMIN_PASSWORD con una contraseña de 16 a 128 caracteres.")
+    with ThreadingHTTPServer((host, port), AppHandler) as server:
+        server.accounts = Accounts(admin_password=password)
+        init_samples()
+        init_equipment()
+        init_work()
+        server.accounts.new_credentials.clear()
+        print(f"Gestión de Obra: {PUBLIC_ORIGIN or f'http://{host}:{port}'}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OSError as error:
+        raise SystemExit(f"No se pudo iniciar Gestión de Obra: {error}")
