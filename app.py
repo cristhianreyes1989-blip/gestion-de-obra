@@ -552,6 +552,15 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .sample-form .work-check input { width:1rem; min-height:1rem; accent-color:#187450; }
 .work-list { padding-left:1.25rem; }
 .work-list li { padding:.2rem 0; }
+
+.mix-photo-zone { padding:1rem; border:1px dashed #93b8a4; background:#eef7f1; border-radius:.85rem; }
+.mix-photo-controls { display:flex; flex-wrap:wrap; gap:.65rem; }
+.mix-photo-button { position:relative; display:inline-flex; align-items:center; min-height:2.75rem; padding:.5rem .9rem; border-radius:.6rem; background:#176444; color:white; font-weight:700; cursor:pointer; }
+.mix-photo-button.secondary { background:white; color:#17513b; border:1px solid #9ebfaf; }
+.mix-photo-button input { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
+.mix-photo-button:focus-within { outline:2px solid #187450; outline-offset:2px; }
+#mix-photo-preview { max-height:15rem; margin-top:.8rem; object-fit:contain; }
+#mix-photo-status { margin:.65rem 0 0; }
 """
 
 
@@ -1628,6 +1637,125 @@ def sector_control_rows(group):
     return rows
 
 
+MIX_PHOTO_SCRIPT = r"""
+<script>
+
+(() => {
+  const form = document.querySelector('#mix-design-form');
+  const inputs = [document.querySelector('#mix-camera'), document.querySelector('#mix-gallery')];
+  const preview = document.querySelector('#mix-photo-preview');
+  const status = document.querySelector('#mix-photo-status');
+  const save = form.querySelector('button[type="submit"]');
+  let currentPreview;
+  let attempt = 0;
+  let library;
+  const autoFilled = new Map();
+  function fill(field, candidates) {
+    if (candidates.length !== 1 || field.value.trim()) return;
+    field.value = candidates[0];
+    autoFilled.set(field, field.value);
+  }
+  function loadOCR() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (!library) library = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+      script.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error('OCR no disponible'));
+      script.onerror = reject;
+      document.head.append(script);
+    }).catch(error => { library = null; throw error; });
+    return library;
+  }
+  function extract(text) {
+    const lines = text.normalize('NFC').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const names = new Map();
+    const strengths = new Map();
+    const designLabel = /^(?:(?:nombre|c[oó]digo|referencia)(?:\s+(?:del?|de la)\s+(?:dise[nñ]o|mezcla)(?:\s+de\s+mezcla)?)|dise[nñ]o\s+de\s+mezcla|mezcla)\s*[:=–]\s*(.{2,100})$/i;
+    const strengthLabel = /\b(?:resistencia(?:\s+(?:a la compresi[oó]n|de dise[nñ]o|especificada|nominal))*|f\s*['’´]?\s*c)\b/i;
+    const strengthValue = /\b(\d{1,3}(?:[ .]\d{3})+|\d+(?:[.,]\d+)?)\s*(MPa|psi|kgf?\s*\/\s*cm[²2])(?=\s|[),;.]|$)/gi;
+    for (const line of lines) {
+      const design = line.match(designLabel);
+      if (design) names.set(design[1].trim().toLowerCase(), design[1].trim());
+      if (!strengthLabel.test(line)) continue;
+      for (const match of line.matchAll(strengthValue)) {
+        const unit = /^mpa$/i.test(match[2]) ? 'MPa' : match[2].toLowerCase().replace(/\s+/g, '');
+        const value = match[1].replace(/(?<=\d)\s+(?=\d)/g, ' ');
+        strengths.set(value.replace(/\s/g, '') + unit, value + ' ' + unit);
+      }
+    }
+    return {names:[...names.values()], strengths:[...strengths.values()]};
+  }
+  function listOptions(id, candidates) {
+    document.getElementById(id).replaceChildren(...candidates.map(value => {
+      const option = document.createElement('option');
+      option.value = value;
+      return option;
+    }));
+  }
+  for (const input of inputs) input.addEventListener('change', async () => {
+    const file = input.files[0];
+    if (!file) return;
+    input.value = '';
+    if (file.size > 20 * 1024 * 1024) {
+      status.textContent = 'Elige una foto de hasta 20 MB.';
+      return;
+    }
+    const active = ++attempt;
+    for (const [field, value] of autoFilled) {
+      if (field.value === value) field.value = '';
+    }
+    autoFilled.clear();
+    listOptions('mix-name-options', []);
+    listOptions('mix-strength-options', []);
+    if (currentPreview) URL.revokeObjectURL(currentPreview);
+    currentPreview = URL.createObjectURL(file);
+    preview.src = currentPreview;
+    preview.hidden = false;
+    save.disabled = true;
+    status.textContent = 'Preparando la lectura de la foto…';
+    let worker;
+    try {
+      const api = await loadOCR();
+      if (active !== attempt) return;
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, 2200 / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close();
+      worker = await api.createWorker('spa', 1, {
+        logger: message => {
+          if (active === attempt && message.status === 'recognizing text')
+            status.textContent = 'Leyendo la foto… ' + Math.round(message.progress * 100) + '%';
+        }
+      });
+      if (active !== attempt) return;
+      const { data } = await worker.recognize(canvas);
+      if (active !== attempt) return;
+      const { names, strengths } = extract(data.text);
+      listOptions('mix-name-options', names);
+      listOptions('mix-strength-options', strengths);
+      fill(form.elements.nombre_diseno, names);
+      fill(form.elements.resistencia_diseno, strengths);
+      const messages = [];
+      if (!names.length) messages.push('No se identificó el nombre o código. Diligéncialo o toma otra foto.');
+      if (names.length > 1) messages.push('Hay varios nombres o códigos. Escoge el correcto de la lista.');
+      if (!strengths.length) messages.push('No se encontró una resistencia con unidad junto a su etiqueta.');
+      if (strengths.length > 1) messages.push('Hay varias resistencias. Escoge la correspondiente al diseño.');
+      status.textContent = messages.length ? messages.join(' ') : 'Datos detectados. Compruébalos y pulsa Guardar diseño de mezcla.';
+    } catch {
+      if (active === attempt) status.textContent = 'No se pudo leer la foto. Puedes elegir otra o diligenciar el diseño manualmente.';
+    } finally {
+      if (worker) { try { await worker.terminate(); } catch {} }
+      if (active === attempt) save.disabled = false;
+    }
+  });
+})();
+</script>
+"""
+
+
 def concrete_design_page(token, saved=False, error="", values=None):
     values = values or {}
     notice = (
@@ -1644,14 +1772,27 @@ def concrete_design_page(token, saved=False, error="", values=None):
     ) or "<li>Aún no hay diseños registrados.</li>"
     return f"""
 <a class="back" href="/concreto">Volver a Concreto</a>
-<section class="module"><h2>Crear diseño de mezcla</h2>
+
+<section class="module mix-photo-section" aria-labelledby="mix-photo-title">
+<h2 id="mix-photo-title">Crear diseño desde una foto</h2>
+<div class="mix-photo-zone">
+<div class="mix-photo-controls">
+<label class="mix-photo-button">Tomar foto del diseño<input id="mix-camera" type="file" accept="image/*" capture="environment"></label>
+<label class="mix-photo-button secondary">Elegir foto<input id="mix-gallery" type="file" accept="image/*"></label>
+</div>
+<img id="mix-photo-preview" class="evidence" alt="Vista previa del diseño" hidden>
+<p id="mix-photo-status" role="status">Enfoca el nombre o código del diseño y la resistencia.</p>
+</div>
+</section><section class="module"><h2>Datos del diseño</h2>
 {notice}
-<form class="sample-form" action="/concreto/disenos" method="post">
+<form id="mix-design-form" class="sample-form" action="/concreto/disenos" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
-<label>Nombre del diseño<input name="nombre_diseno" maxlength="100" value="{name}" required></label>
-<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" maxlength="60" value="{resistance}" placeholder="Ej. 4000 psi"></label>
+<label>Nombre del diseño<input name="nombre_diseno" list="mix-name-options" maxlength="100" value="{name}" required></label>
+<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" list="mix-strength-options" maxlength="60" value="{resistance}" placeholder="Ej. 4000 psi"></label>
+<datalist id="mix-name-options"></datalist><datalist id="mix-strength-options"></datalist>
 <div class="wide"><button type="submit">Guardar diseño de mezcla</button></div></form></section>
 <section class="module"><h2>Diseños disponibles para el laboratorista</h2><ul>{registered}</ul></section>
+{MIX_PHOTO_SCRIPT}
 """
 
 
