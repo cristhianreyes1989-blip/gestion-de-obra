@@ -251,7 +251,17 @@ meter { width:100%; }
 .equipment-grid .card { grid-template-columns:1fr; gap:.7rem; }
 .check-point { border:1px solid var(--line); border-radius:.6rem; padding:.75rem; min-width:0; display:grid; grid-template-columns:1fr 2fr; gap:.75rem; }
 .signature-block { background:#eff7f6; grid-template-columns:repeat(2,minmax(0,1fr)); }
-.signature-block p { margin:0; }
+#equipment-inspection { gap:.65rem; }
+#equipment-inspection .inspection-meta { grid-template-columns:2fr 1fr 1fr; gap:.55rem; }
+#equipment-inspection .check-point { padding:.55rem .7rem; gap:.55rem; }
+#equipment-inspection .equipment-check-group { gap:.45rem; }
+#equipment-inspection .domat-table :is(th,td) { padding:.32rem; }
+#equipment-inspection .domat-table table { min-width:32rem; }
+@media (max-width:560px) {
+  #equipment-inspection .inspection-meta { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #equipment-inspection .inspection-meta label:first-child { grid-column:1 / -1; }
+  #equipment-inspection .signature-block { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
 .equipment-check-group { display:grid; gap:.75rem; }
 .equipment-check-group h3 { background:#e2f0e6; border-left:4px solid #187450; padding:.65rem .8rem; margin:.65rem 0 0; }
 .equipment-check-group small { font-weight:500; }
@@ -2436,8 +2446,6 @@ def inspection_pdf(key, identifier):
         ("Datos de la inspección", [
             ("Máquina", "", EQUIPMENT[key][0]),
             ("Fecha y hora", "", when),
-            ("Operador", "", operator or "Sin consignar"),
-            ("Responsable del registro", "", user),
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
         ]),
         *grouped.items(),
@@ -2449,21 +2457,15 @@ def inspection_pdf(key, identifier):
              f"{closed_at} · {closer}" if closed_at else "Intervención inmediata pendiente de cierre."),
             ("Intervención documentada", "", action or "Sin intervención registrada."),
         ]))
-    sections.append(("Firma del operador", [
-        ("Nombre", "", operator or "Sin datos en el registro original"),
-        ("Cédula y cargo", "", f"{document or 'Sin dato'} · {job or 'Sin dato'}"),
-        ("Validación", "Confirmada" if signed_at else "Sin firma",
-         f"{user} · {signed_at} · Hora de Colombia" if signed_at else f"Cuenta de registro: {user}"),
-    ]))
+    signature = (
+        ("Firma", "Confirmada con contraseña" if signed_at else "Sin firma registrada"),
+        ("Nombre", operator or "Sin consignar"),
+        ("Cédula", document or "Sin consignar"),
+        ("Cargo", job or "Sin consignar"),
+    )
     compact = key == "domat" and list(grouped) == ["Inspección preoperacional"]
-    if compact:
-        sections[0] = ("Datos de identificación", [
-            ("Máquina", "", EQUIPMENT[key][0]),
-            ("Fecha y hora", "", when),
-            ("Responsable del checklist", "", operator or user),
-            ("Resultado", INSPECTION_STATES[severity][0], f"{len(rows)} puntos"),
-        ])
-    return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(), compact=compact)
+    return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(),
+                         compact=compact, inspection_signature=signature)
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.08 0.19 0.14"):
@@ -2483,7 +2485,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=()):
     cards = cards or {}
     fundida = identifier is None
     photo_pages = {}
@@ -2595,7 +2597,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             ]
             for offset in range(0, max(map(len, columns)), 20):
                 chunk = [col[offset:offset + 20] for col in columns]
-                height = max(20, max(map(len, chunk)) * 10 + 8)
+                height = max(18, max(map(len, chunk)) * 10 + 6) if compact else max(20, max(map(len, chunk)) * 10 + 8)
                 if y - height < 61:
                     start_page()
                     checklist_grid(title, continued=True)
@@ -2703,6 +2705,21 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     y -= row_height
                     commands.append(f"0.72 0.83 0.74 RG 40 {y} m 555 {y} l S".encode())
             y -= 8 if compact else 14
+
+    if inspection_signature:
+        fields = [(label, wrap(value, 42) or [""]) for label, value in inspection_signature]
+        pairs = [fields[:2], fields[2:]]
+        heights = [24 + 11 * max(len(lines) for _, lines in pair) for pair in pairs]
+        if y - sum(heights) < 61:
+            start_page()
+        for pair, height in zip(pairs, heights):
+            commands.append(f"0.89 0.94 0.90 rg 40 {y-height} 515 {height} re f".encode())
+            commands.append(f"0.72 0.83 0.74 RG 40 {y-height} 515 {height} re S 297 {y} m 297 {y-height} l S".encode())
+            for x, (label, lines) in zip((48, 306), pair):
+                commands.append(pdf_text(x, y - 13, label, 9, "F2"))
+                for number, line in enumerate(lines):
+                    commands.append(pdf_text(x, y - 25 - 11 * number, line, 9))
+            y -= height
 
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -3002,8 +3019,6 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
                        f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
-    account_label = (f'Al firmar, confirmas esta inspección con la cuenta <b>{escape(username)}</b>.'
-                     if username else 'Firma con la contraseña de la cuenta con la que vuelvas a ingresar.')
     recovery = (f"""
 <p><a href="/ingresar" target="_blank" rel="noopener">Iniciar sesión en otra pestaña</a>.
 Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
@@ -3043,20 +3058,18 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 <p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
 <form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
 {token_input}
-<div class="sample-form">
+<div class="sample-form inspection-meta">
 <label>{"Máquina" if domat else "Equipo"}<input value="{escape(name, quote=True)}" readonly></label>
 <label>Fecha<input type="date" name="fecha" value="{attr('fecha', now[:10])}" required></label>
 <label>Hora<input type="time" name="hora" value="{attr('hora', now[11:16])}" required></label>
-{operator_fields if domat else ""}
 </div>
 {grouped_checklist}
 <label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
 <fieldset class="check-point signature-block">
-<legend>Firma del operador</legend>
-{operator_fields if not domat else ""}
-<label>Contraseña de la cuenta activa
+<legend>Datos de quien diligencia</legend>
+<label>Firma con contraseña
 <input name="firma" type="password" autocomplete="current-password" maxlength="128" required></label>
-<p class="wide">{account_label}</p>
+{operator_fields}
 </fieldset>
 <div><button type="submit">Firmar y guardar inspección</button></div>
 </form>{recovery}</section>
