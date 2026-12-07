@@ -2916,17 +2916,19 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
     now = local_timestamp()
     def attr(field, default=""):
         return escape(values.get(field, [default])[0], quote=True)
-    with connect(EQUIPMENT_DB) as db:
-        active = db.execute("""
-            SELECT id, reviewed_at, notes, answers FROM inspections
-            WHERE equipment = ? AND severity = 3 AND closed_at IS NULL ORDER BY id DESC
-        """, (key,)).fetchall()
-        history = db.execute("""
-            SELECT id, reviewed_at, username, answers, notes, severity, action, closed_by,
-                   closed_at, operator_name, operator_id, operator_job, signed_at
-            FROM inspections WHERE equipment = ? AND (? = '' OR substr(reviewed_at, 1, 10) = ?)
-            ORDER BY reviewed_at DESC, id DESC
-        """, (key, day, day)).fetchall()
+    active, history = [], []
+    if username:
+        with connect(EQUIPMENT_DB) as db:
+            active = db.execute("""
+                SELECT id, reviewed_at, notes, answers FROM inspections
+                WHERE equipment = ? AND severity = 3 AND closed_at IS NULL ORDER BY id DESC
+            """, (key,)).fetchall()
+            history = db.execute("""
+                SELECT id, reviewed_at, username, answers, notes, severity, action, closed_by,
+                       closed_at, operator_name, operator_id, operator_job, signed_at
+                FROM inspections WHERE equipment = ? AND (? = '' OR substr(reviewed_at, 1, 10) = ?)
+                ORDER BY reviewed_at DESC, id DESC
+            """, (key, day, day)).fetchall()
     token_input = f'<input type="hidden" name="sesion" value="{escape(token, quote=True)}">'
     alerts = []
     for identifier, date, notes, answers in active:
@@ -3000,12 +3002,46 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
                        f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
+    account_label = (f'Al firmar, confirmas esta inspección con la cuenta <b>{escape(username)}</b>.'
+                     if username else 'Firma con la contraseña de la cuenta con la que vuelvas a ingresar.')
+    recovery = (f"""
+<p><a href="/ingresar" target="_blank" rel="noopener">Iniciar sesión en otra pestaña</a>.
+Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
+<p id="inspection-session-status" role="status"></p>
+<script>
+(() => {{
+  const form = document.getElementById('equipment-inspection');
+  const status = document.getElementById('inspection-session-status');
+  const button = form.querySelector('button[type=submit]');
+  form.addEventListener('submit', async event => {{
+    if (form.elements.sesion.value) return;
+    event.preventDefault();
+    button.disabled = true;
+    try {{
+      const response = await fetch('/equipos/{key}', {{cache: 'no-store'}});
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const token = page.querySelector('#equipment-inspection input[name=sesion]')?.value;
+      if (!response.ok || !token) {{
+        status.textContent = 'Inicia sesión en la otra pestaña y vuelve a intentarlo.';
+        return;
+      }}
+      form.elements.sesion.value = token;
+    }} catch {{
+      status.textContent = 'No se pudo comprobar la sesión. Revisa la conexión y vuelve a intentarlo.';
+    }} finally {{
+      button.disabled = false;
+    }}
+    if (form.elements.sesion.value) form.requestSubmit(button);
+  }});
+}})();
+</script>
+""" if not username else "")
     return f"""
 <a class="back" href="/equipos">Volver a Equipos</a>
 {message}{''.join(alerts)}
 <section class="module"><h2>{"Checklist diario de maquinaria" if domat else "Checklist diario de piezas"}</h2>
 <p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
-<form class="check-form" method="post" action="/equipos/{key}/inspecciones">
+<form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
 {token_input}
 <div class="sample-form">
 <label>{"Máquina" if domat else "Equipo"}<input value="{escape(name, quote=True)}" readonly></label>
@@ -3020,11 +3056,11 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 {operator_fields if not domat else ""}
 <label>Contraseña de la cuenta activa
 <input name="firma" type="password" autocomplete="current-password" maxlength="128" required></label>
-<p class="wide">Al firmar, confirmas esta inspección con la cuenta <b>{escape(username)}</b>.</p>
+<p class="wide">{account_label}</p>
 </fieldset>
 <div><button type="submit">Firmar y guardar inspección</button></div>
-</form></section>
-<section class="module"><h2>Historial de inspecciones</h2>
+</form>{recovery}</section>
+<section class="module"{" hidden" if not username else ""}><h2>Historial de inspecciones</h2>
 <form class="report-actions" method="get" action="/equipos/{key}">
 <label>Filtrar por fecha <input type="date" name="dia" value="{escape(day, quote=True)}"></label>
 <button type="submit">Filtrar</button><a href="/equipos/{key}">Ver todos</a></form>
@@ -3532,6 +3568,15 @@ class AppHandler(BaseHTTPRequestHandler):
 """
         self.send_page(401 if failed else 200, "Iniciar sesión", content, include_body, login=True)
 
+    def inspection_session_retry(self, key, form, token, username):
+        form.pop("firma", None)
+        if username:
+            message = "La sesión cambió. Conservamos el checklist en esta pantalla. Vuelve a escribir tu contraseña y guarda."
+        else:
+            message = "La sesión venció. Conservamos el checklist en esta pantalla para que puedas volver a firmarlo."
+        content = equipment_detail(key, token if username else "", username, message, error=True, values=form)
+        self.send_page(409, EQUIPMENT[key][0], content)
+
     def do_POST(self):
         path = urlsplit(self.path).path
         modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
@@ -3588,13 +3633,16 @@ class AppHandler(BaseHTTPRequestHandler):
             key, action = equipment_action.groups()
             username = accounts.current_user(previous_token)
             submitted = form.get("sesion", [""])[0]
-            if (not username or "/equipos" not in MODULE_ACCESS[role_of(username)]
-                or not compare_digest(previous_token.encode(), submitted.encode())
-                or (action == "cerrar" and username != ADMIN_USERNAME)):
-                self.send_error(403)
-                return
             if key not in EQUIPMENT:
                 self.send_error(404)
+                return
+            has_access = username and "/equipos" in MODULE_ACCESS[role_of(username)]
+            valid_token = compare_digest(previous_token.encode(), submitted.encode())
+            if action == "inspecciones" and (not username or (has_access and not valid_token)):
+                self.inspection_session_retry(key, form, previous_token, username)
+                return
+            if not has_access or not valid_token or (action == "cerrar" and username != ADMIN_USERNAME):
+                self.send_error(403)
                 return
             try:
                 if action == "cerrar":
@@ -3604,7 +3652,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     if not accounts.verify_password(username, password):
                         raise ValueError("La contraseña de la firma es incorrecta o está vacía. Revisa tus datos e inténtalo de nuevo.")
                     if accounts.current_user(previous_token) != username:
-                        self.redirect("/ingresar")
+                        self.inspection_session_retry(key, form, "", None)
                         return
                     save_inspection(key, form, username)
             except ValueError as error:
