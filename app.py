@@ -56,13 +56,16 @@ class Accounts:
                     password_hash BLOB NOT NULL
                 )
             """)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+            if "signature" not in columns:
+                connection.execute("ALTER TABLE users ADD COLUMN signature TEXT NOT NULL DEFAULT ''")
             existing_admin = connection.execute("SELECT salt, password_hash FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
             if not 12 <= len(admin_password or "") <= 128:
                 raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
             if existing_admin is None or not compare_digest(password_hash(admin_password, existing_admin[0]), existing_admin[1]):
                 salt = token_bytes(16)
                 connection.execute(
-                    "INSERT INTO users VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash",
+                    "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash",
                     (ADMIN_USERNAME, salt, password_hash(admin_password, salt)),
                 )
             existing_operator = connection.execute(
@@ -72,24 +75,31 @@ class Accounts:
                 password = token_urlsafe(18)
                 salt = token_bytes(16)
                 connection.execute(
-                    "INSERT INTO users VALUES (?, ?, ?)",
+                    "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
                     ("operativo", salt, password_hash(password, salt)),
                 )
                 self.new_credentials["operativo"] = password
 
-    def create_operator(self, username, password):
+    def create_operator(self, username, password, signature=""):
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
             raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
         if username in (ADMIN_USERNAME, LEGACY_ADMIN):
             raise ValueError("Este nombre de usuario está reservado.")
         if not 8 <= len(password) <= 128 or not password.strip():
             raise ValueError("Usa una contraseña de entre 8 y 128 caracteres.")
+        if signature:
+            if len(signature) > 80_000:
+                raise ValueError("La firma es demasiado grande. Borra el recuadro y dibújala nuevamente.")
+            checked_photo(signature)
+            _, width, height, _ = pdf_jpeg(signature)
+            if width > 640 or height > 240:
+                raise ValueError("La firma supera las dimensiones permitidas.")
         salt = token_bytes(16)
         try:
             with connect(self.database) as connection:
                 connection.execute(
-                    "INSERT INTO users VALUES (?, ?, ?)",
-                    (username, salt, password_hash(password, salt)),
+                    "INSERT INTO users (username, salt, password_hash, signature) VALUES (?, ?, ?, ?)",
+                    (username, salt, password_hash(password, salt), signature),
                 )
         except IntegrityError:
             raise ValueError("Ya existe un usuario con ese nombre.") from None
@@ -100,6 +110,10 @@ class Accounts:
                 "SELECT username FROM users WHERE username <> ? ORDER BY username",
                 (LEGACY_ADMIN,),
             )]
+
+    def signed_usernames(self):
+        with connect(self.database) as connection:
+            return {row[0] for row in connection.execute("SELECT username FROM users WHERE signature <> ''")}
 
     def verify_password(self, username, password):
         if not password or len(username) > 40 or len(password) > 128:
@@ -598,6 +612,10 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .mix-photo-button:focus-within { outline:2px solid #187450; outline-offset:2px; }
 #mix-photo-preview { max-height:15rem; margin-top:.8rem; object-fit:contain; }
 #mix-photo-status { margin:.65rem 0 0; }
+.lab-signature { min-width:0; padding:.7rem; border:1px solid var(--line); border-radius:.6rem; }
+.lab-signature canvas { display:block; width:min(100%, 37.5rem); height:auto; margin:.5rem 0;
+  border:1px dashed #a94700; border-radius:.4rem; background:#fff; touch-action:none; cursor:crosshair; }
+.lab-signature p { margin:.2rem 0; }
 #informe.sample-report { max-width:54rem; margin-inline:auto; }
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
 #informe.sample-report :is(h2,h3,p,figure) { margin:.15em 0; }
@@ -2219,8 +2237,9 @@ def users_page(accounts, token, saved=False, error="", updated=False):
         f'<p class="error" role="alert">{escape(error)}</p>' if error else
         '<p role="status">Usuario creado correctamente.</p>' if saved else '<p role="status">Cambios guardados.</p>' if updated else ""
     )
+    signed_users = accounts.signed_usernames()
     rows = "".join(
-        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(assignment(username))}</td></tr>'
+        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
@@ -2231,14 +2250,75 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <a class="back" href="/">Volver al inicio</a>
 <section class="module"><h2>Crear usuario operativo</h2>
 {feedback}
-<form class="sample-form" action="/usuarios" method="post">
+<form id="create-lab-user" class="sample-form" action="/usuarios" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 <label>Usuario<input name="usuario" minlength="3" maxlength="40" autocomplete="off" required></label>
 <label>Contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password" required></label>
+<fieldset class="wide lab-signature">
+<legend>Firma del laboratorista (opcional)</legend>
+<p id="lab-signature-help">Dibuja la firma con el dedo o el mouse en el recuadro.</p>
+<canvas id="lab-signature-pad" width="600" height="220" aria-label="Recuadro para dibujar la firma" aria-describedby="lab-signature-help"></canvas>
+<input type="hidden" name="firma_laboratorista">
+<button type="button" id="lab-signature-clear">Borrar firma</button>
+<span id="lab-signature-status" role="status"></span>
+</fieldset>
 <div class="wide"><button type="submit">Crear usuario</button></div>
 </form></section>
+<script>
+(() => {{
+  const canvas = document.getElementById('lab-signature-pad');
+  const form = canvas.closest('form');
+  const status = document.getElementById('lab-signature-status');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  let pointer = null;
+  let drawn = false;
+  function clear() {{
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#18212b';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    drawn = false;
+  }}
+  function point(event) {{
+    const box = canvas.getBoundingClientRect();
+    return [(event.clientX - box.left) * canvas.width / box.width,
+            (event.clientY - box.top) * canvas.height / box.height];
+  }}
+  canvas.addEventListener('pointerdown', event => {{
+    if (pointer !== null || event.button !== 0) return;
+    pointer = event.pointerId;
+    canvas.setPointerCapture(pointer);
+    ctx.beginPath();
+    ctx.moveTo(...point(event));
+  }});
+  canvas.addEventListener('pointermove', event => {{
+    if (event.pointerId !== pointer) return;
+    ctx.lineTo(...point(event));
+    ctx.stroke();
+    drawn = true;
+    status.textContent = '';
+  }});
+  for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {{
+    canvas.addEventListener(eventName, event => {{
+      if (event.pointerId === pointer) pointer = null;
+    }});
+  }}
+  document.getElementById('lab-signature-clear').addEventListener('click', () => {{
+    clear();
+    status.textContent = 'Firma borrada.';
+  }});
+  form.addEventListener('submit', () => {{
+    form.elements.firma_laboratorista.value = drawn ? canvas.toDataURL('image/jpeg', 0.8) : '';
+  }});
+  clear();
+}})();
+</script>
+
 <section class="module"><h2>Usuarios registrados</h2>
-<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Perfil</th><th>Cargo en Concreto</th></tr></thead>
+<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Perfil</th><th>Cargo en Concreto</th><th>Firma dibujada</th></tr></thead>
 <tbody>{rows}</tbody></table></div></section>
 <section class="module"><h2>Cargo en Concreto</h2>
 <form class="sample-form" action="/usuarios" method="post">
@@ -3712,7 +3792,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if not length.isascii() or not length.isdecimal() or len(length) > 8:
             self.send_error(400)
             return
-        if int(length) > (12_000_000 if recording else 800_000 if equipment_action else 16384):
+        if int(length) > (12_000_000 if recording else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 16384):
             self.send_error(413)
             return
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
@@ -3803,7 +3883,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     concrete_admin_update(accounts, form)
                     self.redirect("/usuarios?actualizado=1")
                     return
-                accounts.create_operator(username, password)
+                accounts.create_operator(username, password, form.get("firma_laboratorista", [""])[0])
             except ValueError as error:
                 self.send_page(400, "Usuarios", users_page(accounts, previous_token, error=str(error)))
                 return
