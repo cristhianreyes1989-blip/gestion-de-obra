@@ -2472,7 +2472,8 @@ def inspection_pdf(key, identifier):
     compact = True
     return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
-                         signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None)
+                         signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
+                         single_page=key == "domat")
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.08 0.19 0.14"):
@@ -2492,7 +2493,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False):
     cards = cards or {}
     fundida = identifier is None
     photo_pages = {}
@@ -2590,7 +2591,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def checklist_matrix(title, rows):
         nonlocal y
-        if y < 136:
+        if not single_page and y < 136:
             start_page()
         checklist_grid(title)
         for label, state, observation in rows:
@@ -2605,7 +2606,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             for offset in range(0, max(map(len, columns)), 20):
                 chunk = [col[offset:offset + 20] for col in columns]
                 height = max(18, max(map(len, chunk)) * 10 + 6) if compact else max(20, max(map(len, chunk)) * 10 + 8)
-                if y - height < 61:
+                if not single_page and y - height < 61:
                     start_page()
                     checklist_grid(title, continued=True)
                 draw_grid(y, height)
@@ -2625,6 +2626,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         commands.append(f"0.35 0.56 0.43 RG 0.9 w 40 {bottom} 515 {top-bottom} re S 1 w".encode())
 
     start_page()
+    header_length = len(commands)
     if fundida:
         for title, rows in sections:
             card = cards.get(title)
@@ -2698,7 +2700,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     chunk = [col[offset:offset + 20] for col in cols]
                     row_height = max(20 if compact else 28, max(map(len, chunk)) * 12 + (6 if compact else 12))
                     first_row = index == 0 and offset == 0
-                    if y - row_height - ((24 if compact else 43) if first_row else 0) < 61:
+                    if not single_page and y - row_height - ((24 if compact else 43) if first_row else 0) < 61:
                         start_page()
                         section_header(title, continued=not first_row)
                     elif first_row:
@@ -2714,28 +2716,34 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             y -= 8 if compact else 14
 
     if inspection_signature:
-        fields = [(label, wrap(value, 42) or [""]) for label, value in inspection_signature]
-        pairs = [fields[:2], fields[2:]]
-        heights = [24 + 11 * max(len(lines) for _, lines in pair) for pair in pairs]
-        if signature_image:
-            heights[0] = max(heights[0], 68)
-        if y - sum(heights) < 61:
+        signature, *fields = inspection_signature
+        details = [line for label, value in fields for line in wrap(f"{label}: {value}", 94)]
+        signature_space = 51 if signature_image else 25
+        height = signature_space + 16 + 12 * len(details)
+        if not single_page and y - height < 61:
             start_page()
-        for pair, height in zip(pairs, heights):
-            commands.append(f"0.89 0.94 0.90 rg 40 {y-height} 515 {height} re f".encode())
-            commands.append(f"0.72 0.83 0.74 RG 40 {y-height} 515 {height} re S 297 {y} m 297 {y-height} l S".encode())
-            for x, (label, lines) in zip((48, 306), pair):
-                commands.append(pdf_text(x, y - 13, label, 9, "F2"))
-                if label == "Firma" and signature_image:
-                    _, image_width, image_height, _ = signature_image
-                    scale = min(110 / image_width, 48 / image_height)
-                    width, height_image = image_width * scale, image_height * scale
-                    photo_pages.setdefault(len(pages), []).append(("FirmaAdmin", signature_image))
-                    commands.append(f"q {width:.2f} 0 0 {height_image:.2f} {x} {y-16-height_image:.2f} cm /FirmaAdmin Do Q".encode())
-                else:
-                    for number, line in enumerate(lines):
-                        commands.append(pdf_text(x, y - 25 - 11 * number, line, 9))
-            y -= height
+        x = 48
+        baseline = y - signature_space
+        if signature_image:
+            _, image_width, image_height, _ = signature_image
+            scale = min(125 / image_width, 48 / image_height)
+            width, drawn_height = image_width * scale, image_height * scale
+            photo_pages.setdefault(len(pages), []).append(("FirmaAdmin", signature_image))
+            commands.append(f"q /SignatureBlend gs {width:.2f} 0 0 {drawn_height:.2f} {x} {baseline+3:.2f} cm /FirmaAdmin Do Q".encode())
+        else:
+            commands.append(pdf_text(x, baseline + 7, signature[1], 8))
+        commands.append(f"0.36 0.53 0.42 RG {x} {baseline} m {x+225} {baseline} l S".encode())
+        commands.append(pdf_text(x, baseline - 10, "Firma", 7))
+        for number, line in enumerate(details):
+            commands.append(pdf_text(x, baseline - 24 - 12 * number, line, 9, "F2" if number == 0 else "F1"))
+        y -= height
+
+    if single_page and y < 61:
+        scale = (713 - 61) / (713 - y)
+        commands[header_length:header_length] = [
+            f"q {scale:.6f} 0 0 {scale:.6f} {297.5*(1-scale):.6f} {713*(1-scale):.6f} cm".encode()
+        ]
+        commands.append(b"Q")
 
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -2764,11 +2772,12 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                                 f"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode /Length {len(data)} >>")
                 objects.append(image_header.encode() + b"\nstream\n" + data + b"\nendstream")
         xobjects = f"/XObject << {' '.join(refs)} >>"
+        transparency = "/ExtGState << /SignatureBlend << /BM /Multiply >> >>" if signature_image else ""
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} >> /Contents {page_id + 1} 0 R >>".encode()
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(page_ids)}] /Count {len(page_ids)} >>".encode()
