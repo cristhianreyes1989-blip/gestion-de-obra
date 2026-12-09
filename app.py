@@ -256,6 +256,20 @@ meter { width:100%; }
   gap:.65rem; background:#fff1df; border-left:4px solid #ee850d; padding:.65rem .8rem; border-radius:.5rem; }
 .checklist-brand h2 { margin:0; color:#542900; }
 .checklist-brand img { width:150px; max-width:100%; height:auto; display:block; }
+.concrete-screen { --line:#edc9a8; background:#fffaf5; }
+.concrete-screen > header { background:#fff0de; border-bottom:3px solid #ee850d; }
+.concrete-screen .site-brand { color:#542900; }
+.concrete-screen .site-logo { width:8.5rem; height:auto; }
+.concrete-screen .module { background:#fff; border-color:#edc9a8; }
+.concrete-screen main :is(button[type=submit],.photo-camera,.mix-photo-button) { background:#a94700; color:#fff; border-color:#a94700; }
+.concrete-screen .sample-form .photo-zone,.concrete-screen .mix-photo-zone { background:#fff5e9; border-color:#d59b67; }
+.concrete-screen #informe { --report-ink:#3b2416; --report-paper:#fff; --report-dark:#fff0de; --report-line:#edc9a8; --report-panel:#fff0de; }
+.concrete-screen #informe .report-heading { color:#542900; border-top-color:#ee850d; }
+.concrete-screen #informe :is(.report-heading p,.reading) { color:#754019; }
+.concrete-screen #informe .report-section h3 { border-left-color:#ee850d; }
+.concrete-screen .report-logo { width:8.5rem; height:auto; max-width:100%; }
+@media print { body.concrete-screen { background:#fff; } }
+
 #equipment-inspection .inspection-table :is(th,td) { border-color:#edc9a8; }
 #equipment-inspection .inspection-table thead { background:#fff5e9; }
 #equipment-inspection .inspection-table :is(.compliance-heading,.compliance-options th) { text-align:center; }
@@ -636,11 +650,18 @@ def cr_logo(css_class):
     )
 
 
-def page(title, content, navigation="", account="", login=False):
-    brand = cr_logo("site-logo") + "<span>Gestión de Obra</span>"
+def loconstruimos_logo(css_class):
+    return f'<img class="{css_class}" src="data:image/jpeg;base64,{LOCONSTRUIMOS_LOGO_BASE64}" alt="Loconstruimos.co">'
+
+
+def page(title, content, navigation="", account="", login=False, concrete=False):
+    logo = loconstruimos_logo("site-logo") if concrete else cr_logo("site-logo")
+    brand = logo + "<span>Gestión de Obra</span>"
     header = f'<header><a class="site-brand" href="/">{brand}</a></header>'
     heading = f"<h1>{title}</h1>"
     body_class = "login-screen" if login else "app-screen dashboard-screen" if title == "Panel de trabajo" else "app-screen"
+    if concrete:
+        body_class += " concrete-screen"
     if login:
         header = ""
         panel = f'<div class="login-shell"><div class="login-brand">{brand}</div>{heading}{content}</div>'
@@ -2263,7 +2284,7 @@ def sample_report(sample_id):
 <p class="report-brand">Gestión de Obra · Control de concreto en obra</p>
 <h2>Informe de {measurement_settings(metadata)[0].lower()}</h2>
 <p>{escape(metadata.get('obra') or 'Obra sin consignar')} · {escape(metadata.get('frente') or 'Frente sin consignar')}</p></div>
-<div class="report-id">{cr_logo("report-logo")}<b>Registro {sample_id:05d}</b><span>{escape(day)} · {escape(hour)}</span></div></div>
+<div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b><span>{escape(day)} · {escape(hour)}</span></div></div>
 <div class="report-summary">
 <div><span>{measurement_settings(metadata)[0]} · valor medido</span><p class="reading">{measurement_label(reading, metadata)} <small>{measurement_settings(metadata)[1]}</small></p></div>
 <div><span>Valor especificado</span><b>{escape(sample_field_label('objetivo', metadata)) + ' ' + measurement_settings(metadata)[1] if metadata.get('objetivo') else 'Sin consignar'}</b></div>
@@ -2498,8 +2519,8 @@ CR_PDF_LOGO_BASE64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAsHCAoIBwsKCQoMDAsNEBsSEA
 CR_PDF_LOGO_SIZE = (180, 180)
 
 
-CHECKLIST_LOGO_BASE64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCABBANYDAREAAhEBAxEB/8QAHQABAAICAwEBAAAAAAAAAAAAAAUGAQcCBAgDCf/EAD8QAAECBgECAwQHBgMJAAAAAAIBAwAEBQYHERITIQgiMRQyQVEVGGFlcZTiFiMzUnWRN4GzCTQ1NkJDYqGy/8QAGwEBAAMAAwEAAAAAAAAAAAAAAAUGBwEDBAL/xABAEQACAAQDAwUNBwQDAQAAAAAAAQIDBAUGESESMUFRUmFx0QcTFBYXIlSBkZKhseEVMjVCcsHCI3OC8ERisuL/2gAMAwEAAhEDEQA/AP1TgBACAMb1BvLeCrTeVMcyM8VNmrypYTAFxNOuiiC/IiTyov4rFcn4vsVNNcibVwKJcNr58CXlWC5zpffoJETh6izMPsTLITEs8DrTgoYGBIQkK+ioqeqRYJcyCbCo4Hmnua1RExQuBuGJZM+kfZwIAQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBAEZcNyUS1aY5WK/UGpOUa9TNe5L8BFE7kS/BERVWI66XWks9PFVVsxQQLl+SW9voR6qOiqK+cpFNC4onwX+6dbPOt25WvfLlUKz7Ap0zLSL20UG1QX32/iTp70239iL9iqu9RhF5xlecbVP2XYYHDLe/LSJrlif5V0cfgahbsOW7DUnw+6xKKNblvSfIl+Z/70lip3hYpy0JRqtyTIVgg2hy4j7M0XwHiqcjRPiux38kicpe45TOjyqp77++Ky2U+TLLN9OvsIyd3RKhVGciUu9Lg/vP18CpU2vZK8PtYGkViXKcorxqoNEarLup8SYc1+7P5jr8R7osVimuWIO5nVqmq4dunb05r6YX+V9D9nEmp9HaMaye/0z2Jy38v+S4rpX0PQlk3/AG3f9O9voE5yMETryzmheYJfgY/30qbRddljdMP4koMSU/f6KPN8YX96Hoa/fc+BmN0tFXZ53eqmHLkfB9TLJE+RggBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBAGusmZpt2wGjkWFCpVlR8sm2ekaVU7K6Se78F4+8vbtrvFCxZj234Zhclf1J/NXD9T4dW8s9hwtV3yJR/clcYn+y4/I0/b9lZDzvVhuW6552VpG16b5BxDjvuEs18vhzXt81JUVIyy3WC+90SpVwusbgkcHuWXJBD/J/EvFZdrVg+T4Jb4VFN4//AE/2XwLhVcgWhjCV/YPENFCp1t4umZsirydX02ZJ3ecTv5U7J6dtcYtlbiS2YRgVlwzJU2oemnna8sTWsT6Ny45EBTWauv8AG7le5mxKWuumnIluhXz6TrMYnzbWJVbjqmSJqRrDgq4EkMy4IB8UAibJAD8BEk/GPNDg3F1fL+0KivcE96qDN5J8E3C8lyPJNdZ3RYhw/TR+CyqNRylo4mlm+nVZ+1o5UfKi7exxnqhi04o8FnH2URtz+Uj49k7+jodu3w1uPuhxhk3YcaScnu22vNfS+H+S06j5qsPKJK64bmZpa7KfnLq4+p69ZB3dh257Bnm74xZUZmbkgTrAMuXOYZBe/bXZ9tU18FXXqi91iEveBbhhucrxhmY4oFrknnElv/yh+PWSdtxRR3mU7dfIUonpm9E3/F/DqLrjDxB0m5ehRbvJqm1QkQAmN6l5kvxX+GS/Jey/BdrqLdhHum0t32aS55S527P8sT/Z9D9RAX/Bk+3Z1FH58rf/ANl2rpXrNxIu0jVkyjmY5AgBACAEAIAQAgBACAEAIAQAgBACAEAIAhb0q8xQLQrVblEFX5GQfmGuXpzEFVN/5okRN+ro7ba6isl/eggia60tD222nhq6yVIj3RRJP1s854YtG1azKVnI+QZwpmVpL+zGYVTE3FRDJx31VxVUhRB+Kqu0XtGB4CsluuEqoxDfItqGU9U9Vnlm4ouXfojU8WXKro5kmz2xbLjXDR5bklybtWWOfvO/s1zjlt48k3KJbrS9KZnnPIpB8iIfTt/2wXap6rpV1Yai+3rHsx2+wwuTSrSKN6Zrk03fpWvK0RMq1W3CstVd1iUye9VAtcn/ALxenImbPx5iq2MdymqdLpMVAx09PPCnVL5oP8g/+Kf5qvrGh4YwfbsMSsqeHamPfG976uRdCKjesQVl7jznRZQLdCty7X0lz1FtyIMgrvsi275pi0y4pAXxHatPD5XWS/mAvVF/9L8UVIhr3h+gxBTunroNpcHxXSnwJC23SqtM7v1LFk+PI+ho0ureR/D3Nk43zuKzjLap3T2dFX1+PSLa+vcC+xV7ZK5d/wC5rMzgzqKFv1wr+P8A5fRmXvatWM4cn/RqvhF2/NdJKV3HNj5vo5XnYsyFNqTpKD4uN8W3HkRFUHgTfE+6ecd73vzdokLjhazd0Kl+1rPF3ua9+mSbXCJcH0r4nkor7ccJT/ALhDtwLcs+HLC+TofwNk40tut2lZ8lQbgqqVCcl+e3BIiEBUlUQEi0qoKdk2ifhqNBwrbKyz2qVR10zbmQ55vV8dEm9XlylUvdbT3GujqKWXsQPh83pylpixkUIAQAgBACAEAIAQAgBACAEAIAQAgBACAKvlH/AA3uf+kzX+mUVzGH4BWf24vkyVsX4nT/AK4fmjWPhkkJKqWNX6bUZVqZlZif4OsuihAYqyG0VFjO+5HTyquzVMifCooYo8mnqmtlby390CbHIucmbKbUSg0a3rzmSnhyzPSsuUqsy1FsoLblLcmG5MGAmRdE0JCXaIgDx7j9u9xr9LSyKKUpFPAoYFuSWSRn86dMqI3NmxOKJ729Wbij0HWIAQBwdabebJl0BMDRRISRFQkVO6Ki+qR8RwQxwuGNZpnKbhea3kXSZK1baRKHRmKbTeZq6koxwbUiL1LgndVXSf2T5RH0VPb7XD4LSwwS1nnsrJavoO6pq59ZH3yojcUW7NvN5EtElmdBmOQYgCv5AvelY4s6p3vXGJt6QpTSOvNyoCTpIpiKcUIhRe5J6qkAcrCvSlZEs+l3tRGJpmRq7PXYbmgEXRHkqeZBIkRe3wVYAnvSAMwBqnO+dmsIjbhu2ytYS4J0pPtOJL9DXHze4XL3vTt6QBtWAMwAgDCrqAMwAgBAGIAzACAEAVfKP+G9z/0ma/0yiuYw/AKz+3F8mSti/E6f9cPzRrjwqf8AKdZ/qKf6IRQe43+F1H9z+KLX3RfxCV+j+TNc/wCz/wD+G3//AFWX/wDlyNhM/Oznq58gZHz5RfDrad3zFqUx2USbn52XIgemFVs3VRFEhIhQG9IAkiKSkpbQU0BDUVzInhoz3aeOZjIs/d1sXkTbSy08ZE7LEbnSQ0RSLpqJ6XkKoJDzRR2KEgHzngyH4nc63nZTeR6laVtWU+5KBKSBmJvK26TPNRExQ1IgMuRqqCKgiD3VYA2jjixsuYmtqvUq48q/tLJPz0rT6MZtm7MyKPPtsq8TjhEoqiOovSXmI8UVC0qosZeJ8dPSNy3k24Yc+TaiUOfqzOHuPtVKvbDV8SNo06jU5uh0uafbr0xPttl7QSMiqG6655uxGRcyXZEHr6bodVX0yusu3SIEpUuJqa4ktfNz1ieu9558WdW0trI1t4vLiuO2cXSsvQ7pq8qtGu4JFmblag4289KnTimBBxwCRT49RB8yqqoAqu1Xa3ezxxJTadxbSlxZJ55vJpRJN9GeXLlkdq0KjdtsZO8PV8YxuF/MNdr1RuupC3U2ZiYdKXIUdYQ2lQzLqAovkmyRFTSEPFdamDk+vivqeSZLL80t1VW9KbYbMqyVLmLf2rQr0hUjcTmDamjvV3zJC4oOlRO8Acaw1VMjeEBy4TzNVq07ak045PMuMuNOGJdMRkpglc28Ic0cQy5b2if9KaA7NEtW5LH8GFwXxI5DrjjtdlqXMyTDcy60lKRueQCBgkc8qGjnm4oO9d9wBI2TYF8UHw+XNmyvZVuGp1Gr2TNJISxzz5JINkgm2YOk4pI4iNj3FB1yVEVfVQOc3dV0B4AZW4kuisDWDnOP0j9IPe1qn0yQ663Ln7nl9fd7enaAOlm657nlML4EqEpctWYmp+Vkym5huedF2ZVZeXVVcNC2aqqqq8lXaqsAd7xHyt53R4qLXxtbmQq5bktcFFluqUpPPg02vUnFcPpAYoRKDWvhvttdQBTbIxnkS8spXfhFc3XRK0O0lemVd9qeIpgkUQFOHURETzbVFJU7dk2W0AtmF88XxQvCPd17VCpzFXqlvVIadTH50yfNtHxlhbVwi2pi2cwRJyX0RB9NJAEQ1iLLc3h4vEWfiAro176NK4Bl/anel0EFXOjz6mkLinucOny8nHXmgCZyHk7NOTfDFaN4WqFWamJieelLkdooEMw4LJE2LgI3okbMh5EgaRCVBXy7gB4OrxaeyPU7aYypcz8kckRMW9cMtydN4dK4bbvVMW1Dv5R4qaEqqPk2gHqXJ92v2Fjq5LzlZUJl+i0yYnGWj3wNwAVRQtd+PLW9fDcAeScf4cy/nCwlzNO5+rEjXJ45l6nsDMPNy7KtOECoZNmiMCpAvZsNCOl0XdIAsmcLszPRG8b4BayE23cNzoLdVuOWaWWJ1DeRpsRJF5JraqZDxI1EdceRCoFevOlZJ8IV12pX5HK1VuqiVybWWqFMqBn+8QVHqKIE4aIqiexNNEJIKKpIqooHtqAIS+KVM1yza5RpNNzE7T5hhlPmZNqgp/fUQ+IKOZcbVUUkr70cESXW1oe62VENLWyZ8e6GKFvqTPP+Asm2zY0rVKDdUw7IdeYR9t5WTMUJBQSbJBRVFU4p8PnvUYf3NcWW/Dsufb7nE5bcWabTyzSyafFPQ03GdhrLxNlVdDDtrZyyTWe/NNcq1NT03Cls0JyaW2/FnU6OE26rrrchR56XQ1765dN8eSptdKsap5QsNelL2RdhSPFG9ejv2rtL3f1kYZvu3bWJ3M9QkrztanS8gFzNSc0T030k7G6K+flz5GhI4hIpL5ljnyhYa9Kh9kXYPFG9ejv2rtMYnsvENk3mGSL+zXUL4uaXFRlJmdlJpAY7KPLz9QzJBUkHZcR5Lodoio8oWGvSofZF2DxRvXo79q7T55UsfEd33s9knHmbqjY1xTianXpGUmlB9dIKmnTVs2yJETlolEtbUdqqq8oWGvSl7IuweKN69HftXaTuH6Lg/F9HrsrVMq1G5Kjc21qc3MNTTYGX84N6LTm+/VIiPaJok9I89VjrC9XJikzKpZPoi7Dh4QvT/wCO/au0m5i6sdOTU0+5dds1B+aJoin5+izRuqraaEzZFEbcc1rZIoIuk8sViPEGHoo4o4qmVHFFl50UETem5tZbLi6dMz48Tr1nn4O/h2kjk7CtE8QeMKXQ7cvtJeXGqlVnamcn7Qc0903WjQg5N8F256fBBQUTUaVYp1JUUcM+imd8gibe1yvc8+Tky4ZENVUk6hmuRUQuGNb0yZzLgUstVSx6il0pSv2Om1mlD2Lr+1bNguO+Y8P4Gt+b3vs7zB0FXyX4XLhuS/KjkPHeZK9aNRrLYNVBsDedFwR7IgEDoEIJ6oC7EVVePHekAn7F8MVmWfiCtYlfqM7Ps3GhnUp/SNOk6oiIk2KbQEDgCiK8u6Lve1gCqUDwoXLS8Z3fiupZgm6lSq+EgFM68i4QUoWJgnjQGifUf3mxRUHh3FFXfpAG1qLiqmyeHJfDtZnzn5EaL9CzEy230TdBW1BTEdlwXS7Tuul+cAeej8B9yzdIS2p/PFQeosi4TtNkCp7hS8uZGqkfSWY4IqoR+6idyVd+qKBsa+PDA9edh47sor4GWKw22m1mvo7n7YgNtgnk6qdP+H8y9YAnrqwOdzZ7trN37UpLJb0kMmtM9i59fj7T5urzTj/vPpwX3Pt7AcrHwSVm5cvLKP7Ue1jdrZgkj7Hw9m5GJb6nNefu/wAqesARmIPDLR8c4vuDFdy1sLmptxTJvTBeyLKqIky23xREcNUJFaQkNFRUXWu6bgDXS+BiqoC2y3na4Rssn+stF6JaVOXL06vR5778+j69+MAbGyH4X7euqy7YtO0LmqtpOWaSnR5iTdMxBxdKrjgIY8nFJFLqIQmikSouiVFA6OHvDFM2FfTuTr5yLUbyuToFLS0xMgYIyJDxUlU3DMy4eVNqiIil2XsqAWTF2FKhZMhddKvG+p285G6HFRZeoA5wYYJHBNlEN09iQuaXXH0/sBqad8DVQljnKHaWcK/SLRqLinNUUm3HAMV15S4vA252RE2barpE3y1AGwLz8KFh3Xjeg2CxVKrJTNrgSUmsOPLMTLSkqKaHyVEICVBXgPFB4jw4omoArtjeD45C8KfeWVsoVe/JijEJ05icRxG2yBUIFNXXXCIUJEJARRHad9ptIA9HwAgCiXXhXH931A6tUaW4xOOrt16UdVpXV+ZJ7qr9ut/bFNvOArHfJzqamVlG97hezn15aPryLDbsU3O1y+8yJmcK3JrPLqIP6tONfvb83+mIbyT4c5sfvfQkfHy8c6H3UPq041+9vzf6YeSfDnNj976Dx8vHOh91D6tONfvb83+mHknw5zY/e+g8fLxzofdQ+rTjX72/N/ph5J8Oc2P3voPHy8c6H3UPq041+9vzf6YeSfDnNj976Dx8vHOh91D6tONfvb83+mHknw5zY/e+g8fLxzofdRf7UtSi2ZRWaDQZcmpVlSPzmpEREu1IlX1VYu9ns9JYqSGioocoFnveb136lauFwn3OodTUvOJkxEoeIQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgBACAEAIAQAgD//2Q=="
-CHECKLIST_LOGO_SIZE = (214, 65)
+LOCONSTRUIMOS_LOGO_BASE64 = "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"
+LOCONSTRUIMOS_LOGO_SIZE = (214, 65)
 
 
 def pdf_logo_command():
@@ -2512,7 +2533,7 @@ def pdf_logo_command():
 def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False):
     cards = cards or {}
     fundida = identifier is None
-    branded = bool(inspection_signature)
+    branded = bool(inspection_signature) or (fundida and not executive)
     border = "0.79 0.58 0.37" if branded else "0.72 0.83 0.74"
     heading = "1 0.89 0.74" if branded else "0.83 0.91 0.84"
     alternate = "1 0.97 0.92" if branded else "0.89 0.94 0.90"
@@ -2530,9 +2551,9 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03" if branded else "0.68 0.93 0.80"),
             pdf_text(40, 783, "Informe ejecutivo de obra" if executive else "Informe diario de fundida" if fundida else "Checklist de maquinaria" if compact else "Checklist de inspección", 23, "F2", "0.27 0.13 0.03" if branded else "1 1 1"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03" if branded else "1 1 1"),
-            *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.82 0.93 0.86")] if fundida and not executive else []),
+            *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03" if branded else "0.82 0.93 0.86")] if fundida and not executive else []),
             pdf_text(359, 810, "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03" if branded else "1 1 1"),
-            (f"q 120 0 0 {120 * CHECKLIST_LOGO_SIZE[1] / CHECKLIST_LOGO_SIZE[0]:.2f} 435 761 cm /CRLogo Do Q".encode()
+            (f"q 120 0 0 {120 * LOCONSTRUIMOS_LOGO_SIZE[1] / LOCONSTRUIMOS_LOGO_SIZE[0]:.2f} 435 761 cm /CRLogo Do Q".encode()
              if branded else pdf_logo_command()),
         ]
         pages.append(commands)
@@ -2651,7 +2672,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def close_card(top):
         bottom = max(52, y + 2)
-        commands.append(f"0.35 0.56 0.43 RG 0.9 w 40 {bottom} 515 {top-bottom} re S 1 w".encode())
+        commands.append(f"{border} RG 0.9 w 40 {bottom} 515 {top-bottom} re S 1 w".encode())
 
     start_page()
     header_length = len(commands)
@@ -2696,7 +2717,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     commands.append(pdf_text(48, y, line, 10))
                     y -= 14
                 if card:
-                    commands.append(f"0.76 0.86 0.78 RG 40 {y+5} m 555 {y+5} l S".encode())
+                    commands.append(f"{border} RG 40 {y+5} m 555 {y+5} l S".encode())
                 y -= 9
             if card:
                 close_card(card_top)
@@ -2709,7 +2730,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 pdf_text(48, y, FUNDIDA_ENGINEER, 12, "F2"),
                 pdf_text(48, y - 20, FUNDIDA_ENGINEER_ROLE, 10),
                 pdf_text(48, y - 39, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 10),
-                f"0.45 0.64 0.50 RG 48 {y-107} m 318 {y-107} l S".encode(),
+                f"{border} RG 48 {y-107} m 318 {y-107} l S".encode(),
                 pdf_text(48, y - 123, "Firma", 9),
             ])
     else:
@@ -2779,8 +2800,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
     ]
-    logo = b64decode(CHECKLIST_LOGO_BASE64 if branded else CR_PDF_LOGO_BASE64)
-    logo_width, logo_height = CHECKLIST_LOGO_SIZE if branded else CR_PDF_LOGO_SIZE
+    logo = b64decode(LOCONSTRUIMOS_LOGO_BASE64 if branded else CR_PDF_LOGO_BASE64)
+    logo_width, logo_height = LOCONSTRUIMOS_LOGO_SIZE if branded else CR_PDF_LOGO_SIZE
     logo_id = len(objects) + 1
     logo_header = (f"<< /Type /XObject /Subtype /Image /Width {logo_width} /Height {logo_height} "
                    f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(logo)} >>")
@@ -3104,7 +3125,7 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 <section class="module equipment-checklist">
 <div class="checklist-brand">
 <h2>Checklist diario de maquinaria</h2>
-<img src="data:image/jpeg;base64,{CHECKLIST_LOGO_BASE64}" alt="Loconstruimos.co">
+{loconstruimos_logo("checklist-logo")}
 </div>
 <p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
 <form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
@@ -3573,7 +3594,8 @@ class AppHandler(BaseHTTPRequestHandler):
         username = self.server.accounts.current_user(token) if not login else None
         path = urlsplit(self.path).path.rstrip("/") or "/"
         navigation, account = app_navigation(username, token, path) if username else ("", "")
-        body = page(title, content, navigation, account, login).encode("utf-8")
+        concrete = not login and (path == "/concreto" or path.startswith("/concreto/"))
+        body = page(title, content, navigation, account, login, concrete=concrete).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
