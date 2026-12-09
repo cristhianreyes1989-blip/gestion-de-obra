@@ -255,8 +255,8 @@ meter { width:100%; }
 #equipment-inspection .inspection-meta { grid-template-columns:2fr 1fr 1fr; gap:.55rem; }
 #equipment-inspection .check-point { padding:.55rem .7rem; gap:.55rem; }
 #equipment-inspection .equipment-check-group { gap:.45rem; }
-#equipment-inspection .domat-table :is(th,td) { padding:.32rem; }
-#equipment-inspection .domat-table table { min-width:32rem; }
+#equipment-inspection .inspection-table :is(th,td) { padding:.32rem; }
+#equipment-inspection .inspection-table table { min-width:32rem; }
 @media (max-width:560px) {
   #equipment-inspection .inspection-meta { grid-template-columns:repeat(2,minmax(0,1fr)); }
   #equipment-inspection .inspection-meta label:first-child { grid-column:1 / -1; }
@@ -520,14 +520,15 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
     .app-nav .nav-links a { justify-content:flex-start; padding-left:1rem; }
     .app-screen > main { grid-column:2; grid-row:2; }
   }
-  .domat-table table { min-width:39rem; border-collapse:collapse; }
-  .domat-table :is(th,td) { border:1px solid #c9d9d1; padding:.45rem; }
-  .domat-table :is(th,td):is(:nth-child(1),:nth-child(3),:nth-child(4),:nth-child(5)) { text-align:center; white-space:nowrap; }
-  .domat-table tbody th { width:36%; text-align:left; font-weight:650; }
-  .domat-table td:last-child { min-width:9rem; }
-  .check-form .domat-table input[type=radio] { width:1.15rem; height:1.15rem; min-height:0; accent-color:#187450; }
-  .check-form .domat-table textarea { min-height:2.05rem; }
-  .check-form .domat-table .domat-pending { display:flex; flex-direction:row; align-items:center; font-size:.75rem; font-weight:500; margin-top:.25rem; }
+  .inspection-table table { min-width:39rem; border-collapse:collapse; }
+  .inspection-table :is(th,td) { border:1px solid #c9d9d1; padding:.45rem; }
+  .inspection-table :is(th,td):is(:nth-child(1),:nth-child(3),:nth-child(4),:nth-child(5)) { text-align:center; white-space:nowrap; }
+  .inspection-table .inspection-group th { background:#e2f0e6; text-align:left; }
+  .inspection-table tbody th[scope=row] { width:36%; text-align:left; font-weight:650; }
+  .inspection-table td:last-child { min-width:9rem; }
+  .check-form .inspection-table input[type=radio] { width:1.15rem; height:1.15rem; min-height:0; accent-color:#187450; }
+  .check-form .inspection-table textarea { min-height:2.05rem; }
+  .check-form .inspection-table .inspection-pending { display:flex; flex-direction:row; align-items:center; font-size:.75rem; font-weight:500; margin-top:.25rem; }
   @media (max-width:42rem) {
     .app-nav .nav-links { flex-wrap:nowrap; overflow-x:auto; padding:.38rem .55rem; }
     .app-nav .nav-links a { padding:.4rem .6rem; }
@@ -2278,14 +2279,18 @@ EQUIPMENT = {
             "!Bastidor, apoyos, escaleras y barandas",
             "!Paradas de emergencia, guardas y enclavamientos",
             "!Tablero eléctrico, cableado y puesta a tierra visibles",
-            "Tolvas y compuertas de agregados",
-            "!Banda transportadora, rodillos y protecciones",
-            "?!Silo de cemento, tornillo sinfín y guardas",
-            "Básculas, celdas de carga e indicación en Dosimat",
-            "Alimentación y dosificación de agua",
-            "?Depósitos, bombas y líneas de aditivos",
-            "?!Accionamientos neumáticos o hidráulicos y fugas visibles",
-            "!Mezclador de 1 m³, tapas y compuerta de descarga",
+            "Tolvas de arena y grava, compuertas y uniones",
+            "!Banda de agregados, rodillos, accionamiento y guardas",
+            "Báscula de agregados, celdas de carga e indicación en Dosimat",
+            "?!Silo o tolva de cemento, filtro y conexiones visibles",
+            "?!Tornillo sinfín de cemento, motorreductor y guardas",
+            "Báscula o sistema de dosificación de cemento",
+            "Bomba de agua, tuberías, válvulas y medidor de dosificación",
+            "?Depósitos, bombas y líneas de dosificación de aditivos",
+            "?!Compresor, regulador, mangueras y actuadores neumáticos",
+            "?!Unidad hidráulica, mangueras y cilindros",
+            "!Mezclador de 1 m³: tapas, guardas y motorreductor",
+            "!Compuerta y canaleta de descarga del mezclador",
         )),
     )),
     "minicargador": ("Mini Cargador Caterpillar", (
@@ -2463,7 +2468,7 @@ def inspection_pdf(key, identifier):
         ("Cédula", document or "Sin consignar"),
         ("Cargo", job or "Sin consignar"),
     )
-    compact = key == "domat" and list(grouped) == ["Inspección preoperacional"]
+    compact = True
     return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature)
 
@@ -2804,12 +2809,12 @@ def save_inspection(key, form, username):
     severity = 0
     for i, (_, label, safety_related, optional) in enumerate(equipment_points(items)):
         state = form.get(f"item{i}", [""])[0]
-        if state not in CHECK_STATES or (state == "na" and not optional):
+        if state not in CHECK_STATES:
             raise ValueError("Selecciona un estado para cada punto del checklist.")
         if state == "issue" and safety_related:
             state = "critical"
         level = {"ok": 0, "na": 0, "pending": 1, "issue": 2, "critical": 3}[state]
-        severity = max(severity, level)
+        severity = max(severity, 1 if state == "na" and not optional else level)
         observation = form.get(f"obs{i}", [""])[0].strip()
         if len(observation) > 600:
             raise ValueError("Cada observación admite hasta 600 caracteres.")
@@ -2904,25 +2909,28 @@ def equipment_overview():
 """
 
 
-def domat_checklist_table(items, values):
+def equipment_checklist_table(items, values):
     rows = []
-    for i, (_, label, _, optional) in enumerate(equipment_points(items)):
+    previous_group = None
+    for i, (group, label, _, _) in enumerate(equipment_points(items)):
         selected = values.get(f"item{i}", [""])[0]
         observation = escape(values.get(f"obs{i}", [""])[0])
-        def choice(value, caption, enabled=True):
+        if group != previous_group:
+            rows.append(f'<tr class="inspection-group"><th colspan="6">{escape(group)}</th></tr>')
+            previous_group = group
+        def choice(value, caption):
             checked = " checked" if value == selected else ""
-            disabled = " disabled" if not enabled else ""
             return (f'<input type="radio" name="item{i}" value="{value}" '
-                    f'aria-label="{escape(caption + ": " + label, quote=True)}"{checked}{disabled}'
+                    f'aria-label="{escape(caption + ": " + label, quote=True)}"{checked}'
                     f'{" required" if value == "ok" else ""}>')
         rows.append(
             f'<tr><td>{i + 1}</td><th scope="row">{escape(label)}</th>'
             f'<td>{choice("ok", "Sí")}</td><td>{choice("issue", "No")}</td>'
-            f'<td>{choice("na", "No aplica", optional) if optional else "—"}</td>'
+            f'<td>{choice("na", "No aplica")}</td>'
             f'<td><textarea name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
-            f'<label class="domat-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
+            f'<label class="inspection-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
         )
-    return ('<div class="table-wrap domat-table"><table aria-label="Checklist diario de la planta Domat">'
+    return ('<div class="table-wrap inspection-table"><table aria-label="Checklist diario de maquinaria">'
             '<thead><tr><th>N.º</th><th>Condición a revisar</th><th>Sí</th><th>No</th>'
             '<th>No aplica</th><th>Observaciones</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
@@ -2967,37 +2975,15 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                       f'<p class="notes">{escape(notes)}</p>'
                       '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
                       f'{close_form}</section>')
-    checklist = {}
-    for i, (system, label, important, optional) in enumerate(equipment_points(items)):
-        selected = values.get(f"item{i}", [""])[0]
-        options = "".join(
-            f'<option value="{value}"{" selected" if value == selected else ""}>{caption}</option>'
-            for value, caption in CHECK_STATES.items() if value != "na" or optional
-        )
-        checklist.setdefault(system, []).append(
-            f'<fieldset class="check-point" id="componente-{i + 1}"><legend>{i + 1}. {escape(label)}'
-            f'{" · Seguridad" if important else ""}</legend>'
-            f'<label>Estado<select name="item{i}" required><option value="">Seleccionar estado</option>{options}</select></label>'
-            f'<label>Observaciones<textarea name="obs{i}" rows="2" maxlength="600">{attr(f"obs{i}")}</textarea></label></fieldset>'
-        )
-    grouped_checklist = "".join(
-        f'<section class="equipment-check-group"><h3>{escape(system)} '
-        f'<small>({len(points)} puntos)</small></h3>{"".join(points)}</section>'
-        for system, points in checklist.items()
-    )
-    domat = key == "domat"
-    if domat:
-        grouped_checklist = domat_checklist_table(items, values)
+    grouped_checklist = equipment_checklist_table(items, values)
     operator_fields = f"""
 <label>Nombre del operador<input name="operador" maxlength="120" value="{attr('operador')}" required></label>
 <label>Cédula<input name="identificacion" maxlength="40" value="{attr('identificacion')}" required></label>
 <label>Cargo<input name="cargo" maxlength="100" value="{attr('cargo')}" required></label>
 """
-    guidance = ("Marca Sí cuando el punto esté conforme y No cuando encuentres una novedad. "
-                "Cuando un punto no pueda revisarse, marca Sin verificar en Observaciones. "
-                "Justifica las respuestas No y No aplica."
-                if domat else
-                "Registra cada pieza desde los puntos de inspección autorizados. Marca Sin verificar si requiere desmontaje o acceso restringido. Justifica las novedades y los componentes opcionales no instalados.")
+    guidance = ("Marca Sí si está conforme y No si hay una novedad. Usa No aplica si el punto no corresponde "
+                "al equipo y explica el motivo. Si el componente existe y no pudiste revisarlo, marca Sin verificar. "
+                "Un punto obligatorio marcado No aplica deja la inspección incompleta.")
     records = []
     for identifier, when, reviewer, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at in history:
         label = INSPECTION_STATES[severity][0]
@@ -3054,12 +3040,12 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
     return f"""
 <a class="back" href="/equipos">Volver a Equipos</a>
 {message}{''.join(alerts)}
-<section class="module"><h2>{"Checklist diario de maquinaria" if domat else "Checklist diario de piezas"}</h2>
+<section class="module"><h2>Checklist diario de maquinaria</h2>
 <p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
 <form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
 {token_input}
 <div class="sample-form inspection-meta">
-<label>{"Máquina" if domat else "Equipo"}<input value="{escape(name, quote=True)}" readonly></label>
+<label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
 <label>Fecha<input type="date" name="fecha" value="{attr('fecha', now[:10])}" required></label>
 <label>Hora<input type="time" name="hora" value="{attr('hora', now[11:16])}" required></label>
 </div>
