@@ -598,6 +598,34 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .mix-photo-button:focus-within { outline:2px solid #187450; outline-offset:2px; }
 #mix-photo-preview { max-height:15rem; margin-top:.8rem; object-fit:contain; }
 #mix-photo-status { margin:.65rem 0 0; }
+#informe.sample-report { max-width:54rem; margin-inline:auto; }
+#informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
+#informe.sample-report :is(h2,h3,p,figure) { margin:.15em 0; }
+#informe.sample-report .report-summary { grid-template-columns:repeat(2,1fr); margin:.55rem 0; padding:.45rem .65rem; }
+#informe.sample-report dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.3rem .6rem; margin:.45rem 0; }
+#informe.sample-report dl > div { min-width:0; overflow-wrap:anywhere; padding:.2rem 0; border-bottom:1px solid var(--report-line); }
+#informe.sample-report .sample-report-concept { border-top:1px solid var(--report-line); padding-top:.35rem; overflow-wrap:anywhere; }
+.sample-report-photos { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.45rem; text-align:center; margin-top:.4rem; }
+.sample-report-photos img { display:block; width:100%; height:7rem; object-fit:contain; background:#fff6ec; }
+.sample-report-photos figcaption { font-size:.8em; }
+#informe.sample-report.measure-print { width:190mm; max-width:none; }
+#informe.sample-report.measure-print, #informe.sample-report.measure-print * { box-sizing:border-box; }
+@media print {
+  body:has(.sample-report) main { max-width:none; margin:0; }
+  body:has(.sample-report) :is(nav,.page-heading,.report-actions) { display:none; }
+  #informe.sample-report { width:190mm; max-width:none; zoom:var(--sample-print-scale,1); margin:0 auto; }
+}
+#informe.sample-report.measure-print { padding:2.5mm; font:9pt/1.2 system-ui,sans-serif; }
+#informe.sample-report.measure-print .report-heading { padding:2mm 3mm; }
+#informe.sample-report.measure-print .sample-report-photos img { height:29mm; }
+@media print {
+  #informe.sample-report { padding:2.5mm; font:9pt/1.2 system-ui,sans-serif; }
+  #informe.sample-report .report-heading { padding:2mm 3mm; }
+  #informe.sample-report .sample-report-photos img { height:29mm; }
+}
+@media print {
+  #informe.sample-report { break-inside:avoid; }
+}
 """
 
 
@@ -636,6 +664,7 @@ def app_navigation(username, token, path):
 <button type="submit">Cerrar sesión</button>
 </form>
 </div>
+
 """
 
 
@@ -2239,68 +2268,69 @@ def sample_report(sample_id):
             return None
         day, hour, remision, element, reading, notes, photo, username, raw_metadata = row
         metadata = json.loads(raw_metadata)
-        project = metadata.get("obra", "").casefold()
-        series = [(day, hour, remision, measurement_label(reading, metadata))]
-        if project:
-            for d, h, r, measured, stored in db.execute("""
-                SELECT sample_date, sample_time, remision, slump, metadata FROM samples
-                WHERE elemento = ? COLLATE NOCASE AND deleted_at IS NULL AND (sample_date, sample_time, id) < (?, ?, ?)
-                ORDER BY sample_date DESC, sample_time DESC, id DESC
-            """, (element, day, hour, sample_id)):
-                if json.loads(stored).get("obra", "").casefold() == project and measurement_method(json.loads(stored)) == measurement_method(metadata):
-                    series.append((d, h, r, measurement_label(measured, json.loads(stored))))
-                    if len(series) == 5:
-                        break
-    details = report_fields((
-        ("Fecha del ensayo", day), ("Hora del ensayo", hour), ("Remisión interna", remision),
-        ("Elemento", element_identification(element, metadata)), ("Tipo de registro", concrete_record_type(metadata)), ("Tipo de concreto", CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]), ("Responsable del registro", record_designation(metadata, username)),
-    ))
-    sections = []
-    for number, (title, group) in enumerate(SAMPLE_GROUPS, start=2):
-        filled = [
-            (label, sample_field_label(key, metadata))
-            for key, label in group if metadata.get(key)
-        ]
-        if title == "Producción en obra" and metadata.get("resistencia"):
-            filled.append(("Resistencia de diseño", metadata["resistencia"]))
-        if not filled:
-            continue
-        body = report_fields(filled)
-        sections.append(f'<section class="report-section"><h3>{number}. {title}</h3>{body}</section>')
-    tests = additional_test_results(metadata)
-    test_section = f'<section class="report-section"><h3>Otros ensayos</h3>{report_fields(tests)}</section>' if tests else ""
-    bars = "".join(
-        f'<li><span>{escape(d)} {escape(h)}{(" · " + escape(r)) if r else ""}</span>'
-        f'<b>{escape(v)} {measurement_settings(metadata)[1]}</b></li>'
-        for d, h, r, v in reversed(series)
+    method, unit = measurement_settings(metadata)[:2]
+    specified = sample_field_label("objetivo", metadata) if metadata.get("objetivo") else ""
+    fields = [
+        ("Elemento y ejes", element_identification(element, metadata)),
+        ("Diseño de mezcla", metadata.get("mezcla") or "Sin consignar"),
+        ("Tipo de registro", concrete_record_type(metadata)),
+        ("Responsable del registro", record_designation(metadata, username)),
+    ]
+    for key, label in (
+        ("tipo_concreto", "Tipo de concreto"), ("resistencia", "Resistencia de diseño"),
+        ("codigo_muestra", "Código de muestra"), ("lote", "Lote o bache"),
+    ):
+        if metadata.get(key):
+            value = CONCRETE_TYPES.get(metadata[key], (metadata[key], ""))[0] if key == "tipo_concreto" else metadata[key]
+            fields.append((label, value))
+    fields.extend(additional_test_results(metadata))
+    evidence = "".join(
+        f'<figure><img src="{escape(source, quote=True)}" alt="{escape(label)}"><figcaption>{escape(label)}</figcaption></figure>'
+        for label, source in (
+            (f"Foto de {method.lower()}", photo),
+            ("Foto del contenido de aire", metadata.get("foto_aire")),
+            ("Foto de temperatura", metadata.get("foto_temperatura")),
+        ) if source
     )
-    evidence = f'<img class="evidence" src="{escape(photo, quote=True)}" alt="Fotografía del ensayo de asentamiento">' if photo else '<p>Sin fotografía adjunta.</p>'
+    standards = norm_summary(metadata)
+    concept = concrete_analysis(reading, metadata)
     return f"""
-<div class="report-actions"><a href="/concreto">Volver a Concreto</a>
-<button type="button" onclick="window.print()">Imprimir / guardar PDF</button>
-<button type="button" onclick="const report = document.querySelector('#informe'); if (report.requestFullscreen) report.requestFullscreen().catch(() => window.print()); else window.print()">Proyectar informe</button></div>
-<article class="module" id="informe">
+<div class="report-actions"><a href="/concreto?fecha={escape(day, quote=True)}">Volver al historial</a>
+<button type="button" onclick="window.print()">Imprimir / guardar PDF</button></div>
+<article class="module sample-report" id="informe">
 <div class="report-heading"><div>
-<p class="report-brand">Gestión de Obra · Control de concreto en obra</p>
-<h2>Informe de {measurement_settings(metadata)[0].lower()}</h2>
-<p>{escape(metadata.get('obra') or 'Obra sin consignar')} · {escape(metadata.get('frente') or 'Frente sin consignar')}</p></div>
-<div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b><span>{escape(day)} · {escape(hour)}</span></div></div>
+<h2>Informe individual de {escape(method.lower())}</h2>
+<p>{escape(metadata.get('obra') or 'Obra sin consignar')}</p>
+<p>{escape(day)} · {escape(hour)} · Remisión {escape(remision)}</p>
+</div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
-<div><span>{measurement_settings(metadata)[0]} · valor medido</span><p class="reading">{measurement_label(reading, metadata)} <small>{measurement_settings(metadata)[1]}</small></p></div>
-<div><span>Valor especificado</span><b>{escape(sample_field_label('objetivo', metadata)) + ' ' + measurement_settings(metadata)[1] if metadata.get('objetivo') else 'Sin consignar'}</b></div>
-<div><span>Elemento</span><b>{escape(element_identification(element, metadata))}</b></div>
+<div><span>Valor medido</span><p class="reading">{escape(measurement_label(reading, metadata))} {escape(unit)}</p></div>
+<div><span>Valor especificado</span><b>{escape(f"{specified} {unit}" if specified else "Sin consignar")}</b></div>
 </div>
-<section class="report-section"><h3>1. Datos del registro</h3>{details}</section>
-{''.join(sections)}
-{test_section}
-<section class="report-section"><h3>Normas consignadas</h3><p>{escape(norm_summary(metadata)) or "Sin consignar."}</p></section>
-<section class="report-section"><h3>Concepto técnico del registro</h3><p class="notes">{escape(concrete_analysis(reading, metadata))}</p></section>
-<section class="report-section"><h3>Observaciones de campo</h3><p class="notes">{escape(notes) or 'Sin observaciones consignadas.'}</p></section>
-<section class="report-section"><h3>Evidencia fotográfica</h3>{evidence}</section>
-<section class="report-section"><h3>Historial del mismo método de medición</h3>
-<p>{'Mediciones registradas para la misma obra y elemento.' if project else 'Medición de esta muestra. Consigna la obra en los nuevos registros para agrupar el historial.'}</p>
-<ul class="series">{bars}</ul></section>
+{report_fields(fields)}
+<div class="sample-report-concept"><h3>Concepto técnico</h3><p>{escape(concept)}</p>
+{f'<p><b>Observaciones de campo.</b> {escape(notes)}</p>' if notes else ''}
+{f'<p><b>Normas.</b> {escape(standards)}</p>' if standards else ''}</div>
+{f'<div class="sample-report-photos">{evidence}</div>' if evidence else ''}
 </article>
+<script>
+(() => {{
+  const report = document.getElementById('informe');
+  window.addEventListener('beforeprint', () => {{
+    report.style.removeProperty('--sample-print-scale');
+    report.classList.add('measure-print');
+    const ruler = document.createElement('div');
+    ruler.style.cssText = 'height:137mm;position:absolute;visibility:hidden;pointer-events:none';
+    document.body.append(ruler);
+    const limit = ruler.getBoundingClientRect().height;
+    const height = report.getBoundingClientRect().height;
+    ruler.remove();
+    report.classList.remove('measure-print');
+    report.style.setProperty('--sample-print-scale', Math.min(1, limit / Math.max(1, height)));
+  }});
+  window.addEventListener('afterprint', () => report.style.removeProperty('--sample-print-scale'));
+}})();
+</script>
 """
 
 
