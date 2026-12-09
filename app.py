@@ -258,6 +258,7 @@ meter { width:100%; }
 .checklist-brand img { width:150px; max-width:100%; height:auto; display:block; }
 #equipment-inspection .inspection-table :is(th,td) { border-color:#edc9a8; }
 #equipment-inspection .inspection-table thead { background:#fff5e9; }
+#equipment-inspection .inspection-table :is(.compliance-heading,.compliance-options th) { text-align:center; }
 #equipment-inspection .inspection-table .inspection-group th { background:#ffe9cf; }
 #equipment-inspection .signature-block { background:#fff7ed; border-color:#edc9a8; }
 #equipment-inspection .inspection-table input[type=radio] { accent-color:#b75300; }
@@ -2597,16 +2598,23 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         commands.append(f"{heading} rg 40 {y - 20} 515 21 re f".encode())
         commands.append(pdf_text(47, y - 14, text, 10, "F2"))
         y -= 20
-        commands.append(f"{alternate} rg 40 {y - 20} 515 20 re f".encode())
-        for x, label in zip((46, 79, 258, 289, 315, 368), ("N.º", "COMPONENTE / CONDICIÓN A REVISAR", "SÍ", "NO", "NO APLICA", "OBSERVACIONES")):
-            commands.append(pdf_text(x, y - 13, label, 7, "F2"))
-        draw_grid(y, 20)
-        y -= 20
+        commands.append(f"{alternate} rg 40 {y - 28} 515 28 re f".encode())
+        for x, label in ((46, "N.º"), (79, "COMPONENTE / CONDICIÓN A REVISAR"),
+                         (315, "NO APLICA"), (368, "OBSERVACIONES")):
+            commands.append(pdf_text(x, y - 17, label, 7, "F2"))
+        commands.append(pdf_text(263, y - 10, "CUMPLE", 7, "F2"))
+        commands.append(pdf_text(261, y - 23, "SÍ", 7, "F2"))
+        commands.append(pdf_text(290, y - 23, "NO", 7, "F2"))
+        draw_grid(y, 28, compliance_header=True)
+        y -= 28
 
-    def draw_grid(top, height):
+    def draw_grid(top, height, compliance_header=False):
         commands.append(f"{border} RG 0.45 w 40 {top-height} 515 {height} re S".encode())
         for x in matrix_edges[1:-1]:
-            commands.append(f"{x} {top} m {x} {top-height} l S".encode())
+            line_top = top - 14 if compliance_header and x == 280 else top
+            commands.append(f"{x} {line_top} m {x} {top-height} l S".encode())
+        if compliance_header:
+            commands.append(f"250 {top-14} m 310 {top-14} l S".encode())
         commands.append(b"1 w")
 
     def checklist_matrix(title, rows):
@@ -2978,8 +2986,11 @@ def equipment_checklist_table(items, values):
             f'<label class="inspection-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
         )
     return ('<div class="table-wrap inspection-table"><table aria-label="Checklist diario de maquinaria">'
-            '<thead><tr><th>N.º</th><th>Condición a revisar</th><th>Sí</th><th>No</th>'
-            '<th>No aplica</th><th>Observaciones</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
+            '<colgroup span="2"></colgroup><colgroup span="2"></colgroup><colgroup span="2"></colgroup>'
+            '<thead><tr><th rowspan="2" scope="col">N.º</th><th rowspan="2" scope="col">Condición a revisar</th>'
+            '<th colspan="2" scope="colgroup" class="compliance-heading">Cumple</th>'
+            '<th rowspan="2" scope="col">No aplica</th><th rowspan="2" scope="col">Observaciones</th></tr>'
+            '<tr class="compliance-options"><th scope="col">Sí</th><th scope="col">No</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
 
 def equipment_detail(key, token, username, feedback="", error=False, day="", values=None):
