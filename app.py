@@ -2272,6 +2272,7 @@ def sample_report(sample_id):
 
 
 EQUIPMENT_DB = Path(__file__).with_name("equipos.sqlite3")
+ADMIN_INSPECTION_JOB = "Ing de producción y control de calidad del concreto"
 # ! identifies safety-related points; ? identifies configuration-dependent points.
 EQUIPMENT = {
     "domat": ("Planta mezcladora Domat de 1 m³", (
@@ -2433,12 +2434,12 @@ def inspection_pdf(key, identifier):
     with connect(EQUIPMENT_DB) as db:
         row = db.execute("""
             SELECT reviewed_at, username, answers, notes, severity, action, closed_by,
-                   closed_at, operator_name, operator_id, operator_job, signed_at
+                   closed_at, operator_name, operator_id, operator_job, signed_at, signature_photo
             FROM inspections WHERE equipment = ? AND id = ?
         """, (key, identifier)).fetchone()
     if row is None:
         return None
-    when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at = row
+    when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, signature_photo = row
     rows = list(check_answers(answers))
     system_by_label = {label: system for system, label, _, _ in equipment_points(EQUIPMENT[key][1])}
     grouped = {}
@@ -2464,13 +2465,14 @@ def inspection_pdf(key, identifier):
         ]))
     signature = (
         ("Firma", "Confirmada con contraseña" if signed_at else "Sin firma registrada"),
-        ("Nombre", operator or "Sin consignar"),
+        ("Nombre del operador", operator or "Sin consignar"),
         ("Cédula", document or "Sin consignar"),
         ("Cargo", job or "Sin consignar"),
     )
     compact = True
     return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(),
-                         compact=compact, inspection_signature=signature)
+                         compact=compact, inspection_signature=signature,
+                         signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None)
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.08 0.19 0.14"):
@@ -2490,7 +2492,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=()):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None):
     cards = cards or {}
     fundida = identifier is None
     photo_pages = {}
@@ -2715,6 +2717,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         fields = [(label, wrap(value, 42) or [""]) for label, value in inspection_signature]
         pairs = [fields[:2], fields[2:]]
         heights = [24 + 11 * max(len(lines) for _, lines in pair) for pair in pairs]
+        if signature_image:
+            heights[0] = max(heights[0], 68)
         if y - sum(heights) < 61:
             start_page()
         for pair, height in zip(pairs, heights):
@@ -2722,8 +2726,15 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             commands.append(f"0.72 0.83 0.74 RG 40 {y-height} 515 {height} re S 297 {y} m 297 {y-height} l S".encode())
             for x, (label, lines) in zip((48, 306), pair):
                 commands.append(pdf_text(x, y - 13, label, 9, "F2"))
-                for number, line in enumerate(lines):
-                    commands.append(pdf_text(x, y - 25 - 11 * number, line, 9))
+                if label == "Firma" and signature_image:
+                    _, image_width, image_height, _ = signature_image
+                    scale = min(110 / image_width, 48 / image_height)
+                    width, height_image = image_width * scale, image_height * scale
+                    photo_pages.setdefault(len(pages), []).append(("FirmaAdmin", signature_image))
+                    commands.append(f"q {width:.2f} 0 0 {height_image:.2f} {x} {y-16-height_image:.2f} cm /FirmaAdmin Do Q".encode())
+                else:
+                    for number, line in enumerate(lines):
+                        commands.append(pdf_text(x, y - 25 - 11 * number, line, 9))
             y -= height
 
     objects = [
@@ -2785,7 +2796,7 @@ def init_equipment():
             )
         """)
         columns = {column[1] for column in db.execute("PRAGMA table_info(inspections)")}
-        for column in ("operator_name", "operator_id", "operator_job", "signed_at"):
+        for column in ("operator_name", "operator_id", "operator_job", "signed_at", "signature_photo"):
             if column not in columns:
                 db.execute(f"ALTER TABLE inspections ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS equipment_history ON inspections(equipment, id)")
@@ -2797,7 +2808,14 @@ def local_timestamp():
 
 def save_inspection(key, form, username):
     _, items = EQUIPMENT[key]
-    operator = tuple(form.get(field, [""])[0].strip() for field in ("operador", "identificacion", "cargo"))
+    name, document, job = (form.get(field, [""])[0].strip() for field in ("operador", "identificacion", "cargo"))
+    signature_photo = ""
+    if username == ADMIN_USERNAME:
+        job = ADMIN_INSPECTION_JOB
+        encoded = environ.get("OBRA_ADMIN_SIGNATURE_JPEG", "")
+        if encoded:
+            signature_photo = checked_photo(PHOTO_PREFIX + encoded)
+    operator = name, document, job
     if any(not value or len(value) > limit for value, limit in zip(operator, (120, 40, 100))):
         raise ValueError("Completa el nombre, la identificación y el cargo del operador.")
     day = form.get("fecha", [""])[0]
@@ -2829,9 +2847,9 @@ def save_inspection(key, form, username):
     with connect(EQUIPMENT_DB) as db:
         db.execute("""
             INSERT INTO inspections(equipment, reviewed_at, username, answers, notes, severity,
-                                    operator_name, operator_id, operator_job, signed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp()))
+                                    operator_name, operator_id, operator_job, signed_at, signature_photo)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp(), signature_photo))
 
 
 def close_alert(key, form, username):
@@ -2976,10 +2994,13 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                       '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
                       f'{close_form}</section>')
     grouped_checklist = equipment_checklist_table(items, values)
+    job_field = (f'<input value="{escape(ADMIN_INSPECTION_JOB, quote=True)}" readonly>'
+                 if username == ADMIN_USERNAME else
+                 f'<input name="cargo" maxlength="100" value="{attr("cargo")}" required>')
     operator_fields = f"""
 <label>Nombre del operador<input name="operador" maxlength="120" value="{attr('operador')}" required></label>
 <label>Cédula<input name="identificacion" maxlength="40" value="{attr('identificacion')}" required></label>
-<label>Cargo<input name="cargo" maxlength="100" value="{attr('cargo')}" required></label>
+<label>Cargo>{job_field}</label>
 """
     guidance = ("Marca Sí si está conforme y No si hay una novedad. Usa No aplica si el punto no corresponde "
                 "al equipo y explica el motivo. Si el componente existe y no pudiste revisarlo, marca Sin verificar. "
