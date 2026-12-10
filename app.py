@@ -7,7 +7,7 @@ from html import escape
 import json
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from hashlib import pbkdf2_hmac
 from hmac import compare_digest
@@ -616,6 +616,9 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .lab-signature canvas { display:block; width:min(100%, 37.5rem); height:auto; margin:.5rem 0;
   border:1px dashed #a94700; border-radius:.4rem; background:#fff; touch-action:none; cursor:crosshair; }
 .lab-signature p { margin:.2rem 0; }
+.sample-form .correction-fields label:has(input[type=checkbox]) { display:flex; align-items:center; }
+.sample-form .correction-fields input[type=checkbox] { width:1.15rem; min-height:0; accent-color:var(--accent); }
+.strength-chart { display:block; width:min(100%, 720px); height:auto; }
 #informe.sample-report { max-width:54rem; margin-inline:auto; }
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
 #informe.sample-report :is(h2,h3,p,figure) { margin:.15em 0; }
@@ -1117,6 +1120,37 @@ def preserved_select(key, choices, value, blank="Seleccionar"):
     return select_options(key, options, value, blank)
 
 
+CORRECTION_ACTIONS = {
+    "cargue": "Se verificó el registro de cargue en Dosimat.",
+    "humedad_verificada": "Se verificó la humedad de arena y grava.",
+    "humedad_corregida": "Se corrigió la dosificación por humedad de los agregados.",
+    "aditivo": "Se verificó el registro de dosificación de aditivos.",
+    "reensayo": "Se repitió el ensayo de consistencia.",
+    "disposicion": "Se registró la disposición del bache.",
+    "otra": "Se registró otra acción correctiva.",
+}
+
+
+def correction_fields(values):
+    selected = values.get("correcciones_realizadas", [])
+    options = "".join(
+        f'<label><input type="checkbox" name="correcciones_realizadas" value="{key}"'
+        f'{" checked" if key in selected else ""}> {escape(label)}</label>'
+        for key, label in CORRECTION_ACTIONS.items()
+    )
+    evidence = escape(values.get("soporte_correccion", [""])[0])
+    return f"""
+<fieldset class="wide sample-form sample-group correction-fields">
+<legend>Correcciones realizadas</legend>
+<input type="hidden" name="registro_correcciones" value="si">
+<p class="wide">Marca las acciones ejecutadas y registra su soporte o resultado.</p>
+{options}
+<label class="wide">Soporte o resultado<textarea name="soporte_correccion" maxlength="1000"
+placeholder="Ej. Registro de cargue, medición, hoja de corrección o resultado del reensayo">{evidence}</textarea></label>
+</fieldset>
+"""
+
+
 def concept_builder(values):
     observation = select_options(
         "concepto_observacion", OBSERVATION_LABELS.items(),
@@ -1240,6 +1274,14 @@ def init_samples():
             )
         """)
         db.execute("CREATE TABLE IF NOT EXISTS concrete_designs (name TEXT PRIMARY KEY COLLATE NOCASE, resistance TEXT NOT NULL DEFAULT '')")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS concrete_strength (
+                id INTEGER PRIMARY KEY, design TEXT NOT NULL, specimen TEXT NOT NULL COLLATE NOCASE,
+                remision TEXT NOT NULL, cast_day TEXT NOT NULL, readings TEXT NOT NULL,
+                updated_by TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (design, specimen, remision, cast_day)
+            )
+        """)
         db.execute("CREATE TABLE IF NOT EXISTS concrete_assignments (username TEXT PRIMARY KEY, designation TEXT NOT NULL)")
         columns = {column[1] for column in db.execute("PRAGMA table_info(samples)")}
         if "deleted_at" not in columns:
@@ -1285,6 +1327,7 @@ def load_concrete_edit(identifier):
         "normas": [code for code in metadata.get("normas", []) if code in NORMS],
         "revision": [str(revision)],
     })
+    values["correcciones_realizadas"] = metadata.get("correcciones_realizadas", [])
     return values
 
 
@@ -1472,6 +1515,21 @@ def save_sample(form, user, identifier=None):
     notes = FIELD_NOTES.get(note_code, field("observaciones", 2000, False))
     if identifier is not None and not note_code and not prior.get("novedad_campo"):
         notes = prior_notes
+    actions = prior.get("correcciones_realizadas", [])
+    support = prior.get("soporte_correccion", "")
+    author = prior.get("correcciones_usuario", "")
+    recorded_at = prior.get("correcciones_fecha", "")
+    if form.get("registro_correcciones") == ["si"]:
+        actions = list(dict.fromkeys(form.get("correcciones_realizadas", [])))
+        support = field("soporte_correccion", 1000, False)
+        if any(action not in CORRECTION_ACTIONS for action in actions):
+            raise ValueError("Selecciona las correcciones ejecutadas de la lista.")
+        if bool(actions) != bool(support):
+            raise ValueError("Selecciona las correcciones realizadas y consigna su soporte o resultado.")
+        if (actions, support) != (prior.get("correcciones_realizadas", []), prior.get("soporte_correccion", "")):
+            author, recorded_at = (user, local_timestamp()) if actions else ("", "")
+    metadata.update(correcciones_realizadas=actions, soporte_correccion=support,
+                    correcciones_usuario=author, correcciones_fecha=recorded_at)
     photo = checked_photo(field("foto", 1_200_000, False))
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
@@ -1611,6 +1669,205 @@ def concrete_record_type(metadata):
     return "Solo asentamiento"
 
 
+STRENGTH_AGES = (1, 3, 7, 14, 28, 56)
+
+
+def save_strength_record(form, username):
+    def value(key):
+        return form.get(key, [""])[0].strip()
+
+    design, specimen, remision, day = (value(k) for k in ("diseno", "testigo", "remision", "fecha"))
+    if not specimen or len(specimen) > 80 or len(remision) > 80 or not valid_fundida_day(day):
+        raise ValueError("Revisa el código del testigo, la remisión y la fecha de moldeo.")
+    if not design or len(design) > 100:
+        raise ValueError("Selecciona el diseño de mezcla.")
+    readings = {}
+    for age in STRENGTH_AGES:
+        reading = value(f"dia_{age}").replace(",", ".")
+        if reading:
+            if not fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,3})?", reading) or Decimal(reading) <= 0:
+                raise ValueError(f"Ingresa una resistencia positiva en MPa a {age} días.")
+            readings[str(age)] = reading
+    identifier, revision = value("id"), value("revision")
+    payload = (design, specimen, remision, day, json.dumps(readings), username)
+    with connect(SAMPLES_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if identifier:
+            if not fullmatch(r"[0-9]{1,18}", identifier) or not fullmatch(r"[0-9]{1,12}", revision):
+                raise ValueError("Registro o versión inválidos.")
+            old = db.execute("SELECT design FROM concrete_strength WHERE id=?", (identifier,)).fetchone()
+            if old is None:
+                raise ValueError("El registro ya no está disponible.")
+        registered = db.execute("SELECT 1 FROM concrete_designs WHERE name = ? COLLATE BINARY", (design,)).fetchone()
+        if not registered and (not identifier or design != old[0]):
+            raise ValueError("Selecciona un diseño registrado.")
+        try:
+            if identifier:
+                changed = db.execute("""
+                    UPDATE concrete_strength SET design=?, specimen=?, remision=?, cast_day=?, readings=?, updated_by=?,
+                    revision=revision+1 WHERE id=? AND revision=?
+                """, (*payload, identifier, revision)).rowcount
+                if not changed:
+                    raise ValueError("Otro usuario modificó el registro. Vuelve a abrirlo.")
+            else:
+                db.execute("""INSERT INTO concrete_strength
+                              (design,specimen,remision,cast_day,readings,updated_by)
+                              VALUES(?,?,?,?,?,?)""", payload)
+        except IntegrityError:
+            raise ValueError("Ya existe ese testigo para el diseño, remisión y fecha de moldeo.") from None
+    return design
+
+
+def strength_records(design):
+    with connect(SAMPLES_DB) as db:
+        records = db.execute("""
+            SELECT id, design, specimen, remision, cast_day, readings, revision
+            FROM concrete_strength WHERE design=? ORDER BY cast_day DESC, specimen, id
+        """, (design,)).fetchall()
+    return [(i, d, s, r, day, json.loads(values), revision)
+            for i, d, s, r, day, values, revision in records]
+
+
+def strength_averages(records):
+    averages = []
+    for age in STRENGTH_AGES:
+        values = [Decimal(row[5][str(age)]) for row in records if str(age) in row[5]]
+        averages.append((str((sum(values) / len(values)).quantize(Decimal("0.001"))) if values else "", len(values)))
+    return averages
+
+
+def strength_csv(design):
+    from csv import writer
+    from io import StringIO
+    output = StringIO()
+    csv = writer(output, delimiter=";")
+    csv.writerow(("Diseño", "Testigo / serie", "Remisión", "Fecha de moldeo",
+                  *(f"{age} días (MPa)" for age in STRENGTH_AGES)))
+    records = strength_records(design)
+    def cell(value):
+        return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else value
+    for _, d, specimen, remision, day, readings, _ in records:
+        csv.writerow([*(cell(v) for v in (d, specimen, remision, day)),
+                      *(readings.get(str(age), "").replace(".", ",") for age in STRENGTH_AGES)])
+    averages = strength_averages(records)
+    csv.writerow((cell(design), "Promedio del diseño", "", "", *(value.replace(".", ",") for value, _ in averages)))
+    csv.writerow((cell(design), "Cantidad de registros por edad", "", "", *(count for _, count in averages)))
+    return output.getvalue().encode("utf-8-sig")
+
+
+def strength_page(token, design="", selected="", error="", values=None, saved=False):
+    designs = mix_names()
+    with connect(SAMPLES_DB) as db:
+        designs = sorted(set(designs) | {row[0] for row in db.execute("SELECT DISTINCT design FROM concrete_strength")},
+                         key=str.casefold)
+    design = design if design in designs else (designs[0] if designs else "")
+    records = strength_records(design)
+    editing = next((row for row in records if str(row[0]) == selected), None)
+    averages = strength_averages(records)
+    options = select_options("diseno", ((name, name) for name in designs), design)
+    notice = f'<p class="error" role="alert">{escape(error)}</p>' if error else (
+        '<p role="status">Resistencias guardadas.</p>' if saved else "")
+    if not designs:
+        return '<a class="back" href="/concreto">Volver a Concreto</a><p>Crea un diseño de mezcla antes de registrar resistencias.</p>'
+    if values is None:
+        values = {}
+        if editing:
+            i, _, specimen, remision, day, readings, revision = editing
+            values = {"id": [str(i)], "testigo": [specimen], "remision": [remision], "fecha": [day], "revision": [str(revision)],
+                      **{f"dia_{age}": [value] for age, value in readings.items()}}
+    def attr(name, default=""):
+        return escape(values.get(name, [default])[0], quote=True)
+    headings = "".join(f'<th scope="col">{age} días</th>' for age in STRENGTH_AGES)
+    inputs = "".join(f'<td><input name="dia_{age}" inputmode="decimal" maxlength="8" '
+                     f'aria-label="Resistencia a {age} días en MPa" value="{attr(f"dia_{age}")}"></td>'
+                     for age in STRENGTH_AGES)
+    rows = []
+    for i, _, specimen, remision, day, readings, _ in records:
+        path = "/concreto/resistencias?" + urlencode({"diseno": design, "testigo": i})
+        cells = "".join(f'<td>{escape(readings.get(str(age), "—"))}</td>' for age in STRENGTH_AGES)
+        rows.append(f'<tr><th scope="row"><a href="{escape(path, quote=True)}">{escape(specimen)}</a></th>'
+                    f'<td>{escape(remision or "—")}</td><td>{escape(day)}</td>{cells}</tr>')
+    mean = "".join(f'<td>{escape(value or "—")}<br><small>n={count}</small></td>' for value, count in averages)
+    charts = [("Curva grupal del diseño", [value for value, _ in averages])]
+    if editing:
+        charts.insert(0, (f"Curva individual · {editing[2]}", [editing[5].get(str(age)) for age in STRENGTH_AGES]))
+    graphs = "".join(
+        f'<section class="module"><h2>{escape(title)}</h2><canvas class="strength-chart" width="720" height="325" '
+        f'data-strength="{escape(json.dumps(readings), quote=True)}" aria-label="{escape(title, quote=True)}. '
+        'Consulta los valores en la tabla."></canvas></section>'
+        for title, readings in charts if any(readings)
+    )
+    export = "/concreto/resistencias/csv?" + urlencode({"diseno": design})
+    return f"""
+<a class="back" href="/concreto">Volver a Concreto</a>
+<section class="module">
+<h2>Seguimiento de resistencias por diseño</h2>{notice}
+<form method="get" class="report-actions"><label>Diseño de mezcla{options}</label><button>Consultar</button>
+<a href="{escape(export, quote=True)}">Descargar CSV para Excel</a></form>
+<div class="table-wrap"><table><thead><tr><th>Testigo o serie</th><th>Remisión</th><th>Moldeo</th>{headings}</tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan="9">Aún no hay resultados para este diseño.</td></tr>'}</tbody>
+<tfoot><tr><th colspan="3">Promedio registrado (MPa)</th>{mean}</tr></tfoot></table></div>
+<p>Selecciona un testigo para ver su curva individual. El promedio por edad usa solo los resultados registrados. n indica cuántos registros contribuyen al promedio.</p>
+</section>
+{graphs}
+<section class="module">
+<h2>{"Editar testigo o serie" if attr("id") else "Registrar testigo o serie"} · {escape(design)}</h2>
+<p>Registra el resultado de laboratorio que corresponda a cada edad de la serie. Deja en blanco las edades sin resultado.</p>
+<form class="sample-form" action="/concreto/resistencias" method="post">
+<input type="hidden" name="sesion" value="{escape(token, quote=True)}">
+<input type="hidden" name="diseno" value="{escape(design, quote=True)}">
+<input type="hidden" name="id" value="{attr('id')}"><input type="hidden" name="revision" value="{attr('revision')}">
+<label>Código del testigo o serie<input name="testigo" value="{attr('testigo')}" required maxlength="80"></label>
+<label>Remisión<input name="remision" value="{attr('remision')}" maxlength="80"></label>
+<label>Fecha de moldeo<input type="date" name="fecha" value="{attr('fecha', concrete_today())}" required></label>
+<div class="wide table-wrap"><table><thead><tr>{headings}</tr></thead><tbody><tr>{inputs}</tr></tbody></table></div>
+<div class="wide"><button type="submit">Guardar resistencias (MPa)</button></div>
+</form></section>
+{STRENGTH_CHART_SCRIPT}
+"""
+
+
+STRENGTH_CHART_SCRIPT = r"""
+<script>
+for (const canvas of document.querySelectorAll('.strength-chart')) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) continue;
+  const ages = [1, 3, 7, 14, 28, 56];
+  const points = JSON.parse(canvas.dataset.strength).flatMap((value, index) =>
+    value ? [[ages[index], Number(value)]] : []);
+  if (!points.length) continue;
+  const max = Math.max(5, Math.ceil(Math.max(...points.map(p => p[1])) / 5) * 5);
+  const x = age => 64 + age * 11;
+  const y = value => 245 - 205 * value / max;
+  ctx.font = '14px system-ui';
+  ctx.fillStyle = '#542900';
+  ctx.fillText('Resistencia (MPa)', 12, 20);
+  ctx.fillText('Edad (días)', 600, 304);
+  for (let i = 0; i <= 5; i += 1) {
+    const value = max * i / 5;
+    ctx.strokeStyle = '#edc9a8';
+    ctx.beginPath(); ctx.moveTo(64, y(value)); ctx.lineTo(696, y(value)); ctx.stroke();
+    ctx.fillText(String(value), 14, y(value) + 4);
+  }
+  for (const age of ages) {
+    const baseline = age === 3 ? 285 : 267;
+    ctx.beginPath(); ctx.moveTo(x(age), 245); ctx.lineTo(x(age), 251); ctx.stroke();
+    ctx.fillText(String(age), x(age) - 4, baseline);
+  }
+  ctx.strokeStyle = '#a94700';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  points.forEach(([age, result], index) => index ? ctx.lineTo(x(age), y(result)) : ctx.moveTo(x(age), y(result)));
+  ctx.stroke();
+  for (const [age, result] of points) {
+    ctx.fillStyle = '#a94700';
+    ctx.beginPath(); ctx.arc(x(age), y(result), 5, 0, 2 * Math.PI); ctx.fill();
+  }
+}
+</script>
+"""
+
+
 def concrete_history(day, saved=False, token="", username="", deleted=False):
     can_report = can_build_concrete_report(username)
     create_mix = '<a class="back" href="/concreto/disenos">Diseños de mezcla</a>' if username == ADMIN_USERNAME else ""
@@ -1649,6 +1906,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
 <button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
 </form>
 {create_mix}
+<a class="back" href="/concreto/resistencias">Seguimiento de resistencias</a>
 <section class="module"><h2>Historial de pruebas y muestras</h2>
 {status}
 <form method="get" action="/concreto" class="report-actions">
@@ -1729,6 +1987,21 @@ def fundida_field_finding(metadata):
     )
 
 
+def fundida_corrective_rows(metadata, classification):
+    actions = [CORRECTION_ACTIONS[key] for key in metadata.get("correcciones_realizadas", []) if key in CORRECTION_ACTIONS]
+    if not actions:
+        return ([("Estado de correcciones", "", "Sin correcciones ejecutadas registradas para esta remisión.")]
+                if classification == "Fuera del intervalo" or fundida_field_finding(metadata) else [])
+    details = " ".join(actions)
+    author = metadata.get("correcciones_usuario")
+    recorded_at = metadata.get("correcciones_fecha")
+    rows = [("Correcciones realizadas", "", details),
+            ("Soporte de la corrección", "", metadata.get("soporte_correccion", ""))]
+    if author and recorded_at:
+        rows.append(("Registro de la corrección", "", f"{author} · {recorded_at}"))
+    return rows
+
+
 def fundida_follow_up(entries, ratings):
     outside, pending, findings = [], [], []
     for (row, metadata), state in zip(entries, ratings):
@@ -1743,8 +2016,8 @@ def fundida_follow_up(entries, ratings):
     actions = []
     if outside:
         actions.append(("Desviaciones por revisar", "", f"{'; '.join(outside)}. "
-                        "Verificar el criterio del diseño, la identificación del bache y la ejecución del ensayo. "
-                        "Elevar el hallazgo a la interventoría y documentar la disposición y su soporte."))
+                        "Consultar el estado de las correcciones registradas en cada remisión y verificar el registro de cargue, el soporte de humedad "
+                        "y la decisión de disposición que corresponda. Informar a la interventoría según el procedimiento del proyecto."))
     if pending:
         actions.append(("Verificación documental", "", f"{'; '.join(pending)}. "
                         "Confirmar en la ficha de mezcla y la especificación aplicable los valores de referencia, "
@@ -2041,8 +2314,8 @@ def fundida_report(day, issued_by=""):
             rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
             rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
             if classification == "Fuera del intervalo":
-                follow_up_record = ("Verificar la identificación del bache, el criterio de la mezcla y el soporte del ensayo. "
-                                    "Registrar la decisión del responsable y la evidencia que la sustenta.")
+                follow_up_record = ("Se documentó una desviación del criterio de consistencia del registro. "
+                                    "El resultado original permanece en la trazabilidad del bache.")
             elif classification == "Sin criterio comparable":
                 follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                     "de la fuente antes de cerrar la evaluación.")
@@ -2052,6 +2325,7 @@ def fundida_report(day, issued_by=""):
             if fundida_field_finding(metadata):
                 follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
             rows.append(("Interpretación y seguimiento", "", follow_up_record))
+            rows.extend(fundida_corrective_rows(metadata, classification))
             comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
                               metadata.get("tipo_concreto"), measurement_method(metadata))
             value = measurement_value(reading, metadata)
@@ -2258,6 +2532,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Fluidez observada{fluidity}</label>
 <label>Aspecto observado{aspect}</label>
 {concept_builder(values)}
+{correction_fields(values)}
 <label class="wide">Novedad durante la prueba
 {select_options("novedad_campo", FIELD_NOTES.items(), values.get("novedad_campo", [""])[0], "Seleccionar si aplica")}</label>
 <div class="wide"><button id="guardar" type="submit">Guardar registro</button></div>
@@ -3982,9 +4257,10 @@ class AppHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
         recording = path == "/concreto/asentamientos" or bool(modification)
+        strength = path == "/concreto/resistencias"
         work_action = fullmatch(r"/obra/(actividad|corte|novedad)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar)", path)
-        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos") and not recording and not equipment_action and not work_action:
+        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos") and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -4004,12 +4280,28 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 16 if work_action else 8 if path == "/usuarios" else 4)
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 16 if work_action or strength else 8 if path == "/usuarios" else 4)
         except ValueError:
             self.send_error(400)
             return
         previous_token = self.session_token()
         accounts = self.server.accounts
+        if strength:
+            username = accounts.current_user(previous_token)
+            submitted = form.get("sesion", [""])[0]
+            if (not username or "/concreto" not in MODULE_ACCESS[role_of(username)]
+                or not compare_digest(previous_token.encode(), submitted.encode())):
+                self.send_error(403)
+                return
+            try:
+                design = save_strength_record(form, username)
+            except ValueError as error:
+                content = strength_page(previous_token, form.get("diseno", [""])[0],
+                                        form.get("id", [""])[0], error=str(error), values=form)
+                self.send_page(400, "Resistencias de concreto", content)
+                return
+            self.redirect("/concreto/resistencias?" + urlencode({"diseno": design, "guardado": "1"}))
+            return
         if work_action:
             username = accounts.current_user(previous_token)
             submitted = form.get("sesion", [""])[0]
@@ -4277,6 +4569,22 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             title, content = "Diseños de mezcla", concrete_design_page(token, saved=urlsplit(self.path).query == "creado=1")
+        elif path in ("/concreto/resistencias", "/concreto/resistencias/csv") and "/concreto" in allowed:
+            query = parse_qs(urlsplit(self.path).query)
+            design = query.get("diseno", [""])[0]
+            if path.endswith("/csv"):
+                payload = strength_csv(design)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="resistencias.csv"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(payload)
+                return
+            title = "Resistencias de concreto"
+            content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"])
         elif path in ("/concreto", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
             day = query.get("fecha", [concrete_today()])[0]
