@@ -1674,7 +1674,7 @@ def fundida_sector_key(row, metadata):
 
 
 FUNDIDA_ENGINEER = "Cristhian Fernando Reyes Florez"
-FUNDIDA_ENGINEER_ROLE = "Ingeniero civil - Jefe de aseguramiento de calidad del concreto"
+FUNDIDA_ENGINEER_ROLE = "Ingeniero de producción y control de Calidad"
 FUNDIDA_ENGINEER_LICENSE = "161037-0686953 TLM"
 
 
@@ -2762,6 +2762,18 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def start_page():
         nonlocal commands, y
+        if pages and fundida and not executive:
+            commands = [
+                b"1 1 1 rg 0 0 595 842 re f",
+                b"1 0.94 0.84 rg 0 798 595 44 re f",
+                b"0.95 0.49 0.04 rg 0 838 595 4 re f",
+                pdf_text(40, 821, "Informe diario de fundida", 12, "F2"),
+                pdf_text(40, 806, equipment, 8),
+                b"q 96 0 0 29 459 804 cm /CRLogo Do Q",
+            ]
+            pages.append(commands)
+            y = 783
+            return
         commands = [
             b"1 1 1 rg 0 0 595 842 re f",
             b"1 0.94 0.84 rg 0 736 595 106 re f",
@@ -2838,7 +2850,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             commands.append(f"{accent} rg {x:.2f} {y-53} {width:.2f} 2 re f".encode())
             commands.append(pdf_text(f"{x+9:.2f}", y-26, str(amount), 19, "F2", accent))
             commands.append(pdf_text(f"{x+9:.2f}", y-41, label, 8, "F2"))
-        y -= 65
+        y -= 59
 
     def split_report_lines(value, width):
         return [line for paragraph in value.splitlines() or [""]
@@ -2846,39 +2858,35 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def draw_fundida_sections():
         nonlocal y
-        top_margin, bottom = 713, 62
-        title_height, leading, row_padding = 22, 11, 8
+        bottom, page_top = 62, 783
+        title_height, leading, row_padding = 19, 11, 5
         for index, (title, rows) in enumerate(sections):
             photos = cards.get(title, [])
             photo_height = evidence_height(photos)
             status = card_statuses.get(title)
-            badge_height = 17 if status else 0
+            badge_height = 15 if status else 0
             block_header = title_height + badge_height
             wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
                        for label, _, value in rows]
             row_heights = [row_padding + leading * max(len(label), len(value)) for label, value in wrapped]
             height = block_header + photo_height + sum(row_heights)
-            minimum = block_header + photo_height + (min(row_heights[0], 41) if row_heights else 0)
+            opening_rows = sum(min(size, 38) for size in row_heights[:2])
+            minimum = block_header + photo_height + opening_rows
             next_is_sample = index + 1 < len(sections) and sections[index + 1][0] in cards
-            if title not in cards and next_is_sample:
-                next_title, next_rows = sections[index + 1]
-                next_evidence = evidence_height(cards[next_title])
-                next_height = title_height + (17 if next_title in card_statuses else 0) + next_evidence + sum(
-                    row_padding + leading * max(len(split_report_lines(label, 29)), len(split_report_lines(value, 71)))
-                    for label, _, value in next_rows
-                )
-                combined = height + 8 + next_height
-                if combined <= top_margin - bottom:
-                    minimum = combined
-            needed = max(minimum, height) if height <= top_margin - bottom else minimum
-            if y - needed < bottom and y < top_margin and index != 0:
+            if title not in cards and next_is_sample and height <= 160:
+                # Reserve the sector description and the beginning of its first sample together.
+                next_title = sections[index + 1][0]
+                minimum = height + 5 + title_height + 15 + evidence_height(cards[next_title]) + 38
+            available = y - bottom
+            keep_whole = height <= page_top - bottom and available < 145
+            if index and available < (max(minimum, height) if keep_whole else minimum):
                 start_page()
 
             def open_block(continued=False):
                 nonlocal y
                 top = y
                 commands.append(f"{heading} rg 40 {y-title_height} 515 {title_height} re f".encode())
-                commands.append(pdf_text(48, y-15, title + (" (continuación)" if continued else ""), 10, "F2"))
+                commands.append(pdf_text(48, y-13, title + (" (continuación)" if continued else ""), 10, "F2"))
                 y -= title_height
                 if status:
                     color = "0.63 0.18 0.12" if status == "Fuera del intervalo" else "0.54 0.29 0.06"
@@ -2899,7 +2907,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 while offset < total:
                     remaining = (int(y - bottom) - row_padding) // leading
                     count = total - offset
-                    full_row_fits_page = row_padding + count * leading <= top_margin - bottom - block_header
+                    full_row_fits_page = row_padding + count * leading <= page_top - bottom - block_header
                     if remaining < 1 or (count > remaining and full_row_fits_page and not offset):
                         close_block(top)
                         start_page()
@@ -2912,11 +2920,11 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     commands.append(f"{border} RG 0.35 w 40 {y} m 555 {y} l S 1 w".encode())
                     for x, lines, font in ((48, label, "F2"), (196, value, "F1")):
                         for i, line in enumerate(lines[offset:offset + count]):
-                            commands.append(pdf_text(x, y - 12 - i * leading, line, 9, font))
+                            commands.append(pdf_text(x, y - 10 - i * leading, line, 9, font))
                     y -= row_height
                     offset += count
             close_block(top)
-            y -= 8
+            y -= 5
 
     matrix_edges = (40, 72, 250, 280, 310, 362, 555)
 
@@ -2982,18 +2990,19 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     if fundida and not executive:
         draw_overview()
         draw_fundida_sections()
-        if y < 195:
+        signature_space = 88 if signature_image else 62
+        if y - signature_space < 62:
             start_page()
-        narrative_header("Responsable de la sustentación y entrega")
-        baseline = y - 43
+        commands.append(pdf_text(48, y - 12, "Responsable de la sustentación y entrega", 10, "F2"))
+        baseline = y - (45 if signature_image else 24)
         if signature_image:
-            add_page_image(signature_image, 48, baseline + 2, 106, 40, signature=True)
+            add_page_image(signature_image, 48, baseline + 2, 106, 25, signature=True)
         commands.extend([
             f"{border} RG 48 {baseline} m 310 {baseline} l S".encode(),
-            pdf_text(48, baseline-11, "Firma", 8),
-            pdf_text(48, baseline-26, FUNDIDA_ENGINEER, 11, "F2"),
-            pdf_text(48, baseline-40, FUNDIDA_ENGINEER_ROLE, 9),
-            pdf_text(48, baseline-53, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 9),
+            pdf_text(48, baseline-9, "Firma", 8),
+            pdf_text(48, baseline-22, FUNDIDA_ENGINEER, 10, "F2"),
+            pdf_text(48, baseline-34, FUNDIDA_ENGINEER_ROLE, 9),
+            pdf_text(364, baseline-22, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 9),
         ])
     elif fundida:
         for title, rows in sections:
