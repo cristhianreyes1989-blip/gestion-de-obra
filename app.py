@@ -1225,6 +1225,12 @@ def init_samples():
                 photo TEXT NOT NULL, username TEXT NOT NULL
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS concrete_remission_sequences (
+                year TEXT PRIMARY KEY,
+                last_number INTEGER NOT NULL
+            )
+        """)
         db.execute("CREATE TABLE IF NOT EXISTS concrete_designs (name TEXT PRIMARY KEY COLLATE NOCASE, resistance TEXT NOT NULL DEFAULT '')")
         db.execute("CREATE TABLE IF NOT EXISTS concrete_assignments (username TEXT PRIMARY KEY, designation TEXT NOT NULL)")
         columns = {column[1] for column in db.execute("PRAGMA table_info(samples)")}
@@ -1284,6 +1290,24 @@ def checked_photo(data):
     return data
 
 
+def next_concrete_remission(db, year):
+    prefix = f"RE-{year}-"
+    counter = db.execute(
+        "SELECT last_number FROM concrete_remission_sequences WHERE year = ?", (year,)
+    ).fetchone()
+    if counter is None:
+        # Include deleted records when seeding so their numbers are never reused.
+        existing = db.execute("SELECT remision FROM samples WHERE remision LIKE ?", (prefix + "%",))
+        previous = max((int(value[len(prefix):]) for (value,) in existing
+                        if fullmatch(prefix + r"[0-9]{5,12}", value)), default=0)
+        number = previous + 1
+        db.execute("INSERT INTO concrete_remission_sequences VALUES (?, ?)", (year, number))
+    else:
+        number = counter[0] + 1
+        db.execute("UPDATE concrete_remission_sequences SET last_number = ? WHERE year = ?", (number, year))
+    return f"{prefix}{number:05d}"
+
+
 def save_sample(form, user, identifier=None):
     def field(name, limit, required=True):
         value = form.get(name, [""])[0].strip()
@@ -1326,7 +1350,6 @@ def save_sample(form, user, identifier=None):
         unchanged = identifier is not None and method == measurement_method(prior) and reading == Decimal(prior_reading)
         if not unchanged:
             raise ValueError(f"Selecciona el valor medido de {metric.lower()} en la lista.")
-    remision = field("remisión", 80, False)
     element_type = field("tipo_elemento", 20, False)
     if element_type and element_type not in CONCRETE_ELEMENTS:
         raise ValueError("Selecciona un tipo de elemento válido.")
@@ -1445,14 +1468,16 @@ def save_sample(form, user, identifier=None):
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
             changed = db.execute("""
-                UPDATE samples SET sample_date=?, sample_time=?, remision=?, elemento=?, slump=?,
+                UPDATE samples SET sample_date=?, sample_time=?, elemento=?, slump=?,
                     observaciones=?, photo=?, metadata=?, revision=revision+1 WHERE id=? AND revision=? AND deleted_at IS NULL
-            """, (day, hour, remision, elemento, format(reading, "f"), notes, photo,
+            """, (day, hour, elemento, format(reading, "f"), notes, photo,
                   json.dumps(metadata, ensure_ascii=False), identifier, int(revision))).rowcount
         if not changed:
             raise ValueError("El registro cambió o fue eliminado. Regresa al historial y ábrelo de nuevo.")
         return identifier
     with connect(SAMPLES_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        remision = next_concrete_remission(db, day[:4])
         result = db.execute("""
             INSERT INTO samples
             (sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata)
@@ -1893,7 +1918,8 @@ def concrete_design_page(token, saved=False, error="", values=None):
 """
 
 
-def fundida_report(day):
+def fundida_report(day, username=""):
+    signed_by_admin = username == ADMIN_USERNAME
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
             SELECT id, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
@@ -1972,8 +1998,7 @@ def fundida_report(day):
             if appearance:
                 rows.append(("Fluidez y aspecto visual", "", appearance))
             rows.append(("Verificación cuantitativa del criterio de diseño", "", engineering_criterion(reading, metadata)))
-            if metadata.get("otros_resultados"):
-                rows.append(("Otros ensayos", "", metadata["otros_resultados"]))
+            rows.extend((label, "", value) for label, value in additional_test_results(metadata))
             sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
             if sample:
                 rows.append(("Muestra moldeada", "", sample))
@@ -1983,12 +2008,13 @@ def fundida_report(day):
             if norm_summary(metadata):
                 rows.append(("Referencias consignadas", "", norm_summary(metadata)))
             rows.append(("Responsable del registro", "", record_designation(metadata, username)))
-            cards[title] = (
-                metric, pdf_jpeg(photo) if photo else None,
-                pdf_jpeg(metadata["foto_aire"]) if metadata.get("foto_aire") else None,
-                pdf_jpeg(metadata["foto_temperatura"]) if metadata.get("foto_temperatura") else None,
-                (metadata.get("contenido_aire", ""), metadata.get("temperatura_concreto", ""), metadata.get("temperatura_ambiente", "")),
+            photos = (
+                (f"Foto de {metric.lower()}", photo),
+                ("Foto del contenido de aire", metadata.get("foto_aire")),
+                ("Foto de temperatura", metadata.get("foto_temperatura")),
             )
+            cards[title] = [(label, image) for label, source in photos
+                            if source and (image := pdf_jpeg(source))]
             sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
     if not follow_up:
@@ -2000,7 +2026,10 @@ def fundida_report(day):
         ]),
         ("Seguimiento y cierre", follow_up),
     ])
-    return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None, sections, cards=cards)
+    encoded = environ.get("OBRA_ADMIN_SIGNATURE_JPEG", "") if signed_by_admin else ""
+    signature = pdf_jpeg(PHOTO_PREFIX + encoded) if encoded else None
+    return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None,
+                         sections, cards=cards, signature_image=signature)
 
 
 def pdf_jpeg(photo):
@@ -2112,7 +2141,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {feedback}
 <label>Fecha del ensayo<input type="date" name="fecha" value="{attr('fecha', day or now.strftime('%Y-%m-%d'))}" required></label>
 <label>Hora del ensayo<input type="time" name="hora" value="{attr('hora', now.strftime('%H:%M'))}" required></label>
-<label>Número de remisión interna (si aplica)<input name="remisión" maxlength="80" value="{attr('remisión')}"></label>
+<label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'Se asigna al guardar, según el año de la fundida'}"></label>
 {concrete_element_picker(values)}
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
@@ -2695,37 +2724,97 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         commands.append(pdf_text(48, y - 15, label, 11, "F2"))
         y -= 39
 
-    def evidence_panel_height(evidence):
-        return 155 if evidence[3] else 122 if evidence[1] or evidence[2] else 72
+    def add_page_image(photo, x, bottom, max_width, max_height, signature=False):
+        _, width, height, _ = photo
+        scale = min(max_width / width, max_height / height)
+        drawn_w, drawn_h = width * scale, height * scale
+        images = photo_pages.setdefault(len(pages), [])
+        name = f"Img{len(images) + 1}"
+        images.append((name, photo))
+        blend = "/SignatureBlend gs " if signature else ""
+        commands.append(f"q {blend}{drawn_w:.2f} 0 0 {drawn_h:.2f} "
+                        f"{x + (max_width-drawn_w)/2:.2f} {bottom:.2f} cm /{name} Do Q".encode())
 
-    def card_evidence(evidence):
+    def draw_evidence(photos, height):
         nonlocal y
-        metric, concrete_photo, air_photo, temperature_photo, results = evidence
-        air, temperature, ambient = results
-        height = evidence_panel_height(evidence)
+        column_width = 515 / len(photos)
         commands.append(f"{alternate} rg 40 {y-height} 515 {height} re f".encode())
-        for index, (label, photo) in enumerate(((f"Foto de {metric.lower()}", concrete_photo),
-                ("Foto del contenido de aire", air_photo), ("Temperatura del concreto", temperature_photo))):
-            x = 40 + index * 171
-            commands.append(pdf_text(x + 8, y - 15, label, 9, "F2"))
-            if photo:
-                _, width, photo_height, _ = photo
-                scale = min(150 / width, (height - (70 if index == 2 else 25)) / photo_height)
-                w, h = width * scale, photo_height * scale
-                image_name = f"Img{len(photo_pages.setdefault(len(pages), [])) + 1}"
-                photo_pages[len(pages)].append((image_name, photo))
-                commands.append(f"q {w:.2f} 0 0 {h:.2f} {x+(171-w)/2:.2f} {y-(68 if index == 2 else 21)-h:.2f} cm /{image_name} Do Q".encode())
-            elif index < 2:
-                commands.append(pdf_text(x + 8, y - 34, "Sin foto adjunta", 9))
-        commands.append(pdf_text(390, y - 32, f"{temperature} °C" if temperature else "Sin consignar", 10))
-        commands.append(pdf_text(390, y - 48, f"Aire: {air} %" if air else "Aire: sin consignar", 9))
-        if ambient:
-            commands.append(pdf_text(390, y - 63, f"Ambiente: {ambient} °C", 9))
-        for x in (40, 211, 382, 555):
-            commands.append(f"{border} RG {x} {y} m {x} {y-height} l S".encode())
+        for index, (label, photo) in enumerate(photos):
+            x = 40 + index * column_width
+            commands.append(pdf_text(x + 9, y - 14, label, 9, "F2"))
+            add_page_image(photo, x + 8, y - height + 7, column_width - 16, height - 27)
         y -= height
-        commands.append(f"{border} RG 40 {y} m 555 {y} l S".encode())
-        y -= 14
+
+    def split_report_lines(value, width):
+        return [line for paragraph in value.splitlines() or [""]
+                for line in wrap(paragraph, width) or [""]]
+
+    def draw_fundida_sections():
+        nonlocal y
+        top_margin, bottom = 713, 62
+        title_height, leading, row_padding = 22, 11, 8
+        for index, (title, rows) in enumerate(sections):
+            photos = cards.get(title, [])
+            photo_height = (130 if len(photos) == 1 else 114) if photos else 0
+            wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
+                       for label, _, value in rows]
+            row_heights = [row_padding + leading * max(len(label), len(value)) for label, value in wrapped]
+            height = title_height + photo_height + sum(row_heights)
+            minimum = title_height + photo_height + (min(row_heights[0], 41) if row_heights else 0)
+            next_is_sample = index + 1 < len(sections) and sections[index + 1][0] in cards
+            if title not in cards and next_is_sample:
+                next_title, next_rows = sections[index + 1]
+                next_photo_count = len(cards[next_title])
+                next_evidence = 130 if next_photo_count == 1 else 114 if next_photo_count else 0
+                next_height = title_height + next_evidence + sum(
+                    row_padding + leading * max(len(split_report_lines(label, 29)), len(split_report_lines(value, 71)))
+                    for label, _, value in next_rows
+                )
+                combined = height + 8 + next_height
+                if combined <= top_margin - bottom:
+                    minimum = combined
+            needed = max(minimum, height) if height <= top_margin - bottom else minimum
+            if y - needed < bottom and y < top_margin:
+                start_page()
+
+            def open_block(continued=False):
+                nonlocal y
+                top = y
+                commands.append(f"{heading} rg 40 {y-title_height} 515 {title_height} re f".encode())
+                commands.append(pdf_text(48, y-15, title + (" (continuación)" if continued else ""), 10, "F2"))
+                y -= title_height
+                return top
+
+            def close_block(top):
+                commands.append(f"{border} RG 0.55 w 40 {y} 515 {top-y} re S 1 w".encode())
+
+            top = open_block()
+            if photos:
+                draw_evidence(photos, photo_height)
+            for position, (label, value) in enumerate(wrapped):
+                offset = 0
+                total = max(len(label), len(value))
+                while offset < total:
+                    remaining = (int(y - bottom) - row_padding) // leading
+                    count = total - offset
+                    full_row_fits_page = row_padding + count * leading <= top_margin - bottom - title_height
+                    if remaining < 1 or (count > remaining and full_row_fits_page and not offset):
+                        close_block(top)
+                        start_page()
+                        top = open_block(continued=True)
+                        remaining = (int(y - bottom) - row_padding) // leading
+                    count = min(count, remaining)
+                    row_height = row_padding + count * leading
+                    if position % 2 == 0:
+                        commands.append(f"{alternate} rg 40 {y-row_height} 515 {row_height} re f".encode())
+                    commands.append(f"{border} RG 0.35 w 40 {y} m 555 {y} l S 1 w".encode())
+                    for x, lines, font in ((48, label, "F2"), (196, value, "F1")):
+                        for i, line in enumerate(lines[offset:offset + count]):
+                            commands.append(pdf_text(x, y - 12 - i * leading, line, 9, font))
+                    y -= row_height
+                    offset += count
+            close_block(top)
+            y -= 8
 
     matrix_edges = (40, 72, 250, 280, 310, 362, 555)
 
@@ -2786,69 +2875,42 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 y -= height
         y -= 12
 
-    def close_card(top):
-        bottom = max(52, y + 2)
-        commands.append(f"{border} RG 0.9 w 40 {bottom} 515 {top-bottom} re S 1 w".encode())
-
     start_page()
     header_length = len(commands)
-    if fundida:
+    if fundida and not executive:
+        draw_fundida_sections()
+        if y < 195:
+            start_page()
+        narrative_header("Responsable de la sustentación y entrega")
+        baseline = y - 43
+        if signature_image:
+            add_page_image(signature_image, 48, baseline + 2, 106, 40, signature=True)
+        commands.extend([
+            f"{border} RG 48 {baseline} m 310 {baseline} l S".encode(),
+            pdf_text(48, baseline-11, "Firma", 8),
+            pdf_text(48, baseline-26, FUNDIDA_ENGINEER, 11, "F2"),
+            pdf_text(48, baseline-40, FUNDIDA_ENGINEER_ROLE, 9),
+            pdf_text(48, baseline-53, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 9),
+        ])
+    elif fundida:
         for title, rows in sections:
-            card = cards.get(title)
-            if card:
-                evidence_height = evidence_panel_height(card)
-                line_count = sum(
-                    max(1, len(wrap(paragraph, 58)))
-                    for _, _, value in rows for paragraph in value.splitlines()
-                )
-                required_height = 39 + evidence_height + 14 + 24 * len(rows) + 14 * line_count + 62
-                if y < min(required_height, 713):
-                    start_page()
-            elif y < 116:
+            if y < 116:
                 start_page()
-            card_top = y + 1
             narrative_header(title)
-            if card:
-                card_evidence(card)
             for label, _, value in rows:
-                lines = [
-                    line for paragraph in value.splitlines()
-                    for line in (wrap(paragraph, 58) or [""])
-                ]
                 if y < 85:
-                    if card:
-                        close_card(card_top)
                     start_page()
-                    card_top = y + 1
                     narrative_header(title, continued=True)
                 commands.append(pdf_text(48, y, label, 10, "F2"))
                 y -= 15
-                for line in lines:
+                for line in split_report_lines(value, 58):
                     if y < 62:
-                        if card:
-                            close_card(card_top)
                         start_page()
-                        card_top = y + 1
                         narrative_header(title, continued=True)
                     commands.append(pdf_text(48, y, line, 10))
                     y -= 14
-                if card:
-                    commands.append(f"{border} RG 40 {y+5} m 555 {y+5} l S".encode())
                 y -= 9
-            if card:
-                close_card(card_top)
             y -= 5
-        if not executive:
-            if y < 230:
-                start_page()
-            narrative_header("Responsable de la sustentación y entrega")
-            commands.extend([
-                pdf_text(48, y, FUNDIDA_ENGINEER, 12, "F2"),
-                pdf_text(48, y - 20, FUNDIDA_ENGINEER_ROLE, 10),
-                pdf_text(48, y - 39, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 10),
-                f"{border} RG 48 {y-107} m 318 {y-107} l S".encode(),
-                pdf_text(48, y - 123, "Firma", 9),
-            ])
     else:
         for title, rows in sections:
             if title in matrix_sections:
@@ -4088,7 +4150,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not can_build_concrete_report(username):
                     self.send_error(403)
                     return
-                report = fundida_report(day)
+                report = fundida_report(day, username)
                 if report is None:
                     title = "Informe diario de fundida"
                     content = f'<p>No hay registros para {day}.</p><a href="/concreto?fecha={day}">Volver al historial</a>'
