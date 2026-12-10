@@ -618,6 +618,9 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .lab-signature p { margin:.2rem 0; }
 .sample-form .correction-fields label:has(input[type=checkbox]) { display:flex; align-items:center; }
 .sample-form .correction-fields input[type=checkbox] { width:1.15rem; min-height:0; accent-color:var(--accent); }
+.concrete-screen td.is-met { background:#e5f5e9; color:#14532d; font-weight:750; }
+.concrete-screen td.is-low,.strength-alert { background:#fde9e7; color:#9a2721; font-weight:750; }
+#strength-form td input { min-width:5rem; }
 .strength-chart { display:block; width:min(100%, 720px); height:auto; }
 #informe.sample-report { max-width:54rem; margin-inline:auto; }
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
@@ -1282,6 +1285,9 @@ def init_samples():
                 UNIQUE (design, specimen, remision, cast_day)
             )
         """)
+        columns = {column[1] for column in db.execute("PRAGMA table_info(concrete_strength)")}
+        if "sample_details" not in columns:
+            db.execute("ALTER TABLE concrete_strength ADD COLUMN sample_details TEXT NOT NULL DEFAULT '{}'")
         db.execute("CREATE TABLE IF NOT EXISTS concrete_assignments (username TEXT PRIMARY KEY, designation TEXT NOT NULL)")
         columns = {column[1] for column in db.execute("PRAGMA table_info(samples)")}
         if "deleted_at" not in columns:
@@ -1670,6 +1676,46 @@ def concrete_record_type(metadata):
 
 
 STRENGTH_AGES = (1, 3, 7, 14, 28, 56)
+STRENGTH_DETAILS = (
+    ("cliente", "Cliente", "text"), ("obra", "Obra", "text"),
+    ("objetivo_mpa", "Resistencia de diseño (MPa)", "text"), ("elemento", "Elemento", "text"),
+    ("ejes", "Ejes", "text"), ("hora", "Hora de moldeo", "time"),
+)
+
+
+def strength_mpa(value, label):
+    value = value.replace(",", ".")
+    if not fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,3})?", value) or Decimal(value) <= 0:
+        raise ValueError(f"Ingresa un valor positivo en MPa para {label}.")
+    return value
+
+
+def strength_result(readings, age):
+    values = readings.get(str(age))
+    if isinstance(values, str):
+        return Decimal(values)
+    if values and all(values):
+        return sum(map(Decimal, values)) / len(values)
+    return None
+
+
+def strength_percent(readings, details, age):
+    values = readings.get(str(age))
+    target = details.get("objetivo_mpa")
+    if not isinstance(values, list) or not all(values) or not target:
+        return None
+    return strength_result(readings, age) * 100 / Decimal(target)
+
+
+def strength_needs_56(readings, details):
+    percent = strength_percent(readings, details, 28)
+    return percent is not None and percent < 100
+
+
+def visible_strength_result(readings, details, age):
+    if age == 56 and not strength_needs_56(readings, details):
+        return None
+    return strength_result(readings, age)
 
 
 def save_strength_record(form, username):
@@ -1681,38 +1727,53 @@ def save_strength_record(form, username):
         raise ValueError("Revisa el código del testigo, la remisión y la fecha de moldeo.")
     if not design or len(design) > 100:
         raise ValueError("Selecciona el diseño de mezcla.")
+    details = {key: value(key) for key, _, _ in STRENGTH_DETAILS}
+    if any(len(v) > 120 for v in details.values()):
+        raise ValueError("Los datos de la muestra admiten hasta 120 caracteres por campo.")
+    if details["hora"] and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", details["hora"]):
+        raise ValueError("Ingresa una hora de moldeo válida.")
+    details["objetivo_mpa"] = strength_mpa(details["objetivo_mpa"], "la resistencia de diseño")
     readings = {}
     for age in STRENGTH_AGES:
-        reading = value(f"dia_{age}").replace(",", ".")
-        if reading:
-            if not fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,3})?", reading) or Decimal(reading) <= 0:
-                raise ValueError(f"Ingresa una resistencia positiva en MPa a {age} días.")
-            readings[str(age)] = reading
+        cylinders = [value(f"dia_{age}_{n}") for n in range(1, 4)]
+        if any(cylinders):
+            readings[str(age)] = [strength_mpa(result, f"el cilindro {n} de {age} días") if result else ""
+                                   for n, result in enumerate(cylinders, 1)]
     identifier, revision = value("id"), value("revision")
-    payload = (design, specimen, remision, day, json.dumps(readings), username)
     with connect(SAMPLES_DB) as db:
         db.execute("BEGIN IMMEDIATE")
+        old_readings = {}
         if identifier:
             if not fullmatch(r"[0-9]{1,18}", identifier) or not fullmatch(r"[0-9]{1,12}", revision):
                 raise ValueError("Registro o versión inválidos.")
-            old = db.execute("SELECT design FROM concrete_strength WHERE id=?", (identifier,)).fetchone()
+            old = db.execute("SELECT design, readings FROM concrete_strength WHERE id=?", (identifier,)).fetchone()
             if old is None:
                 raise ValueError("El registro ya no está disponible.")
+            old_readings = json.loads(old[1])
+            for age, result in old_readings.items():
+                if isinstance(result, str):
+                    readings.setdefault(age, result)
+        if not strength_needs_56(readings, details):
+            if isinstance(readings.get("56"), list):
+                raise ValueError("Los cilindros a 56 días se registran cuando el promedio a 28 días está por debajo del objetivo.")
+            if "56" in old_readings:
+                readings["56"] = old_readings["56"]
         registered = db.execute("SELECT 1 FROM concrete_designs WHERE name = ? COLLATE BINARY", (design,)).fetchone()
         if not registered and (not identifier or design != old[0]):
             raise ValueError("Selecciona un diseño registrado.")
+        payload = (design, specimen, remision, day, json.dumps(readings), username, json.dumps(details, ensure_ascii=False))
         try:
             if identifier:
                 changed = db.execute("""
                     UPDATE concrete_strength SET design=?, specimen=?, remision=?, cast_day=?, readings=?, updated_by=?,
-                    revision=revision+1 WHERE id=? AND revision=?
+                    sample_details=?, revision=revision+1 WHERE id=? AND revision=?
                 """, (*payload, identifier, revision)).rowcount
                 if not changed:
                     raise ValueError("Otro usuario modificó el registro. Vuelve a abrirlo.")
             else:
                 db.execute("""INSERT INTO concrete_strength
-                              (design,specimen,remision,cast_day,readings,updated_by)
-                              VALUES(?,?,?,?,?,?)""", payload)
+                              (design,specimen,remision,cast_day,readings,updated_by,sample_details)
+                              VALUES(?,?,?,?,?,?,?)""", payload)
         except IntegrityError:
             raise ValueError("Ya existe ese testigo para el diseño, remisión y fecha de moldeo.") from None
     return design
@@ -1721,19 +1782,23 @@ def save_strength_record(form, username):
 def strength_records(design):
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
-            SELECT id, design, specimen, remision, cast_day, readings, revision
+            SELECT id, design, specimen, remision, cast_day, readings, revision, sample_details
             FROM concrete_strength WHERE design=? ORDER BY cast_day DESC, specimen, id
         """, (design,)).fetchall()
-    return [(i, d, s, r, day, json.loads(values), revision)
-            for i, d, s, r, day, values, revision in records]
+    return [(i, d, s, r, day, json.loads(values), revision, json.loads(details))
+            for i, d, s, r, day, values, revision, details in records]
 
 
-def strength_averages(records):
+def strength_averages(records, ages):
     averages = []
-    for age in STRENGTH_AGES:
-        values = [Decimal(row[5][str(age)]) for row in records if str(age) in row[5]]
-        averages.append((str((sum(values) / len(values)).quantize(Decimal("0.001"))) if values else "", len(values)))
+    for age in ages:
+        values = [value for row in records if (value := visible_strength_result(row[5], row[7], age)) is not None]
+        averages.append((f"{sum(values) / len(values):.3f}" if values else "", len(values)))
     return averages
+
+
+def strength_age_columns(records):
+    return STRENGTH_AGES if any(strength_needs_56(row[5], row[7]) for row in records) else STRENGTH_AGES[:-1]
 
 
 def strength_csv(design):
@@ -1741,17 +1806,29 @@ def strength_csv(design):
     from io import StringIO
     output = StringIO()
     csv = writer(output, delimiter=";")
-    csv.writerow(("Diseño", "Testigo / serie", "Remisión", "Fecha de moldeo",
-                  *(f"{age} días (MPa)" for age in STRENGTH_AGES)))
     records = strength_records(design)
+    ages = strength_age_columns(records)
+    csv.writerow(("Diseño", "Testigo / serie", "Remisión", "Fecha de moldeo", *(label for _, label, _ in STRENGTH_DETAILS),
+                  *(f"{age} días · {column}" for age in ages for column in ("Cilindro 1", "Cilindro 2", "Cilindro 3", "Resultado (MPa)", "Cumplimiento (%)"))))
     def cell(value):
         return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else value
-    for _, d, specimen, remision, day, readings, _ in records:
-        csv.writerow([*(cell(v) for v in (d, specimen, remision, day)),
-                      *(readings.get(str(age), "").replace(".", ",") for age in STRENGTH_AGES)])
-    averages = strength_averages(records)
-    csv.writerow((cell(design), "Promedio del diseño", "", "", *(value.replace(".", ",") for value, _ in averages)))
-    csv.writerow((cell(design), "Cantidad de registros por edad", "", "", *(count for _, count in averages)))
+    def number(value):
+        return "" if value is None else f"{value:.3f}".replace(".", ",")
+    for _, d, specimen, remision, day, readings, _, details in records:
+        row = [cell(v) for v in (d, specimen, remision, day, *(details.get(key, "") for key, _, _ in STRENGTH_DETAILS))]
+        for age in ages:
+            show = age != 56 or strength_needs_56(readings, details)
+            raw = readings.get(str(age))
+            values = raw if show and isinstance(raw, list) else ("", "", "")
+            row.extend([*(v.replace(".", ",") for v in values),
+                        number(visible_strength_result(readings, details, age)),
+                        number(strength_percent(readings, details, age) if show else None)])
+        csv.writerow(row)
+    averages = strength_averages(records, ages)
+    for label, summary in (("Promedio del diseño", [v.replace(".", ",") for v, _ in averages]),
+                           ("Cantidad de registros", [str(n) for _, n in averages])):
+        csv.writerow((cell(design), label, "", "", *("" for _ in STRENGTH_DETAILS),
+                      *(v for result in summary for v in ("", "", "", result, ""))))
     return output.getvalue().encode("utf-8-sig")
 
 
@@ -1760,44 +1837,82 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
     with connect(SAMPLES_DB) as db:
         designs = sorted(set(designs) | {row[0] for row in db.execute("SELECT DISTINCT design FROM concrete_strength")},
                          key=str.casefold)
-    design = design if design in designs else (designs[0] if designs else "")
+    if not designs:
+        return '<a class="back" href="/concreto">Volver a Concreto</a><p>Crea un diseño de mezcla antes de registrar resistencias.</p>'
+    design = design if design in designs else designs[0]
     records = strength_records(design)
     editing = next((row for row in records if str(row[0]) == selected), None)
-    averages = strength_averages(records)
+    ages = strength_age_columns(records)
+    averages = strength_averages(records, ages)
     options = select_options("diseno", ((name, name) for name in designs), design)
     notice = f'<p class="error" role="alert">{escape(error)}</p>' if error else (
         '<p role="status">Resistencias guardadas.</p>' if saved else "")
-    if not designs:
-        return '<a class="back" href="/concreto">Volver a Concreto</a><p>Crea un diseño de mezcla antes de registrar resistencias.</p>'
     if values is None:
         values = {}
+        target = fullmatch(r"([0-9]{1,4}(?:[.,][0-9]{1,3})?)\s*MPa", mix_resistance(design).strip(), flags=2)
+        if target:
+            values["objetivo_mpa"] = [target[1]]
         if editing:
-            i, _, specimen, remision, day, readings, revision = editing
-            values = {"id": [str(i)], "testigo": [specimen], "remision": [remision], "fecha": [day], "revision": [str(revision)],
-                      **{f"dia_{age}": [value] for age, value in readings.items()}}
+            i, _, specimen, remision, day, readings, revision, details = editing
+            values.update({"id": [str(i)], "testigo": [specimen], "remision": [remision], "fecha": [day], "revision": [str(revision)]})
+            values.update({key: [v] for key, v in details.items()})
+            if not strength_needs_56(readings, details):
+                readings = {age: value for age, value in readings.items() if age != "56"}
+            values.update({f"dia_{age}_{n}": [value] for age, cylinders in readings.items()
+                           if isinstance(cylinders, list) for n, value in enumerate(cylinders, 1)})
     def attr(name, default=""):
         return escape(values.get(name, [default])[0], quote=True)
-    headings = "".join(f'<th scope="col">{age} días</th>' for age in STRENGTH_AGES)
-    inputs = "".join(f'<td><input name="dia_{age}" inputmode="decimal" maxlength="8" '
-                     f'aria-label="Resistencia a {age} días en MPa" value="{attr(f"dia_{age}")}"></td>'
-                     for age in STRENGTH_AGES)
+    def result_cell(readings, details, age):
+        result = visible_strength_result(readings, details, age)
+        if result is None:
+            return "<td>—</td>"
+        percent = strength_percent(readings, details, age)
+        if percent is None:
+            return f"<td>{result:.2f} MPa<br><small>Histórico</small></td>"
+        state = 'is-met' if percent >= 100 else 'is-low' if age == 28 else ''
+        return f'<td class="{state}">{result:.2f} MPa<br><small>{percent:.3f} %</small></td>'
+    headings = "".join(f'<th scope="col">{age} días</th>' for age in ages)
+    inputs = []
+    for age in STRENGTH_AGES:
+        cells = "".join(
+            f'<td><input name="dia_{age}_{n}" inputmode="decimal" maxlength="8" '
+            f'aria-label="Cilindro {n}, {age} días, MPa" value="{attr(f"dia_{age}_{n}")}"></td>'
+            for n in range(1, 4)
+        )
+        visibility = ' hidden' if age == 56 and not (editing and strength_needs_56(editing[5], editing[7])) else ''
+        inputs.append(f'<tr data-age="{age}"{visibility}><th scope="row">{age} días</th>{cells}'
+                      '<td data-mean>—</td><td data-percent>—</td></tr>')
+    details_inputs = "".join(
+        f'<label>{label}<input type="{kind}" name="{key}" value="{attr(key)}" maxlength="120"'
+        f'{" inputmode=decimal required" if key == "objetivo_mpa" else ""}></label>'
+        for key, label, kind in STRENGTH_DETAILS
+    )
     rows = []
-    for i, _, specimen, remision, day, readings, _ in records:
+    for i, _, specimen, remision, day, readings, _, details in records:
         path = "/concreto/resistencias?" + urlencode({"diseno": design, "testigo": i})
-        cells = "".join(f'<td>{escape(readings.get(str(age), "—"))}</td>' for age in STRENGTH_AGES)
-        rows.append(f'<tr><th scope="row"><a href="{escape(path, quote=True)}">{escape(specimen)}</a></th>'
+        cells = "".join(result_cell(readings, details, age) for age in ages)
+        warning = '<br><small class="strength-alert">Ensayo a 56 días habilitado</small>' if strength_needs_56(readings, details) else ""
+        rows.append(f'<tr><th scope="row"><a href="{escape(path, quote=True)}">{escape(specimen)}</a>{warning}</th>'
                     f'<td>{escape(remision or "—")}</td><td>{escape(day)}</td>{cells}</tr>')
     mean = "".join(f'<td>{escape(value or "—")}<br><small>n={count}</small></td>' for value, count in averages)
-    charts = [("Curva grupal del diseño", [value for value, _ in averages])]
+    charts = [("Curva grupal del diseño", [(age, value) for age, (value, _) in zip(ages, averages) if value], ages[-1])]
     if editing:
-        charts.insert(0, (f"Curva individual · {editing[2]}", [editing[5].get(str(age)) for age in STRENGTH_AGES]))
+        readings, details = editing[5], editing[7]
+        individual_ages = strength_age_columns([editing])
+        points = [(age, str(value)) for age in individual_ages
+                  if (value := visible_strength_result(readings, details, age)) is not None]
+        charts.insert(0, (f"Curva individual · {editing[2]}", points, individual_ages[-1]))
     graphs = "".join(
         f'<section class="module"><h2>{escape(title)}</h2><canvas class="strength-chart" width="720" height="325" '
-        f'data-strength="{escape(json.dumps(readings), quote=True)}" aria-label="{escape(title, quote=True)}. '
-        'Consulta los valores en la tabla."></canvas></section>'
-        for title, readings in charts if any(readings)
+        f'data-strength="{escape(json.dumps(points), quote=True)}" data-last-age="{last_age}" '
+        f'aria-label="{escape(title, quote=True)}. Consulta los valores en la tabla."></canvas>'
+        '<p>El origen a 0 días es una referencia gráfica.</p></section>'
+        for title, points, last_age in charts if points
     )
     export = "/concreto/resistencias/csv?" + urlencode({"diseno": design})
+    new_url = "/concreto/resistencias?" + urlencode({"diseno": design})
+    new_link = f'<a class="back" href="{escape(new_url, quote=True)}">Registrar otro testigo</a>' if editing else ""
+    empty = f'<tr><td colspan="{len(ages)+3}">Aún no hay resultados para este diseño.</td></tr>'
     return f"""
 <a class="back" href="/concreto">Volver a Concreto</a>
 <section class="module">
@@ -1805,22 +1920,26 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
 <form method="get" class="report-actions"><label>Diseño de mezcla{options}</label><button>Consultar</button>
 <a href="{escape(export, quote=True)}">Descargar CSV para Excel</a></form>
 <div class="table-wrap"><table><thead><tr><th>Testigo o serie</th><th>Remisión</th><th>Moldeo</th>{headings}</tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="9">Aún no hay resultados para este diseño.</td></tr>'}</tbody>
+<tbody>{''.join(rows) or empty}</tbody>
 <tfoot><tr><th colspan="3">Promedio registrado (MPa)</th>{mean}</tr></tfoot></table></div>
-<p>Selecciona un testigo para ver su curva individual. El promedio por edad usa solo los resultados registrados. n indica cuántos registros contribuyen al promedio.</p>
+<p>Selecciona un testigo para consultar sus datos y su curva individual. n indica los registros que aportan al promedio de cada edad.</p>
 </section>
 {graphs}
 <section class="module">
 <h2>{"Editar testigo o serie" if attr("id") else "Registrar testigo o serie"} · {escape(design)}</h2>
-<p>Registra el resultado de laboratorio que corresponda a cada edad de la serie. Deja en blanco las edades sin resultado.</p>
-<form class="sample-form" action="/concreto/resistencias" method="post">
+{new_link}
+<form id="strength-form" class="sample-form" action="/concreto/resistencias" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 <input type="hidden" name="diseno" value="{escape(design, quote=True)}">
 <input type="hidden" name="id" value="{attr('id')}"><input type="hidden" name="revision" value="{attr('revision')}">
 <label>Código del testigo o serie<input name="testigo" value="{attr('testigo')}" required maxlength="80"></label>
 <label>Remisión<input name="remision" value="{attr('remision')}" maxlength="80"></label>
+{details_inputs}
 <label>Fecha de moldeo<input type="date" name="fecha" value="{attr('fecha', concrete_today())}" required></label>
-<div class="wide table-wrap"><table><thead><tr>{headings}</tr></thead><tbody><tr>{inputs}</tr></tbody></table></div>
+<p class="wide">Cumplimiento = promedio de los tres cilindros de la edad ÷ resistencia de diseño × 100.</p>
+<div class="wide table-wrap"><table><thead><tr><th>Edad</th><th>Cilindro 1 (MPa)</th><th>Cilindro 2 (MPa)</th>
+<th>Cilindro 3 (MPa)</th><th>Promedio (MPa)</th><th>Cumplimiento</th></tr></thead><tbody>{''.join(inputs)}</tbody></table></div>
+<p class="wide strength-alert" id="strength-56-alert" role="alert" hidden>El promedio a 28 días está por debajo del objetivo. Se habilita el registro de los tres cilindros a 56 días.</p>
 <div class="wide"><button type="submit">Guardar resistencias (MPa)</button></div>
 </form></section>
 {STRENGTH_CHART_SCRIPT}
@@ -1829,15 +1948,50 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
 
 STRENGTH_CHART_SCRIPT = r"""
 <script>
+const strengthForm = document.getElementById('strength-form');
+if (strengthForm) {
+  const rows = Array.from(strengthForm.querySelectorAll('tr[data-age]'));
+  function toThousandths(raw) {
+    const value = raw.trim().replace(',', '.');
+    return /^[0-9]{1,4}(?:[.][0-9]{1,3})?$/.test(value) && Number(value) > 0
+      ? Math.round(Number(value) * 1000) : null;
+  }
+  function refreshStrength() {
+    const target = toThousandths(strengthForm.elements.objetivo_mpa.value);
+    let testAt56 = false;
+    for (const row of rows) {
+      const age = Number(row.dataset.age);
+      const inputs = Array.from(row.querySelectorAll('input'));
+      if (age === 56) {
+        row.hidden = !testAt56;
+        inputs.forEach(input => { input.disabled = !testAt56; });
+      }
+      const values = inputs.map(input => toThousandths(input.value));
+      const complete = values.every(value => value !== null) && !row.hidden;
+      const sum = complete ? values.reduce((a, b) => a + b, 0) : null;
+      const percent = target && sum !== null ? 100 * sum / (3 * target) : null;
+      const below = percent !== null && sum < 3 * target;
+      if (age === 28) testAt56 = below;
+      row.querySelector('[data-mean]').textContent = sum === null ? '—' : (sum / 3000).toFixed(3);
+      const cell = row.querySelector('[data-percent]');
+      cell.textContent = percent === null ? '—' : percent.toFixed(3) + ' %';
+      cell.classList.toggle('is-met', percent !== null && !below);
+      cell.classList.toggle('is-low', age === 28 && below);
+    }
+    document.getElementById('strength-56-alert').hidden = !testAt56;
+  }
+  strengthForm.addEventListener('input', refreshStrength);
+  strengthForm.addEventListener('submit', refreshStrength);
+  refreshStrength();
+}
 for (const canvas of document.querySelectorAll('.strength-chart')) {
   const ctx = canvas.getContext('2d');
   if (!ctx) continue;
-  const ages = [1, 3, 7, 14, 28, 56];
-  const points = JSON.parse(canvas.dataset.strength).flatMap((value, index) =>
-    value ? [[ages[index], Number(value)]] : []);
-  if (!points.length) continue;
+  const lastAge = Number(canvas.dataset.lastAge);
+  const ages = [0, 1, 3, 7, 14, 28, 56].filter(age => age <= lastAge);
+  const points = [[0, 0], ...JSON.parse(canvas.dataset.strength).map(([age, value]) => [age, Number(value)])];
   const max = Math.max(5, Math.ceil(Math.max(...points.map(p => p[1])) / 5) * 5);
-  const x = age => 64 + age * 11;
+  const x = age => 64 + age * 616 / lastAge;
   const y = value => 245 - 205 * value / max;
   ctx.font = '14px system-ui';
   ctx.fillStyle = '#542900';
@@ -1850,7 +2004,7 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
     ctx.fillText(String(value), 14, y(value) + 4);
   }
   for (const age of ages) {
-    const baseline = age === 3 ? 285 : 267;
+    const baseline = age === 1 ? 285 : 267;
     ctx.beginPath(); ctx.moveTo(x(age), 245); ctx.lineTo(x(age), 251); ctx.stroke();
     ctx.fillText(String(age), x(age) - 4, baseline);
   }
@@ -1859,7 +2013,7 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
   ctx.beginPath();
   points.forEach(([age, result], index) => index ? ctx.lineTo(x(age), y(result)) : ctx.moveTo(x(age), y(result)));
   ctx.stroke();
-  for (const [age, result] of points) {
+  for (const [age, result] of points.slice(1)) {
     ctx.fillStyle = '#a94700';
     ctx.beginPath(); ctx.arc(x(age), y(result), 5, 0, 2 * Math.PI); ctx.fill();
   }
@@ -4280,7 +4434,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 16 if work_action or strength else 8 if path == "/usuarios" else 4)
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
         except ValueError:
             self.send_error(400)
             return
