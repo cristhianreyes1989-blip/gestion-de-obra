@@ -1976,6 +1976,23 @@ def fundida_report(day, username=""):
         f"{inside} dentro del intervalo, {outside} fuera y {missing} sin criterio comparable. "
         f"Se pudieron comparar {inside + outside} de {len(entries)} registros."
     ))
+    photo_count = sum(bool(row[6] or meta.get("foto_aire") or meta.get("foto_temperatura"))
+                      for row, meta in entries)
+    field_count = sum(bool(fundida_field_finding(meta)) for _, meta in entries)
+    traceability_missing = sum(not row[2] or not meta.get("mezcla") or not
+                               (meta.get("eje_alfabetico") or meta.get("eje_numerico"))
+                               for row, meta in entries)
+    coverage = (inside + outside) * 100 / len(entries)
+    summary.append(("Cobertura de la evaluación", "", f"{coverage:.0f} % de las lecturas contaron con objetivo y tolerancia comparables. "
+                    f"{photo_count} de {len(entries)} registros tienen evidencia fotográfica consignada. "
+                    f"Registros con remisión, diseño o eje pendiente: {traceability_missing}."))
+    priorities = []
+    for count, label in ((outside, "desviaciones del intervalo"), (field_count, "incidencias de campo"),
+                         (missing, "resultados sin criterio comparable")):
+        if count:
+            priorities.append(f"{label.capitalize()}: {count}.")
+    summary.append(("Prioridades para dirección de obra", "", " ".join(priorities) or
+                    "No se identificaron desviaciones, incidencias clasificadas ni lecturas pendientes de comparación."))
     sections = [
         ("01 · Resumen ejecutivo de la fundida", summary),
         ("02 · Alcance y método de evaluación", [
@@ -1985,6 +2002,7 @@ def fundida_report(day, username=""):
         ]),
     ]
     cards = {}
+    card_statuses = {}
     previous = {}
     for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
         location = " · ".join(filter(None, (project, element, area)))
@@ -1996,6 +2014,8 @@ def fundida_report(day, username=""):
             identifier, hour, remision, element, reading, notes, photo, username = row
             metric, unit, _, _ = measurement_settings(metadata)
             title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}  |  {measurement_label(reading, metadata)} {unit}"
+            classification = concrete_comparison(reading, metadata)
+            card_statuses[title] = classification
             concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
             details = [concrete_type]
             details.extend(f"{label}: {value}" for label, value in (
@@ -2005,6 +2025,18 @@ def fundida_report(day, username=""):
             ) if value)
             rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
             rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
+            if classification == "Fuera del intervalo":
+                follow_up_record = ("Verificar la identificación del bache, el criterio de la mezcla y el soporte del ensayo. "
+                                    "Registrar la decisión del responsable y la evidencia que la sustenta.")
+            elif classification == "Sin criterio comparable":
+                follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
+                                    "de la fuente antes de cerrar la evaluación.")
+            else:
+                follow_up_record = ("La lectura es compatible con el intervalo registrado. Su interpretación se limita "
+                                    "al ensayo de consistencia y debe vincularse con los demás controles del bache.")
+            if fundida_field_finding(metadata):
+                follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
+            rows.append(("Interpretación y seguimiento", "", follow_up_record))
             comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
                               metadata.get("tipo_concreto"), measurement_method(metadata))
             value = measurement_value(reading, metadata)
@@ -2046,6 +2078,12 @@ def fundida_report(day, username=""):
                             if source and (image := pdf_jpeg(source))]
             sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
+    if traceability_missing:
+        identifiers = [f"{row[0]:05d}" for row, meta in entries if not row[2] or not meta.get("mezcla") or not
+                       (meta.get("eje_alfabetico") or meta.get("eje_numerico"))]
+        follow_up.append(("Trazabilidad pendiente", "", f"Registros {', '.join(identifiers)}. "
+                          "Conciliar remisión, diseño o localización pendiente con la documentación de producción y colocación."))
+
     if not follow_up:
         follow_up.append(("Revisión de la jornada", "", "Las mediciones comparables se ubicaron dentro de los intervalos consignados. El registro de campo no contiene incidencias clasificadas para seguimiento."))
     sections.extend([
@@ -2058,7 +2096,9 @@ def fundida_report(day, username=""):
     encoded = environ.get("OBRA_ADMIN_SIGNATURE_JPEG", "") if signed_by_admin else ""
     signature = pdf_jpeg(PHOTO_PREFIX + encoded) if encoded else None
     return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None,
-                         sections, cards=cards, signature_image=signature)
+                         sections, cards=cards, signature_image=signature, card_statuses=card_statuses,
+                         overview=(("Mediciones", len(entries)), ("Dentro del intervalo", inside),
+                                   ("Fuera del intervalo", outside), ("Sin criterio", missing)))
 
 
 def pdf_jpeg(photo):
@@ -2482,6 +2522,7 @@ def sample_report(sample_id):
 
 EQUIPMENT_DB = Path(__file__).with_name("equipos.sqlite3")
 ADMIN_INSPECTION_JOB = "Ing de producción y control de calidad del concreto"
+INSPECTION_TITLE = "Checklist preoperacional"
 # ! identifies safety-related points; ? identifies configuration-dependent points.
 EQUIPMENT = {
     "domat": ("Planta mezcladora Domat de 1 m³", (
@@ -2706,8 +2747,9 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None):
     cards = cards or {}
+    card_statuses = card_statuses or {}
     fundida = identifier is None
     company_logo = bool(inspection_signature) or (fundida and not executive)
     border = "0.79 0.58 0.37"
@@ -2725,7 +2767,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
-            pdf_text(40, 783, "Informe ejecutivo de obra" if executive else "Informe diario de fundida" if fundida else "Checklist de maquinaria" if compact else "Checklist de inspección", 23, "F2", "0.27 0.13 0.03"),
+            pdf_text(40, 783, "Informe ejecutivo de obra" if executive else "Informe diario de fundida" if fundida else INSPECTION_TITLE, 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
             *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03")] if fundida and not executive else []),
             pdf_text(359, 810, "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
@@ -2776,6 +2818,28 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             add_page_image(photo, x + 8, y - height + 7, column_width - 16, height - 27)
         y -= height
 
+    def evidence_height(photos):
+        if not photos:
+            return 0
+        if len(photos) == 1 and photos[0][0] == "Foto de asentamiento":
+            return 222
+        return 130 if len(photos) == 1 else 114
+
+    def draw_overview():
+        nonlocal y
+        if not overview:
+            return
+        gap = 9
+        width = (515 - gap * (len(overview) - 1)) / len(overview)
+        for index, (label, amount) in enumerate(overview):
+            x = 40 + (width + gap) * index
+            commands.append(f"{alternate} rg {x:.2f} {y-53} {width:.2f} 53 re f".encode())
+            accent = "0.62 0.17 0.12" if label == "Fuera del intervalo" and amount else "0.77 0.34 0.03"
+            commands.append(f"{accent} rg {x:.2f} {y-53} {width:.2f} 2 re f".encode())
+            commands.append(pdf_text(f"{x+9:.2f}", y-26, str(amount), 19, "F2", accent))
+            commands.append(pdf_text(f"{x+9:.2f}", y-41, label, 8, "F2"))
+        y -= 65
+
     def split_report_lines(value, width):
         return [line for paragraph in value.splitlines() or [""]
                 for line in wrap(paragraph, width) or [""]]
@@ -2786,18 +2850,20 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         title_height, leading, row_padding = 22, 11, 8
         for index, (title, rows) in enumerate(sections):
             photos = cards.get(title, [])
-            photo_height = (130 if len(photos) == 1 else 114) if photos else 0
+            photo_height = evidence_height(photos)
+            status = card_statuses.get(title)
+            badge_height = 17 if status else 0
+            block_header = title_height + badge_height
             wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
                        for label, _, value in rows]
             row_heights = [row_padding + leading * max(len(label), len(value)) for label, value in wrapped]
-            height = title_height + photo_height + sum(row_heights)
-            minimum = title_height + photo_height + (min(row_heights[0], 41) if row_heights else 0)
+            height = block_header + photo_height + sum(row_heights)
+            minimum = block_header + photo_height + (min(row_heights[0], 41) if row_heights else 0)
             next_is_sample = index + 1 < len(sections) and sections[index + 1][0] in cards
             if title not in cards and next_is_sample:
                 next_title, next_rows = sections[index + 1]
-                next_photo_count = len(cards[next_title])
-                next_evidence = 130 if next_photo_count == 1 else 114 if next_photo_count else 0
-                next_height = title_height + next_evidence + sum(
+                next_evidence = evidence_height(cards[next_title])
+                next_height = title_height + (17 if next_title in card_statuses else 0) + next_evidence + sum(
                     row_padding + leading * max(len(split_report_lines(label, 29)), len(split_report_lines(value, 71)))
                     for label, _, value in next_rows
                 )
@@ -2805,7 +2871,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 if combined <= top_margin - bottom:
                     minimum = combined
             needed = max(minimum, height) if height <= top_margin - bottom else minimum
-            if y - needed < bottom and y < top_margin:
+            if y - needed < bottom and y < top_margin and index != 0:
                 start_page()
 
             def open_block(continued=False):
@@ -2814,6 +2880,11 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 commands.append(f"{heading} rg 40 {y-title_height} 515 {title_height} re f".encode())
                 commands.append(pdf_text(48, y-15, title + (" (continuación)" if continued else ""), 10, "F2"))
                 y -= title_height
+                if status:
+                    color = "0.63 0.18 0.12" if status == "Fuera del intervalo" else "0.54 0.29 0.06"
+                    commands.append(f"{alternate} rg 40 {y-badge_height} 515 {badge_height} re f".encode())
+                    commands.append(pdf_text(48, y-11, status.upper(), 8, "F2", color))
+                    y -= badge_height
                 return top
 
             def close_block(top):
@@ -2828,7 +2899,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 while offset < total:
                     remaining = (int(y - bottom) - row_padding) // leading
                     count = total - offset
-                    full_row_fits_page = row_padding + count * leading <= top_margin - bottom - title_height
+                    full_row_fits_page = row_padding + count * leading <= top_margin - bottom - block_header
                     if remaining < 1 or (count > remaining and full_row_fits_page and not offset):
                         close_block(top)
                         start_page()
@@ -2909,6 +2980,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     start_page()
     header_length = len(commands)
     if fundida and not executive:
+        draw_overview()
         draw_fundida_sections()
         if y < 195:
             start_page()
@@ -3215,7 +3287,7 @@ def equipment_checklist_table(items, values):
             f'<td><textarea name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
             f'<label class="inspection-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
         )
-    return ('<div class="table-wrap inspection-table"><table aria-label="Checklist diario de maquinaria">'
+    return ('<div class="table-wrap inspection-table"><table aria-label="Checklist preoperacional">'
             '<colgroup span="2"></colgroup><colgroup span="2"></colgroup><colgroup span="2"></colgroup>'
             '<thead><tr><th rowspan="2" scope="col">N.º</th><th rowspan="2" scope="col">Condición a revisar</th>'
             '<th colspan="2" scope="colgroup" class="compliance-heading">Cumple</th>'
@@ -3333,7 +3405,7 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 {message}{''.join(alerts)}
 <section class="module equipment-checklist">
 <div class="checklist-brand">
-<h2>Checklist diario de maquinaria</h2>
+<h2>{INSPECTION_TITLE} · {escape(name)}</h2>
 {loconstruimos_logo("checklist-logo")}
 </div>
 <p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
