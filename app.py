@@ -791,7 +791,11 @@ AXES_ALPHA = tuple(
     for start in range(ord("A"), ord("Z"))
     for end in range(start + 1, ord("Z") + 1)
 )
-AXES_NUMBER = tuple(f"Eje {i}-{i + 1}" for i in range(1, 100))
+AXES_NUMBER = (
+    *(f"Eje {axis}" for axis in range(1, 100)),
+    *(f"Eje {start}-{end}" for start in range(1, 99) for end in range(start + 1, 100)),
+    "Eje 99-99",
+)
 COMMON_SAMPLE = {"eje_alfabetico", "eje_numerico", "mezcla", "objetivo", "tolerancia"}
 
 
@@ -1382,7 +1386,7 @@ def save_sample(form, user, identifier=None):
         raise ValueError("Selecciona una hora de muestreo válida.")
     metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE})
     for key, options in (("eje_alfabetico", AXES_ALPHA), ("eje_numerico", AXES_NUMBER), ("mezcla", (*mix_names(), prior.get("mezcla", "")))):
-        if metadata[key] and metadata[key] not in options:
+        if metadata[key] and metadata[key] not in options and metadata[key] != prior.get(key):
             raise ValueError("Selecciona una opción válida para " + key.replace("_", " ") + ".")
     if type_key:
         target = metadata["objetivo"]
@@ -1676,49 +1680,63 @@ FUNDIDA_ENGINEER_LICENSE = "161037-0686953 TLM"
 
 def engineering_criterion(reading, metadata):
     classification = concrete_comparison(reading, metadata)
-    if classification == "Sin criterio comparable":
-        return "Evaluación pendiente. Verificar el objetivo y la tolerancia aplicables al diseño y al elemento."
-    _, unit, _, _ = measurement_settings(metadata)
+    metric, unit, _, _ = measurement_settings(metadata)
     measured = measurement_value(reading, metadata)
+    observed = f"{metric}: {measurement_label(reading, metadata)} {unit}."
+    if classification == "Sin criterio comparable":
+        missing = [label for key, label in (("objetivo", "valor objetivo"), ("tolerancia", "tolerancia"))
+                   if not metadata.get(key)]
+        pending = " y ".join(missing) or "criterio de control"
+        return f"{observed} Resultado sin clasificación. Validar {pending} con la ficha de mezcla y la especificación aplicable."
+
     target = measurement_value(metadata["objetivo"], metadata)
     tolerance = measurement_value(metadata["tolerancia"], metadata)
     low, high = max(Decimal(0), target - tolerance), target + tolerance
     delta = measured - target
-    decision = "DENTRO DEL INTERVALO" if low <= measured <= high else "FUERA DEL INTERVALO"
-    explanation = (f"Objetivo {target:.2f} {unit}; tolerancia ±{tolerance:.2f} {unit}; "
-                   f"límites aplicados {low:.2f} a {high:.2f} {unit}; "
-                   f"desviación medida menos objetivo: {delta:+.2f} {unit}.")
+    details = (f"Objetivo: {target:.2f} {unit}. Tolerancia: ±{tolerance:.2f} {unit}. "
+               f"Intervalo consignado: {low:.2f} a {high:.2f} {unit}. Desviación frente al objetivo: {delta:+.2f} {unit}.")
     if measured < low:
-        explanation += f" La lectura es {low - measured:.2f} {unit} inferior al límite mínimo."
+        result = f"Lectura fuera del intervalo: {low - measured:.2f} {unit} por debajo del límite inferior."
     elif measured > high:
-        explanation += f" La lectura supera el límite máximo en {measured - high:.2f} {unit}."
-    return f"{decision}. {explanation}"
+        result = f"Lectura fuera del intervalo: {measured - high:.2f} {unit} por encima del límite superior."
+    else:
+        result = "Lectura dentro del intervalo consignado para el control de consistencia."
+    return f"{observed} {details} {result}"
+
+
+def fundida_field_finding(metadata):
+    return (
+        metadata.get("concepto_observacion") in {"lateral", "colapso", "segregacion", "exudacion", "extension_irregular"}
+        or metadata.get("aspecto_observado") in {"Con segregación visible", "Con exudación visible"}
+        or metadata.get("forma") in {"Desplazamiento lateral", "Colapso", "Extensión irregular"}
+        or metadata.get("incidencia_ensayo") in {"interrupcion", "repeticion"}
+    )
 
 
 def fundida_follow_up(entries, ratings):
-    queues = {
-        "Fuera del intervalo": [],
-        "Sin criterio comparable": [],
-    }
-    attention = []
+    outside, pending, findings = [], [], []
     for (row, metadata), state in zip(entries, ratings):
-        reference = f"{row[0]:05d} ({row[1]})"
-        if state in queues:
-            queues[state].append(reference)
-        if (metadata.get("concepto_observacion") in {"lateral", "colapso", "segregacion", "exudacion", "extension_irregular"}
-            or metadata.get("aspecto_observado") in {"Con segregación visible", "Con exudación visible"}
-            or metadata.get("incidencia_ensayo") in {"interrupcion", "repeticion"}):
-            attention.append(reference)
+        identifier, hour, remision = row[:3]
+        reference = f"{remision} (registro {identifier:05d}, {hour})" if remision else f"Registro {identifier:05d} ({hour})"
+        if state == "Fuera del intervalo":
+            outside.append(reference)
+        elif state == "Sin criterio comparable":
+            pending.append(reference)
+        if fundida_field_finding(metadata):
+            findings.append(reference)
     actions = []
-    if queues["Fuera del intervalo"]:
-        actions.append(("Desviaciones de consistencia", "", f"Registros {', '.join(queues['Fuera del intervalo'])}. "
-                        "Contrastar la remisión, el diseño y el criterio de obra; documentar la disposición de cada registro."))
-    if queues["Sin criterio comparable"]:
-        actions.append(("Criterio pendiente de verificación", "", f"Registros {', '.join(queues['Sin criterio comparable'])}. "
-                        "Verificar el objetivo y la tolerancia antes de emitir el concepto de cumplimiento de la medición."))
-    if attention:
-        actions.append(("Hallazgos de campo para revisión", "", f"Registros {', '.join(attention)}. "
-                        "Revisar la observación y el soporte disponible antes de cerrar el registro."))
+    if outside:
+        actions.append(("Desviaciones por revisar", "", f"{'; '.join(outside)}. "
+                        "Verificar el criterio del diseño, la identificación del bache y la ejecución del ensayo. "
+                        "Elevar el hallazgo a la interventoría y documentar la disposición y su soporte."))
+    if pending:
+        actions.append(("Verificación documental", "", f"{'; '.join(pending)}. "
+                        "Confirmar en la ficha de mezcla y la especificación aplicable los valores de referencia, "
+                        "y registrar la evaluación una vez estén validados."))
+    if findings:
+        actions.append(("Incidencias de campo", "", f"{'; '.join(findings)}. "
+                        "Contrastar lo observado con la evidencia del ensayo. El responsable debe definir si procede "
+                        "una verificación complementaria y dejar constancia de su decisión."))
     return actions
 
 
@@ -1986,23 +2004,34 @@ def fundida_report(day, username=""):
                 ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
             ) if value)
             rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
-            rows.append(("Evaluación técnica de la medición", "", concrete_analysis(reading, metadata)))
-            comparison_key = (metadata.get("obra"), element_identification(element, metadata),
-                              metadata.get("mezcla"), metadata.get("tipo_concreto"), measurement_method(metadata))
+            rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
+            comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
+                              metadata.get("tipo_concreto"), measurement_method(metadata))
             value = measurement_value(reading, metadata)
-            if comparison_key[2] and comparison_key in previous:
+            if metadata.get("mezcla") and comparison_key in previous:
                 previous_hour, last_value = previous[comparison_key]
                 rows.append(("Variación entre mediciones", "", f"{value - last_value:+.2f} {unit} frente al registro de las {previous_hour} del mismo elemento, diseño y método."))
             previous[comparison_key] = (hour, value)
-            appearance = technical_appearance(metadata)
-            if appearance:
-                rows.append(("Fluidez y aspecto visual", "", appearance))
-            rows.append(("Verificación cuantitativa del criterio de diseño", "", engineering_criterion(reading, metadata)))
-            rows.extend((label, "", value) for label, value in additional_test_results(metadata))
+            conditions = " ".join(filter(None, (
+                technical_appearance(metadata), *field_control_phrases(metadata),
+                CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
+                f"Forma consignada: {metadata['forma']}." if metadata.get("forma") else "",
+            )))
+            if conditions:
+                rows.append(("Condiciones observadas", "", conditions))
+            tests = additional_test_results(metadata)
+            if tests:
+                rows.extend((label, "", value) for label, value in tests)
+                rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
+                             "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
             sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
             if sample:
                 rows.append(("Muestra moldeada", "", sample))
-            notes_and_actions = "\n".join(filter(None, (notes, metadata.get("acciones"))))
+            notes_and_actions = "\n".join(filter(None, (notes, metadata.get("concepto_nota"), metadata.get("dictamen"))))
+            recorded_action = " ".join(filter(None, (CONCEPT_ACTIONS.get(metadata.get("concepto_accion")),
+                                                       metadata.get("acciones"))))
+            if recorded_action:
+                rows.append(("Seguimiento consignado", "", recorded_action))
             if notes_and_actions:
                 rows.append(("Observaciones de campo", "", notes_and_actions))
             if norm_summary(metadata):
@@ -2018,11 +2047,11 @@ def fundida_report(day, username=""):
             sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
     if not follow_up:
-        follow_up.append(("Revisión de la jornada", "", "Los registros comparados están dentro de los intervalos consignados y no se identificaron hallazgos en las categorías automáticas de seguimiento."))
+        follow_up.append(("Revisión de la jornada", "", "Las mediciones comparables se ubicaron dentro de los intervalos consignados. El registro de campo no contiene incidencias clasificadas para seguimiento."))
     sections.extend([
         ("Conclusión técnica de la jornada", [
-            ("Consistencia del concreto fresco", "", f"De {len(entries)} registros, {inside} quedaron dentro de su intervalo, {outside} fuera y {missing} pendientes por falta de criterio comparable."),
-            ("Interpretación", "", "Los resultados deben leerse por elemento, eje, diseño y método de medición. La disposición de los resultados y la aceptación de obra requieren decisión documentada del responsable."),
+            ("Consistencia del concreto fresco", "", f"Se revisaron {len(entries)} registros: {inside} dentro del intervalo de control consignado, {outside} fuera y {missing} sin criterio comparable. La cobertura de evaluación fue {inside + outside} de {len(entries)} registros."),
+            ("Interpretación", "", "El concepto se limita al control de concreto fresco documentado por elemento, eje, diseño y método. La interventoría debe sustentar la disposición de los hallazgos y la aceptación de obra con los criterios del proyecto y los demás soportes exigibles."),
         ]),
         ("Seguimiento y cierre", follow_up),
     ])
@@ -2084,6 +2113,8 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 
     def common_select(key, label, labels, blank="Seleccionar"):
         selected = values.get(key, [""])[0]
+        if key == "eje_numerico" and identifier is not None and selected == "Eje 99-100":
+            labels = (*labels, selected)
         return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
 
     names = mix_names()
