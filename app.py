@@ -622,6 +622,19 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .concrete-screen td.is-met { background:#e5f5e9; color:#14532d; font-weight:750; }
 .concrete-screen td.is-low,.strength-alert { background:#fde9e7; color:#9a2721; font-weight:750; }
 #strength-form td input { min-width:5rem; }
+.asc-register table { font-size:.85rem; }
+.asc-register table :is(th,td) { padding:.35rem .5rem; }
+.asc-sample { margin-top:.9rem; }
+.asc-sample h3 { background:#fff0de; padding:.4rem .55rem; }
+@media print {
+  @page asc-register { size:A4 landscape; margin:8mm; }
+  #informe.asc-register { page:asc-register; margin:0; padding:0; }
+  body:has(.asc-register) :is(.app-nav,.page-heading,.report-actions) { display:none; }
+  .asc-register table { font-size:8pt; }
+  .asc-register .table-wrap { overflow:visible; }
+  .asc-register :is(tr,h3,h4) { break-inside:avoid; }
+  .asc-register :is(h3,h4) { break-after:avoid; }
+}
 .concrete-hub .card-copy strong { overflow-wrap:anywhere; }
 .concrete-hub .card-art { background:linear-gradient(145deg,#ffe5c7,#fff9f1); }
 .concrete-card-mark { display:grid; place-items:center; width:4.8rem; height:4.8rem; border:1px solid #edc9a8;
@@ -1450,6 +1463,7 @@ def save_sample(form, user, identifier=None):
         if not count and not metadata["especimenes"]:
             raise ValueError("Selecciona la cantidad de muestras.")
         metadata["cantidad_muestras"] = count
+        metadata.update(asc_sample_metadata(field))
         for key, options in FIELD_CHOICES.items():
             if metadata[key] and metadata[key] not in options and metadata[key] != prior.get(key):
                 raise ValueError(f"Selecciona una opción válida para {key.replace('_', ' ')}.")
@@ -2071,6 +2085,196 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
 """
 
 
+ASC_SAMPLE_FIELDS = (
+    ("cliente_muestra", "Cliente", "text"),
+    ("mixer_muestra", "Identificación del mixer", "text"),
+    ("cementante_muestra", "Cementante", "text"),
+    ("cementante_kg_m3", "Cementante (kg/m³)", "decimal"),
+)
+ASC_CONTEXT_FIELDS = (
+    ("asc_lugar", "Lugar de toma / materia prima", "text"),
+    ("asc_patio", "Temperatura en patio (°C)", "temperature"),
+    ("asc_laboratorio", "Temperatura en laboratorio (°C)", "temperature"),
+    ("asc_curado", "Temperatura de la pileta de curado (°C)", "temperature"),
+    ("asc_agua", "Temperatura del agua recirculada (°C)", "temperature"),
+    ("asc_cemento", "Temperatura del cemento (°C)", "temperature"),
+    ("asc_hora_cemento", "Hora de lectura del cemento", "time"),
+    ("asc_linea", "Línea de cemento", "text"),
+)
+ASC_INTERVALS = ("00:00", "00:30", "01:00", "01:30", "02:00", "02:30", "03:00")
+ASC_YIELD_FIELDS = (
+    ("masa_cargue", "Masa total del registro de cargue (kg)"),
+    ("masa_olla", "Masa de olla vacía (kg)"),
+    ("masa_olla_llena", "Masa de olla con concreto (kg)"),
+    ("volumen_olla", "Volumen de olla (m³)"),
+    ("volumen_remision", "Volumen de remisión (m³)"),
+)
+
+
+def asc_sample_fields(values):
+    def attr(key):
+        return escape(values.get(key, [""])[0], quote=True)
+
+    fields = "".join(
+        f'<label>{label}<input name="{key}" value="{attr(key)}" maxlength="160"'
+        f'{" inputmode=decimal" if kind == "decimal" else ""}></label>'
+        for key, label, kind in ASC_SAMPLE_FIELDS
+    )
+    context = "".join(
+        f'<label>{label}<input type="{kind if kind == "time" else "text"}" name="{key}" '
+        f'value="{attr(key)}" maxlength="160" {"inputmode=decimal" if kind == "temperature" else ""}></label>'
+        for key, label, kind in ASC_CONTEXT_FIELDS
+    )
+    tests = []
+    for age in STRENGTH_AGES:
+        cells = []
+        for n in range(1, 4):
+            load_key, method_key = f"asc_fuerza_{age}_{n}", f"asc_tipo_{age}_{n}"
+            options = select_options(method_key, (("C", "Compresión"), ("F", "Flexión")),
+                                     values.get(method_key, [""])[0], "Tipo de ensayo")
+            cells.append(f'<td><input name="{load_key}" inputmode="decimal" maxlength="12" value="{attr(load_key)}" '
+                         f'aria-label="Lectura en kN, día {age}, espécimen {n}">{options}</td>')
+        tests.append(f'<tr><th scope="row">{age} días</th>{"".join(cells)}</tr>')
+    handling = "".join(
+        f'<tr><th scope="row">{interval}</th><td><input type="time" name="asc_hora_{i}" value="{attr(f"asc_hora_{i}")}" aria-label="Hora {interval}"></td>'
+        f'<td><input name="asc_asent_{i}" maxlength="12" inputmode="decimal" value="{attr(f"asc_asent_{i}")}" aria-label="Asentamiento a {interval}"></td>'
+        f'<td><input name="asc_temp_{i}" maxlength="12" inputmode="decimal" value="{attr(f"asc_temp_{i}")}" aria-label="Temperatura a {interval}"></td></tr>'
+        for i, interval in enumerate(ASC_INTERVALS)
+    )
+    yield_fields = "".join(f'<label>{label}<input name="asc_{key}" maxlength="12" inputmode="decimal" value="{attr("asc_" + key)}"></label>'
+                           for key, label in ASC_YIELD_FIELDS)
+    return f"""
+<fieldset class="wide sample-form sample-group"><legend>Registro de toma de muestras · ASC-FO-07</legend>{fields}</fieldset>
+<details class="wide sample-group"><summary>Condiciones del lugar de toma</summary>
+<div class="sample-form">{context}</div></details>
+<details class="wide sample-group"><summary>Compresión y flexión · Lecturas en kN</summary>
+<div class="table-wrap"><table><thead><tr><th>Edad</th><th>Espécimen 1</th><th>Espécimen 2</th><th>Espécimen 3</th></tr></thead>
+<tbody>{''.join(tests)}</tbody></table></div></details>
+<details class="wide sample-group"><summary>Manejabilidad</summary>
+<div class="table-wrap"><table><thead><tr><th>Tiempo transcurrido</th><th>Hora</th><th>Asentamiento (pulg.)</th><th>Temperatura (°C)</th></tr></thead>
+<tbody>{handling}</tbody></table></div></details>
+<details class="wide sample-group"><summary>Rendimiento volumétrico</summary>
+<div class="sample-form">{yield_fields}</div></details>
+"""
+
+
+def asc_sample_metadata(field):
+    def number(key, label, signed=False, positive=False):
+        raw = field(key, 12, False).replace(",", ".")
+        pattern = r"[+-]?[0-9]{1,8}(?:[.][0-9]{1,4})?" if signed else r"[0-9]{1,8}(?:[.][0-9]{1,4})?"
+        if raw and (not fullmatch(pattern, raw) or (positive and Decimal(raw) <= 0)):
+            raise ValueError(f"Revisa el dato de {label}.")
+        return raw
+
+    values = {key: field(key, 160, False) if kind == "text" else number(key, label)
+              for key, label, kind in ASC_SAMPLE_FIELDS}
+    for key, label, kind in ASC_CONTEXT_FIELDS:
+        value = number(key, label, signed=True) if kind == "temperature" else field(key, 160, False)
+        if kind == "time" and value and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise ValueError(f"Revisa el dato de {label}.")
+        values[key] = value
+    for age in STRENGTH_AGES:
+        for n in range(1, 4):
+            load_key, method_key = f"asc_fuerza_{age}_{n}", f"asc_tipo_{age}_{n}"
+            force = number(load_key, f"lectura de {age} días, espécimen {n}", positive=True)
+            method = field(method_key, 1, False)
+            if method not in ("", "C", "F") or bool(force) != bool(method):
+                raise ValueError(f"Registra la lectura y el tipo de ensayo a {age} días para el espécimen {n}.")
+            values.update({load_key: force, method_key: method})
+    for i, interval in enumerate(ASC_INTERVALS):
+        clock = field(f"asc_hora_{i}", 5, False)
+        if clock and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+            raise ValueError(f"Revisa la hora de manejabilidad a {interval}.")
+        values.update({
+            f"asc_hora_{i}": clock,
+            f"asc_asent_{i}": number(f"asc_asent_{i}", f"asentamiento a {interval}"),
+            f"asc_temp_{i}": number(f"asc_temp_{i}", f"temperatura a {interval}", signed=True),
+        })
+    for key, label in ASC_YIELD_FIELDS:
+        values[f"asc_{key}"] = number(f"asc_{key}", label, positive=key.startswith("volumen"))
+    if values["asc_masa_olla"] and values["asc_masa_olla_llena"]:
+        if Decimal(values["asc_masa_olla_llena"]) <= Decimal(values["asc_masa_olla"]):
+            raise ValueError("La masa de la olla con concreto debe ser mayor que la masa de la olla vacía.")
+    return {key: value for key, value in values.items() if value}
+
+
+def asc_yield_results(metadata):
+    required = ("masa_cargue", "masa_olla", "masa_olla_llena", "volumen_olla", "volumen_remision")
+    if not all(metadata.get(f"asc_{key}") for key in required):
+        return []
+    total, empty, full, capacity, nominal = (Decimal(metadata[f"asc_{key}"]) for key in required)
+    net = full - empty
+    if net <= 0 or capacity <= 0 or nominal <= 0:
+        return []
+    density = net / capacity
+    actual = total / density
+    return [("Masa neta de concreto", f"{net:.2f} kg"), ("Masa unitaria", f"{density:.2f} kg/m³"),
+            ("Volumen real", f"{actual:.3f} m³"), ("Rendimiento volumétrico", f"{actual / nominal * 100:.2f} %")]
+
+
+def asc_samples_register(day):
+    with connect(SAMPLES_DB) as db:
+        rows = db.execute("""SELECT id, sample_time, remision, elemento, slump, observaciones, username, metadata
+                             FROM samples WHERE sample_date=? AND deleted_at IS NULL
+                             ORDER BY sample_time, id""", (day,)).fetchall()
+    def table(headers, rows):
+        headings = "".join(f"<th scope='col'>{escape(label)}</th>" for label in headers)
+        body = "".join("<tr>" + "".join(f"<td>{escape(value or '—')}</td>" for value in row) + "</tr>" for row in rows)
+        return f'<div class="table-wrap"><table><thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table></div>'
+
+    blocks = []
+    samples = []
+    for identifier, hour, remision, element, reading, notes, username, raw in rows:
+        meta = json.loads(raw)
+        if concrete_record_type(meta) != "Asentamiento y muestra":
+            continue
+        sample = meta.get("codigo_muestra") or f"{identifier:05d}"
+        metric, unit, _, _ = measurement_settings(meta)
+        tests = []
+        for age in STRENGTH_AGES:
+            tests.append((str(age), *(value for n in range(1, 4) for value in
+                         (meta.get(f"asc_fuerza_{age}_{n}", ""), meta.get(f"asc_tipo_{age}_{n}", "")))))
+        samples.append((
+            sample, meta.get("tomada_por") or username, remision,
+            " / ".join(filter(None, (meta.get("mixer_muestra"), meta.get("volumen")))),
+            " / ".join(filter(None, (meta.get("cliente_muestra"), meta.get("obra")))),
+            " / ".join(filter(None, (meta.get("cementante_muestra"), meta.get("cementante_kg_m3")))),
+            " / ".join(filter(None, (meta.get("mezcla"), meta.get("hora_muestreo") or hour))),
+            " / ".join(filter(None, (f"{metric} {measurement_label(reading, meta)} {unit}", meta.get("temperatura_concreto")))),
+            meta.get("contenido_aire"), next((val for label, val in asc_yield_results(meta) if label == "Rendimiento volumétrico"), ""),
+        ))
+        handling = [(interval, meta.get(f"asc_hora_{i}"), meta.get(f"asc_asent_{i}"), meta.get(f"asc_temp_{i}"))
+                    for i, interval in enumerate(ASC_INTERVALS)]
+        yield_data = [(label, meta.get(f"asc_{key}")) for key, label in ASC_YIELD_FIELDS]
+        sections = [f'<h3>Muestra {escape(sample)} · {escape(remision or "Sin remisión")}</h3>',
+                    report_fields([("Elemento y ejes", element_identification(element, meta)),
+                                   ("Punto de toma", meta.get("punto_muestreo")), ("Condición climática", meta.get("clima")),
+                                   ("Tipo de concreto", CONCRETE_TYPES.get(meta.get("tipo_concreto"), ("", ""))[0])]),
+                    table(("Edad (días)", "Lectura 1 (kN)", "C/F", "Lectura 2 (kN)", "C/F", "Lectura 3 (kN)", "C/F"), tests)]
+        conditions = [(label, meta[key]) for key, label, _ in ASC_CONTEXT_FIELDS if meta.get(key)]
+        if conditions:
+            sections.extend(["<h4>Condiciones del lugar de toma</h4>", report_fields(conditions)])
+        if any(any(row[1:]) for row in handling):
+            sections.extend(["<h4>Manejabilidad</h4>", table(("Tiempo", "Hora", "Asentamiento (pulg.)", "Temperatura (°C)"), handling)])
+        if any(value for _, value in yield_data):
+            sections.extend(["<h4>Rendimiento volumétrico</h4>", report_fields([*yield_data, *asc_yield_results(meta)])])
+        if notes or meta.get("aspecto_observado"):
+            sections.append(report_fields([("Aspecto", meta.get("aspecto_observado")), ("Observaciones", notes)]))
+        blocks.append('<section class="asc-sample">' + ''.join(sections) + '</section>')
+    main = table(("Muestra", "Tomada por", "Remisión", "Mixer / m³", "Cliente / obra", "Cementante / kg/m³",
+                  "Diseño / hora", "Consistencia / temp. °C", "Aire (%)", "Rend. vol."), samples) if samples else '<p>No hay muestras registradas en esta fecha.</p>'
+    return f"""
+<div class="report-actions"><a href="/concreto/registros?fecha={day}">Volver al historial</a>
+<button type="button" onclick="window.print()">Imprimir / guardar PDF</button></div>
+<article class="module asc-register" id="informe">
+<div class="report-heading"><div><b>Aseguramiento de calidad · ASC-FO-07</b>
+<h2>Registro de toma de muestras · Compresión o flexión</h2><p>Fecha de toma: {day}</p></div>{loconstruimos_logo("report-logo")}</div>
+{main}{''.join(blocks)}
+<p>C = ensayo de compresión. F = ensayo de flexión.</p>
+</article>
+"""
+
+
 def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
@@ -2101,6 +2305,8 @@ def concrete_design_catalog():
 def concrete_history(day, saved=False, token="", username="", deleted=False):
     can_report = can_build_concrete_report(username)
     pdf_button = '<button type="submit" formaction="/concreto/fundida/pdf">Generar informe PDF</button>' if can_report else ""
+    asc_link = ('<button type="submit" formaction="/concreto/registros/asc-fo-07">Registro de muestras ASC-FO-07</button>'
+                if can_report else "")
     def actions(identifier, revision):
         report = f'<a href="/concreto/informe/{identifier}">Ver informe</a>' if can_report else ""
         return f"""
@@ -2142,6 +2348,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
 <input id="fecha-fundida" type="date" name="fecha" value="{day}" required>
 <button type="submit">Consultar fecha</button>
 {pdf_button}
+{asc_link}
 </form>
 {history}</section>
 <script>
@@ -2750,7 +2957,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
 {choices("hacer_muestra", "campos-muestra", "¿Se va a hacer una muestra de concreto?")}
-<div class="wide sample-form" id="campos-muestra">{sample_extra_fields(values)}</div>
+<div class="wide sample-form" id="campos-muestra">{sample_extra_fields(values)}{asc_sample_fields(values)}</div>
 {choices("hacer_otros_ensayos", "campos-otros-ensayos", "¿Se van a hacer otros ensayos?")}
 <div class="wide sample-form sample-group" id="campos-otros-ensayos">
 {test_fields}
@@ -4510,7 +4717,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 88 if recording else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 160 if recording else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
         except ValueError:
             self.send_error(400)
             return
@@ -4817,6 +5024,15 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             title = "Resistencias de concreto"
             content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"])
+        elif path == "/concreto/registros/asc-fo-07" and "/concreto" in allowed:
+            if not can_build_concrete_report(username):
+                self.send_error(403)
+                return
+            day = parse_qs(urlsplit(self.path).query).get("fecha", [concrete_today()])[0]
+            if not valid_fundida_day(day):
+                self.send_error(400, "Fecha invalida")
+                return
+            title, content = "Registro de toma de muestras", asc_samples_register(day)
         elif path == "/concreto" and "/concreto" in allowed and not (
             {"fecha", "guardado", "eliminado"} & parse_qs(urlsplit(self.path).query).keys()
         ):
