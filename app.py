@@ -2990,7 +2990,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     if fundida and not executive:
         draw_overview()
         draw_fundida_sections()
-        signature_space = 88 if signature_image else 62
+        signature_space = 107 if signature_image else 86
         if y - signature_space < 62:
             start_page()
         commands.append(pdf_text(48, y - 12, "Responsable de la sustentación y entrega", 10, "F2"))
@@ -3002,7 +3002,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             pdf_text(48, baseline-9, "Firma", 8),
             pdf_text(48, baseline-22, FUNDIDA_ENGINEER, 10, "F2"),
             pdf_text(48, baseline-34, FUNDIDA_ENGINEER_ROLE, 9),
-            pdf_text(364, baseline-22, f"T.P {FUNDIDA_ENGINEER_LICENSE}", 9),
+            pdf_text(48, baseline-46, f"T.P. {FUNDIDA_ENGINEER_LICENSE}", 9),
+            pdf_text(48, baseline-58, "Lo construimos.co", 9, "F2"),
         ])
     elif fundida:
         for title, rows in sections:
