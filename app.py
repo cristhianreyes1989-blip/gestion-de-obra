@@ -626,6 +626,10 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .sample-report-photos { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.45rem; text-align:center; margin-top:.4rem; }
 .sample-report-photos img { display:block; width:100%; height:7rem; object-fit:contain; background:#fff6ec; }
 .sample-report-photos figcaption { font-size:.8em; }
+.sample-report-signature { width:max-content; max-width:100%; margin:.45rem 0 0; font-size:.88em; break-inside:avoid; }
+.sample-report-signature .report-signature-image { display:block; width:6.4rem; height:1.7rem; object-fit:contain; mix-blend-mode:multiply; }
+.sample-report-signature .report-signature-line { border-top:1px solid var(--report-line); min-width:10rem; padding:.12rem 0; font-size:.85em; }
+.sample-report-signature p:first-of-type { font-weight:700; }
 #informe.sample-report.measure-print { width:190mm; max-width:none; }
 #informe.sample-report.measure-print, #informe.sample-report.measure-print * { box-sizing:border-box; }
 @media print {
@@ -1676,6 +1680,18 @@ def fundida_sector_key(row, metadata):
 FUNDIDA_ENGINEER = "Cristhian Fernando Reyes Florez"
 FUNDIDA_ENGINEER_ROLE = "Ingeniero de producción y control de Calidad"
 FUNDIDA_ENGINEER_LICENSE = "161037-0686953 TLM"
+REPORT_SIGNER_LINES = (
+    FUNDIDA_ENGINEER,
+    FUNDIDA_ENGINEER_ROLE,
+    f"T.P. {FUNDIDA_ENGINEER_LICENSE}",
+    "Lo construimos.co",
+)
+
+
+def admin_report_signature(username):
+    encoded = environ.get("OBRA_ADMIN_SIGNATURE_JPEG", "") if username == ADMIN_USERNAME else ""
+    photo = PHOTO_PREFIX + encoded if encoded else ""
+    return photo if photo and pdf_jpeg(photo) else ""
 
 
 def engineering_criterion(reading, metadata):
@@ -1936,8 +1952,7 @@ def concrete_design_page(token, saved=False, error="", values=None):
 """
 
 
-def fundida_report(day, username=""):
-    signed_by_admin = username == ADMIN_USERNAME
+def fundida_report(day, issued_by=""):
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
             SELECT id, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
@@ -2093,8 +2108,8 @@ def fundida_report(day, username=""):
         ]),
         ("Seguimiento y cierre", follow_up),
     ])
-    encoded = environ.get("OBRA_ADMIN_SIGNATURE_JPEG", "") if signed_by_admin else ""
-    signature = pdf_jpeg(PHOTO_PREFIX + encoded) if encoded else None
+    photo = admin_report_signature(issued_by)
+    signature = pdf_jpeg(photo) if photo else None
     return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None,
                          sections, cards=cards, signature_image=signature, card_statuses=card_statuses,
                          overview=(("Mediciones", len(entries)), ("Dentro del intervalo", inside),
@@ -2444,7 +2459,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 """
 
 
-def sample_report(sample_id):
+def sample_report(sample_id, issued_by=""):
     with connect(SAMPLES_DB) as db:
         row = db.execute("""
             SELECT sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
@@ -2480,6 +2495,9 @@ def sample_report(sample_id):
     )
     standards = norm_summary(metadata)
     concept = concrete_analysis(reading, metadata)
+    signature = admin_report_signature(issued_by)
+    signature_img = f'<img class="report-signature-image" src="{escape(signature, quote=True)}" alt="Firma del administrador">' if signature else ""
+    signer = "".join(f"<p>{escape(line)}</p>" for line in REPORT_SIGNER_LINES)
     return f"""
 <div class="report-actions"><a href="/concreto?fecha={escape(day, quote=True)}">Volver al historial</a>
 <button type="button" onclick="window.print()">Imprimir / guardar PDF</button></div>
@@ -2498,6 +2516,9 @@ def sample_report(sample_id):
 {f'<p><b>Observaciones de campo.</b> {escape(notes)}</p>' if notes else ''}
 {f'<p><b>Normas.</b> {escape(standards)}</p>' if standards else ''}</div>
 {f'<div class="sample-report-photos">{evidence}</div>' if evidence else ''}
+<footer class="sample-report-signature" aria-label="Firma y responsable del informe">
+{signature_img}<div class="report-signature-line">Firma</div>{signer}
+</footer>
 </article>
 <script>
 (() => {{
@@ -2990,21 +3011,6 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     if fundida and not executive:
         draw_overview()
         draw_fundida_sections()
-        signature_space = 107 if signature_image else 86
-        if y - signature_space < 62:
-            start_page()
-        commands.append(pdf_text(48, y - 12, "Responsable de la sustentación y entrega", 10, "F2"))
-        baseline = y - (45 if signature_image else 24)
-        if signature_image:
-            add_page_image(signature_image, 48, baseline + 2, 106, 25, signature=True)
-        commands.extend([
-            f"{border} RG 48 {baseline} m 310 {baseline} l S".encode(),
-            pdf_text(48, baseline-9, "Firma", 8),
-            pdf_text(48, baseline-22, FUNDIDA_ENGINEER, 10, "F2"),
-            pdf_text(48, baseline-34, FUNDIDA_ENGINEER_ROLE, 9),
-            pdf_text(48, baseline-46, f"T.P. {FUNDIDA_ENGINEER_LICENSE}", 9),
-            pdf_text(48, baseline-58, "Lo construimos.co", 9, "F2"),
-        ])
     elif fundida:
         for title, rows in sections:
             if y < 116:
@@ -3054,6 +3060,22 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     y -= row_height
                     commands.append(f"{border} RG 40 {y} m 555 {y} l S".encode())
             y -= 8 if compact else 14
+
+    if fundida:
+        signature_space = 107 if signature_image else 86
+        if y - signature_space < 62:
+            start_page()
+        commands.append(pdf_text(48, y - 12, "Responsable de la sustentación y entrega", 10, "F2"))
+        baseline = y - (45 if signature_image else 24)
+        if signature_image:
+            add_page_image(signature_image, 48, baseline + 2, 106, 25, signature=True)
+        commands.extend([
+            f"{border} RG 48 {baseline} m 310 {baseline} l S".encode(),
+            pdf_text(48, baseline-9, "Firma", 8),
+        ])
+        for index, line in enumerate(REPORT_SIGNER_LINES):
+            commands.append(pdf_text(48, baseline - 22 - index * 12, line,
+                                     10 if index == 0 else 9, "F2" if index in (0, 3) else "F1"))
 
     if inspection_signature:
         signature, *fields = inspection_signature
@@ -3741,7 +3763,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 """
 
 
-def work_executive_report(start, end, concepts, note):
+def work_executive_report(start, end, concepts, note, issued_by=""):
     activities, cuts, events = work_data()
     names = {a["id"]: a["name"] for a in activities}
     cuts_by = {}
@@ -3848,7 +3870,9 @@ def work_executive_report(start, end, concepts, note):
         ("05 · Novedades de Obra", event_rows or [("Registros", "", "Sin novedades de Obra en el periodo.")]),
         ("06 · Concepto ejecutivo y seguimiento", conclusions),
     ]
-    return checklist_pdf(f"Periodo: {start} a {end}", None, sections, executive=True)
+    photo = admin_report_signature(issued_by)
+    return checklist_pdf(f"Periodo: {start} a {end}", None, sections, executive=True,
+                         signature_image=pdf_jpeg(photo) if photo else None)
 
 
 class AppHandler(BaseHTTPRequestHandler):
@@ -4235,7 +4259,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "Concepto invalido")
                 return
             if path.endswith("/pdf"):
-                report = work_executive_report(start, end, concepts, note)
+                report = work_executive_report(start, end, concepts, note, username)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
                 self.send_header("Content-Disposition", f'attachment; filename="informe-obra-{start}-a-{end}.pdf"')
@@ -4294,7 +4318,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             key = path.rsplit("/", 1)[-1]
-            report = sample_report(int(key)) if key.isascii() and key.isdecimal() and len(key) <= 18 else None
+            report = sample_report(int(key), username) if key.isascii() and key.isdecimal() and len(key) <= 18 else None
             if report is None:
                 status, title = 404, "Informe no encontrado"
                 content = '<a href="/concreto">Volver a Concreto</a>'
