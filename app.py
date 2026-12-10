@@ -24,7 +24,8 @@ from zlib import compress
 
 ROLES = {"administrativo": "Administrativo", "operativo": "Operativo"}
 SESSION_SECONDS = 8 * 60 * 60
-DATABASE = Path(__file__).with_name("usuarios.sqlite3")
+DATA_DIR = Path(environ.get("OBRA_DATA_DIR") or Path(__file__).parent)
+DATABASE = DATA_DIR / "usuarios.sqlite3"
 ADMIN_USERNAME = "admin"
 PUBLIC_ORIGIN = (environ.get("PUBLIC_ORIGIN") or environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 LOGIN_SLOTS = BoundedSemaphore(3)
@@ -621,6 +622,10 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .concrete-screen td.is-met { background:#e5f5e9; color:#14532d; font-weight:750; }
 .concrete-screen td.is-low,.strength-alert { background:#fde9e7; color:#9a2721; font-weight:750; }
 #strength-form td input { min-width:5rem; }
+.concrete-hub .card-copy strong { overflow-wrap:anywhere; }
+.concrete-hub .card-art { background:linear-gradient(145deg,#ffe5c7,#fff9f1); }
+.concrete-card-mark { display:grid; place-items:center; width:4.8rem; height:4.8rem; border:1px solid #edc9a8;
+  border-radius:1rem; color:#9a3e00; background:#fff; font:700 2.8rem/1 system-ui,sans-serif; }
 .strength-chart { display:block; width:min(100%, 720px); height:auto; }
 #informe.sample-report { max-width:54rem; margin-inline:auto; }
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
@@ -741,8 +746,9 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 </html>"""
 
 
-SAMPLES_DB = Path(__file__).with_name("asentamientos.sqlite3")
+SAMPLES_DB = DATA_DIR / "asentamientos.sqlite3"
 PHOTO_PREFIX = "data:image/jpeg;base64,"
+PHOTO_LIMITS = {"foto": 12 * 1024, "foto_aire": 16 * 1024, "foto_temperatura": 16 * 1024}
 
 
 SAMPLE_GROUPS = (
@@ -1347,6 +1353,17 @@ def checked_photo(data):
     return data
 
 
+def checked_evidence_photo(key, data, previous=""):
+    if not data or data == previous:
+        return checked_photo(data)
+    image = pdf_jpeg(data) if data.startswith(PHOTO_PREFIX) else None
+    if image is None:
+        raise ValueError("Selecciona una fotografía JPEG válida.")
+    if len(image[0]) > PHOTO_LIMITS[key]:
+        raise ValueError("Vuelve a seleccionar la fotografía para comprimirla antes de guardar.")
+    return data
+
+
 def next_concrete_remission(db, year):
     prefix = f"RE-{year}-"
     counter = db.execute(
@@ -1376,18 +1393,20 @@ def save_sample(form, user, identifier=None):
     prior_element = ""
     prior_reading = ""
     prior_notes = ""
+    prior_photo = ""
     if identifier is not None:
         revision = field("revision", 12)
         if not revision.isascii() or not revision.isdecimal():
             raise ValueError("Versión de registro inválida.")
         with connect(SAMPLES_DB) as db:
-            row = db.execute("SELECT metadata, revision, elemento, slump, observaciones FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
+            row = db.execute("SELECT metadata, revision, elemento, slump, observaciones, photo FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
         if row is None or row[1] != int(revision):
             raise ValueError("El registro cambió o fue eliminado. Regresa al historial y ábrelo de nuevo.")
         prior = json.loads(row[0])
         prior_element = row[2]
         prior_reading = measurement_label(row[3], prior)
         prior_notes = row[4]
+        prior_photo = row[5]
     day, hour = field("fecha", 10), field("hora", 5)
     if not valid_fundida_day(day):
         raise ValueError("Ingresa una fecha válida para la fundida.")
@@ -1508,7 +1527,8 @@ def save_sample(form, user, identifier=None):
             raise ValueError("Selecciona una opción válida de fluidez o aspecto.")
         metadata[key] = choice
     for key in ("foto_aire", "foto_temperatura"):
-        metadata[key] = checked_photo(field(key, 1_200_000, False)) if extra == "si" else ""
+        metadata[key] = (checked_evidence_photo(key, field(key, 1_200_000, False), prior.get(key, ""))
+                         if extra == "si" else "")
     for key, (_, choices) in FIELD_CONTROL.items():
         selected = field(key, 30, False) if key in form else prior.get(key, "")
         if selected and selected not in choices:
@@ -1536,7 +1556,7 @@ def save_sample(form, user, identifier=None):
             author, recorded_at = (user, local_timestamp()) if actions else ("", "")
     metadata.update(correcciones_realizadas=actions, soporte_correccion=support,
                     correcciones_usuario=author, correcciones_fecha=recorded_at)
-    photo = checked_photo(field("foto", 1_200_000, False))
+    photo = checked_evidence_photo("foto", field("foto", 1_200_000, False), prior_photo)
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
             changed = db.execute("""
@@ -1566,7 +1586,7 @@ def photo_control(key, title, value=""):
     image_attrs = f'src="{encoded}"' if encoded else "hidden"
     safe_title = escape(title)
     return f"""
-<fieldset class="photo-card wide" data-photo>
+<fieldset class="photo-card wide" data-photo data-photo-limit="{PHOTO_LIMITS[key]}">
 <legend id="foto-titulo-{key}">{safe_title}</legend>
 <label class="photo-zone">
 <span class="photo-placeholder" data-photo-placeholder {'hidden' if value else ''}>
@@ -1592,6 +1612,49 @@ def photo_control(key, title, value=""):
 PHOTO_SCRIPT = """
 <script>
 (() => {
+  async function compactEvidence(file, limit) {
+    let source;
+    let objectUrl;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        try { source = await createImageBitmap(file); } catch { /* Use the browser image decoder below. */ }
+      }
+      if (!source) {
+        objectUrl = URL.createObjectURL(file);
+        source = new Image();
+        source.src = objectUrl;
+        await source.decode();
+      }
+      const width = source.naturalWidth || source.width;
+      const height = source.naturalHeight || source.height;
+      if (!width || !height) throw new Error('Imagen sin dimensiones');
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d', {alpha: false});
+      const maxSide = limit > 12288 ? 760 : 650;
+      for (const [side, quality] of [[maxSide, .57], [580, .49], [490, .43], [410, .37],
+                                     [340, .33], [275, .30], [220, .27], [160, .25]]) {
+        const scale = Math.min(1, side / Math.max(width, height));
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+        if (!blob || blob.type !== 'image/jpeg' || blob.size > limit) continue;
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+        return { data, bytes: blob.size };
+      }
+      throw new Error('No se pudo alcanzar el límite JPEG');
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (source && typeof source.close === 'function') source.close();
+    }
+  }
   const submit = document.getElementById('guardar');
   const pending = new Set();
   for (const card of document.querySelectorAll('[data-photo]')) {
@@ -1621,29 +1684,15 @@ PHOTO_SCRIPT = """
       submit.disabled = true;
       status.textContent = 'Preparando fotografía…';
       try {
-        const bitmap = await createImageBitmap(file);
-        if (attempt !== version) { bitmap.close(); return; }
-        const canvas = document.createElement('canvas');
-        let data = '';
-        for (const [side, quality] of [[720, .64], [640, .55], [560, .49], [480, .45], [400, .41], [320, .38], [256, .34], [192, .28]]) {
-          const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
-          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-          const context = canvas.getContext('2d');
-          context.fillStyle = '#fff';
-          context.fillRect(0, 0, canvas.width, canvas.height);
-          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-          data = canvas.toDataURL('image/jpeg', quality);
-          if (data.length <= 24 * 1024) break;
-        }
-        bitmap.close();
+        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit));
+        if (attempt !== version) return;
         encoded.value = data;
-        preview.src = encoded.value;
+        preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta.';
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB';
       } catch {
-        if (attempt === version) status.textContent = 'No se pudo abrir esta foto. Elige otra imagen.';
+        if (attempt === version) status.textContent = 'No se pudo preparar la foto. Intenta otra toma o selecciona otra imagen.';
       } finally {
         if (attempt === version) {
           input.value = '';
@@ -2022,9 +2071,35 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
 """
 
 
+def concrete_hub(username):
+    destinations = (
+        ("/concreto/registros", "Registros de asentamientos y muestras",
+         "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "▤", "Abrir registros"),
+        ("/concreto/disenos", "Diseños",
+         ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
+          else "Consulta los nombres de los diseños de mezcla disponibles."), "▧", "Abrir diseños"),
+        ("/concreto/resistencias", "Resistencias",
+         "Registra resultados de cilindros y consulta las curvas por testigo y diseño.", "▥", "Abrir resistencias"),
+    )
+    cards = "".join(
+        f'<a class="card interactive-card" href="{route}">'
+        f'<span class="card-art" aria-hidden="true"><span class="concrete-card-mark">{symbol}</span></span>'
+        f'<span class="card-copy"><strong>{title}</strong><span>{description}</span></span>'
+        f'<span class="card-action">{action}</span></a>'
+        for route, title, description, symbol, action in destinations
+    )
+    return f'<nav class="dashboard-grid concrete-hub" aria-label="Secciones de Concreto">{cards}</nav>'
+
+
+def concrete_design_catalog():
+    designs = "".join(f"<li>{escape(name)}</li>" for name in mix_names())
+    listing = f"<ul>{designs}</ul>" if designs else "<p>Aún no hay diseños registrados.</p>"
+    return ('<a class="back" href="/concreto">Volver a Concreto</a>'
+            f'<section class="module"><h2>Diseños disponibles</h2>{listing}</section>')
+
+
 def concrete_history(day, saved=False, token="", username="", deleted=False):
     can_report = can_build_concrete_report(username)
-    create_mix = '<a class="back" href="/concreto/disenos">Diseños de mezcla</a>' if username == ADMIN_USERNAME else ""
     pdf_button = '<button type="submit" formaction="/concreto/fundida/pdf">Generar informe PDF</button>' if can_report else ""
     def actions(identifier, revision):
         report = f'<a href="/concreto/informe/{identifier}">Ver informe</a>' if can_report else ""
@@ -2055,15 +2130,14 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
     )
     status = '<p role="status">Registro guardado.</p>' if saved else '<p role="status">Registro eliminado.</p>' if deleted else ""
     return f"""
+<a class="back" href="/concreto">Volver a Concreto</a>
 <form class="concrete-start" method="get" action="/concreto/registrar">
 <input type="hidden" name="fecha" value="{day}">
 <button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
 </form>
-{create_mix}
-<a class="back" href="/concreto/resistencias">Seguimiento de resistencias</a>
 <section class="module"><h2>Historial de pruebas y muestras</h2>
 {status}
-<form method="get" action="/concreto" class="report-actions">
+<form method="get" action="/concreto/registros" class="report-actions">
 <label for="fecha-fundida">Fecha de la fundida</label>
 <input id="fecha-fundida" type="date" name="fecha" value="{day}" required>
 <button type="submit">Consultar fecha</button>
@@ -2550,6 +2624,8 @@ def pdf_jpeg(photo):
         data = b64decode(photo[len(PHOTO_PREFIX):], validate=True)
     except ValueError:
         return None
+    if not data.startswith(b"\xff\xd8"):
+        return None
     offset = 2
     frames = {0xC0, 0xC1, 0xC2}
     while offset + 4 <= len(data) and data[offset] == 0xFF:
@@ -2647,7 +2723,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
         key: values.get(key, [""])[0] for key in ("eje_alfabetico", "eje_numerico")
     }) if chosen_name else ""
     return f"""
-<a class="back" href="/concreto?fecha={day or concrete_today()}">Volver al historial</a>
+<a class="back" href="/concreto/registros?fecha={day or concrete_today()}">Volver al historial</a>
 <section class="module"><h2>{heading}</h2>
 <form method="post" action="{action_url}" class="sample-form">
 {revision_input}
@@ -2928,7 +3004,7 @@ def sample_report(sample_id, issued_by=""):
     signature_img = f'<img class="report-signature-image" src="{escape(signature, quote=True)}" alt="Firma del administrador">' if signature else ""
     signer = "".join(f"<p>{escape(line)}</p>" for line in REPORT_SIGNER_LINES)
     return f"""
-<div class="report-actions"><a href="/concreto?fecha={escape(day, quote=True)}">Volver al historial</a>
+<div class="report-actions"><a href="/concreto/registros?fecha={escape(day, quote=True)}">Volver al historial</a>
 <button type="button" onclick="window.print()">Imprimir / guardar PDF</button></div>
 <article class="module sample-report" id="informe">
 <div class="report-heading"><div>
@@ -2970,7 +3046,7 @@ def sample_report(sample_id, issued_by=""):
 """
 
 
-EQUIPMENT_DB = Path(__file__).with_name("equipos.sqlite3")
+EQUIPMENT_DB = DATA_DIR / "equipos.sqlite3"
 ADMIN_INSPECTION_JOB = "Ing de producción y control de calidad del concreto"
 INSPECTION_TITLE = "Checklist preoperacional"
 # ! identifies safety-related points; ? identifies configuration-dependent points.
@@ -3895,7 +3971,7 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 """
 
 
-WORK_DB = Path(__file__).with_name("obra.sqlite3")
+WORK_DB = DATA_DIR / "obra.sqlite3"
 WORK_CATEGORIES = ("Preliminares", "Movimiento de tierras", "Cimentación", "Estructura", "Concreto",
                    "Mampostería", "Instalaciones", "Acabados", "Urbanismo", "Otros")
 WORK_UNITS = ("m³", "m²", "m", "kg", "t", "und", "jornada", "hora", "global", "Otra")
@@ -4568,7 +4644,7 @@ class AppHandler(BaseHTTPRequestHandler):
                             (local_timestamp(), identifier, int(revision)),
                         )
                 if confirmed:
-                    self.redirect(f"/concreto?fecha={day}&eliminado=1")
+                    self.redirect(f"/concreto/registros?fecha={day}&eliminado=1")
                 else:
                     content = f"""
 <section class="module"><h2>¿Estás seguro de eliminar este archivo?</h2>
@@ -4577,7 +4653,7 @@ class AppHandler(BaseHTTPRequestHandler):
 <input type="hidden" name="revision" value="{revision}">
 <input type="hidden" name="confirmar" value="si">
 <button class="concrete-delete" type="submit">Sí, eliminar</button>
-<a href="/concreto?fecha={day}">Cancelar</a>
+<a href="/concreto/registros?fecha={day}">Cancelar</a>
 </form></section>"""
                     self.send_page(200, "Confirmar eliminación", content)
                 return
@@ -4588,7 +4664,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 content = concrete_page(previous_token, values=form, error=message, username=username, identifier=identifier)
                 self.send_page(400, "Concreto", content)
                 return
-            self.redirect(f"/concreto?fecha={form['fecha'][0].strip()}&guardado=1")
+            self.redirect(f"/concreto/registros?fecha={form['fecha'][0].strip()}&guardado=1")
             return
         if path == "/salir":
             submitted_token = form.get("sesion", [""])[0]
@@ -4718,11 +4794,13 @@ class AppHandler(BaseHTTPRequestHandler):
             editing = query.get("editar", [""])[0]
             editing = int(editing) if fullmatch(r"[0-9]{1,18}", editing) else None
             title, content = "Obra", work_dashboard(token, start, end, query.get("guardado"), editing=editing, report_choices=concepts, report_note=note)
-        elif path == "/concreto/disenos":
-            if username != ADMIN_USERNAME:
-                self.send_error(403)
-                return
-            title, content = "Diseños de mezcla", concrete_design_page(token, saved=urlsplit(self.path).query == "creado=1")
+        elif path == "/concreto/disenos" and "/concreto" in allowed:
+            title = "Diseños de mezcla"
+            if username == ADMIN_USERNAME:
+                saved = parse_qs(urlsplit(self.path).query).get("creado") == ["1"]
+                content = concrete_design_page(token, saved=saved)
+            else:
+                content = concrete_design_catalog()
         elif path in ("/concreto/resistencias", "/concreto/resistencias/csv") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
             design = query.get("diseno", [""])[0]
@@ -4739,7 +4817,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             title = "Resistencias de concreto"
             content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"])
-        elif path in ("/concreto", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
+        elif path == "/concreto" and "/concreto" in allowed and not (
+            {"fecha", "guardado", "eliminado"} & parse_qs(urlsplit(self.path).query).keys()
+        ):
+            title, content = "Concreto", concrete_hub(username)
+        elif path in ("/concreto", "/concreto/registros", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
             day = query.get("fecha", [concrete_today()])[0]
             if not valid_fundida_day(day):
@@ -4752,7 +4834,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 report = fundida_report(day, username)
                 if report is None:
                     title = "Informe diario de fundida"
-                    content = f'<p>No hay registros para {day}.</p><a href="/concreto?fecha={day}">Volver al historial</a>'
+                    content = f'<p>No hay registros para {day}.</p><a href="/concreto/registros?fecha={day}">Volver al historial</a>'
                     status = 404
                 else:
                     self.send_response(200)
@@ -4767,7 +4849,8 @@ class AppHandler(BaseHTTPRequestHandler):
             elif path == "/concreto/registrar":
                 title, content = "Concreto", concrete_page(token, day=day, username=username)
             else:
-                title, content = "Concreto", concrete_history(day, query.get("guardado") == ["1"], token, username, query.get("eliminado") == ["1"])
+                title = "Registros de asentamientos y muestras"
+                content = concrete_history(day, query.get("guardado") == ["1"], token, username, query.get("eliminado") == ["1"])
         elif path.startswith("/concreto/editar/") and "/concreto" in allowed:
             match = fullmatch(r"/concreto/editar/([0-9]{1,18})", path)
             values = load_concrete_edit(int(match[1])) if match else None
@@ -4826,6 +4909,7 @@ def main():
     password = environ.get("OBRA_ADMIN_PASSWORD")
     if not 12 <= len(password or "") <= 128:
         raise SystemExit("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer((host, port), AppHandler) as server:
         server.accounts = Accounts(admin_password=password)
         init_samples()
