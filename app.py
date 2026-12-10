@@ -784,7 +784,11 @@ NORMS = {
     "NTC 3357": "Determinación de la temperatura del concreto fresco.",
     "NTC 1032": "Contenido de aire del concreto fresco por el método de presión.",
 }
-AXES_ALPHA = tuple(f"Eje {chr(i)}-{chr(i + 1)}" for i in range(65, 90))
+AXES_ALPHA = tuple(
+    f"Eje {chr(start)}-{chr(end)}"
+    for start in range(ord("A"), ord("Z"))
+    for end in range(start + 1, ord("Z") + 1)
+)
 AXES_NUMBER = tuple(f"Eje {i}-{i + 1}" for i in range(1, 100))
 COMMON_SAMPLE = {"eje_alfabetico", "eje_numerico", "mezcla", "objetivo", "tolerancia"}
 
