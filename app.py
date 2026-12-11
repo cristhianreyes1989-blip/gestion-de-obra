@@ -1882,7 +1882,110 @@ def strength_csv(design):
     return output.getvalue().encode("utf-8-sig")
 
 
-def strength_page(token, design="", selected="", error="", values=None, saved=False):
+def strength_declines(readings, details):
+    prior = None
+    declines = []
+    for age in STRENGTH_AGES:
+        cylinders = readings.get(str(age))
+        if not isinstance(cylinders, list) or len(cylinders) != 3:
+            continue
+        value = visible_strength_result(readings, details, age)
+        if value is None:
+            continue
+        if prior and value < prior[1]:
+            declines.append((prior[0], prior[1], age, value))
+        prior = age, value
+    return declines
+
+
+def strength_decline_description(decline):
+    earlier, before, later, after = decline
+    loss = before - after
+    return (f"Entre {earlier} y {later} días se registró una disminución de {loss:.4f} MPa "
+            f"({loss * 100 / before:.2f} % respecto de la lectura anterior): de {before:.3f} a {after:.3f} MPa.")
+
+
+def strength_report(design, selected, issued_by):
+    records = strength_records(design)
+    if selected:
+        records = [row for row in records if str(row[0]) == selected]
+    if not records:
+        return None
+
+    ages = strength_age_columns(records)
+    averages = strength_averages(records, ages)
+    points = [(age, Decimal(value)) for age, (value, _) in zip(ages, averages) if value]
+    tests_28 = [strength_percent(row[5], row[7], 28) for row in records]
+    met = sum(value is not None and value >= 100 for value in tests_28)
+    low = sum(value is not None and value < 100 for value in tests_28)
+    declines = {row[0]: strength_declines(row[5], row[7]) for row in records}
+    sections = [
+        ("Resumen del control", [
+            ("Cobertura", "", f"{len(records)} registros evaluados. A 28 días: {met} alcanzaron el objetivo, "
+             f"{low} quedaron por debajo y {len(records)-met-low} carecen de evaluación con tres cilindros y objetivo."),
+            ("Alertas de evolución", "", f"{sum(bool(items) for items in declines.values())} registros presentan al menos una disminución entre edades comparables."),
+            ("Criterio de lectura", "", "La comparación a 28 días se realiza frente a la resistencia de diseño consignada "
+             "en cada registro. El seguimiento a 56 días se habilita cuando el promedio registrado a 28 días queda por debajo del objetivo."),
+        ])
+    ]
+    if not selected:
+        sections.append(("Promedios descriptivos por edad", [
+            (f"{age} días", "", f"{value} MPa · {count} registros" if value else "Sin resultado registrado.")
+            for age, (value, count) in zip(ages, averages)
+        ]))
+    for record in records:
+        identifier, _, specimen, remision, day, readings, _, details = record
+        trace = " · ".join(filter(None, (remision, day, details.get("hora"), details.get("cliente"),
+                                       details.get("obra"), details.get("elemento"), details.get("ejes"))))
+        target = details.get("objetivo_mpa")
+        rows = [("Trazabilidad", "", trace),
+                ("Resistencia de diseño", "", f"{target} MPa" if target else "Sin consignar.")]
+        for age in strength_age_columns([record]):
+            result = visible_strength_result(readings, details, age)
+            cylinders = readings.get(str(age))
+            percent = strength_percent(readings, details, age)
+            if result is not None and isinstance(cylinders, list):
+                summary = " / ".join(cylinders) + f" MPa · Promedio: {result:.3f} MPa."
+                if percent is not None:
+                    summary += f" Resultado frente al objetivo: {percent:.3f} %."
+            elif result is not None:
+                summary = f"{result:.3f} MPa · dato histórico sin desglose de cilindros."
+            elif isinstance(cylinders, list):
+                summary = "Registro parcial de cilindros. Promedio pendiente."
+            else:
+                summary = "Sin resultado registrado."
+            rows.append((f"Resultado a {age} días", "", summary))
+        percent_28 = strength_percent(readings, details, 28)
+        if percent_28 is None:
+            concept = "Evaluación a 28 días pendiente. Se requiere el promedio de tres cilindros y la resistencia de diseño."
+        elif percent_28 < 100:
+            concept = f"El promedio a 28 días equivale al {percent_28:.3f} % del objetivo. Revisar el ensayo y su trazabilidad."
+            value_56 = visible_strength_result(readings, details, 56)
+            concept += (" Seguimiento a 56 días pendiente." if value_56 is None else
+                        f" A 56 días se registraron {value_56:.3f} MPa. El resultado se consigna como seguimiento del caso.")
+        else:
+            concept = f"El promedio a 28 días alcanzó el {percent_28:.3f} % de la resistencia de diseño registrada."
+        rows.append(("Concepto técnico", "", concept))
+        for decline in declines[identifier]:
+            rows.append(("Alerta · Disminución de resistencia", "", strength_decline_description(decline)))
+        if declines[identifier] or (percent_28 is not None and percent_28 < 100):
+            rows.append(("Verificación del hallazgo", "", "Contrastar códigos y edades de ensayo, condiciones de curado y transporte, "
+                         "y registros de laboratorio. Documentar la revisión y la decisión del responsable de calidad."))
+        sections.append((f"Testigo o serie {specimen} · registro {identifier:05d}", rows))
+    sections.append(("Alcance de la evaluación", [
+        ("Disminuciones observadas", "", "Las alertas comparan edades con tres cilindros completos del mismo registro. "
+         "Una disminución requiere revisión de la evidencia y por sí sola no demuestra que el concreto colocado haya perdido resistencia."),
+        ("Uso del informe", "", "Los promedios agrupados pueden corresponder a conjuntos distintos según la edad. "
+         "El informe presenta resultados de seguimiento y la aceptación se evalúa con los criterios del proyecto."),
+    ]))
+    photo = admin_report_signature(issued_by)
+    target = records[0][7].get("objetivo_mpa") if selected else None
+    return checklist_pdf(f"Diseño: {design}", None, sections, executive=True,
+                         signature_image=pdf_jpeg(photo) if photo else None,
+                         resistance_chart=(points, ages[-1], Decimal(target) if target else None))
+
+
+def strength_page(token, design="", selected="", error="", values=None, saved=False, username=""):
     designs = mix_names()
     with connect(SAMPLES_DB) as db:
         designs = sorted(set(designs) | {row[0] for row in db.execute("SELECT DISTINCT design FROM concrete_strength")},
@@ -1942,6 +2045,9 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
         path = "/concreto/resistencias?" + urlencode({"diseno": design, "testigo": i})
         cells = "".join(result_cell(readings, details, age) for age in ages)
         warning = '<br><small class="strength-alert">Ensayo a 56 días habilitado</small>' if strength_needs_56(readings, details) else ""
+        declines = strength_declines(readings, details)
+        if declines:
+            warning += '<br><small class="strength-alert">Alerta: disminución entre edades</small>'
         rows.append(f'<tr><th scope="row"><a href="{escape(path, quote=True)}">{escape(specimen)}</a>{warning}</th>'
                     f'<td>{escape(remision or "—")}</td><td>{escape(day)}</td>{cells}</tr>')
     mean = "".join(f'<td>{escape(value or "—")}<br><small>n={count}</small></td>' for value, count in averages)
@@ -1960,6 +2066,13 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
         for title, points, last_age in charts if points
     )
     export = "/concreto/resistencias/csv?" + urlencode({"diseno": design})
+    report_url = "/concreto/resistencias/pdf?" + urlencode({"diseno": design})
+    report_links = ""
+    if records and can_build_concrete_report(username):
+        report_links = f'<a href="{escape(report_url, quote=True)}">Descargar PDF por diseño</a>'
+        if editing:
+            individual_url = report_url + "&testigo=" + str(editing[0])
+            report_links += f'<a href="{escape(individual_url, quote=True)}">Descargar PDF del testigo</a>'
     new_url = "/concreto/resistencias?" + urlencode({"diseno": design})
     new_link = f'<a class="back" href="{escape(new_url, quote=True)}">Registrar otro testigo</a>' if editing else ""
     empty = f'<tr><td colspan="{len(ages)+3}">Aún no hay resultados para este diseño.</td></tr>'
@@ -1968,7 +2081,7 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
 <section class="module">
 <h2>Seguimiento de resistencias por diseño</h2>{notice}
 <form method="get" class="report-actions"><label>Diseño de mezcla{options}</label><button>Consultar</button>
-<a href="{escape(export, quote=True)}">Descargar CSV para Excel</a></form>
+<a href="{escape(export, quote=True)}">Descargar CSV para Excel</a>{report_links}</form>
 <div class="table-wrap"><table><thead><tr><th>Testigo o serie</th><th>Remisión</th><th>Moldeo</th>{headings}</tr></thead>
 <tbody>{''.join(rows) or empty}</tbody>
 <tfoot><tr><th colspan="3">Promedio registrado (MPa)</th>{mean}</tr></tfoot></table></div>
@@ -3549,11 +3662,14 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None):
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
-    company_logo = bool(inspection_signature) or (fundida and not executive)
+    resistance_report = resistance_chart is not None
+    company_logo = bool(inspection_signature) or (fundida and not executive) or resistance_report
+    report_title = ("Informe de resistencias" if resistance_report else "Informe ejecutivo de obra" if executive else
+                    "Informe diario de fundida" if fundida else INSPECTION_TITLE)
     border = "0.79 0.58 0.37"
     heading = "1 0.89 0.74"
     alternate = "1 0.97 0.92"
@@ -3564,12 +3680,12 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def start_page():
         nonlocal commands, y
-        if pages and fundida and not executive:
+        if pages and fundida and (not executive or resistance_report):
             commands = [
                 b"1 1 1 rg 0 0 595 842 re f",
                 b"1 0.94 0.84 rg 0 798 595 44 re f",
                 b"0.95 0.49 0.04 rg 0 838 595 4 re f",
-                pdf_text(40, 821, "Informe diario de fundida", 12, "F2"),
+                pdf_text(40, 821, report_title, 12, "F2"),
                 pdf_text(40, 806, equipment, 8),
                 b"q 96 0 0 29 459 804 cm /CRLogo Do Q",
             ]
@@ -3581,10 +3697,10 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
-            pdf_text(40, 783, "Informe ejecutivo de obra" if executive else "Informe diario de fundida" if fundida else INSPECTION_TITLE, 23, "F2", "0.27 0.13 0.03"),
+            pdf_text(40, 783, report_title, 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
             *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03")] if fundida and not executive else []),
-            pdf_text(359, 810, "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
+            pdf_text(359, 810, "CONCRETO" if resistance_report else "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
             (f"q 120 0 0 {120 * LOCONSTRUIMOS_LOGO_SIZE[1] / LOCONSTRUIMOS_LOGO_SIZE[0]:.2f} 435 761 cm /CRLogo Do Q".encode()
              if company_logo else pdf_logo_command()),
         ]
@@ -3653,6 +3769,49 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             commands.append(pdf_text(f"{x+9:.2f}", y-26, str(amount), 19, "F2", accent))
             commands.append(pdf_text(f"{x+9:.2f}", y-41, label, 8, "F2"))
         y -= 59
+
+    def draw_resistance_chart():
+        nonlocal y
+        points, last_age, target = resistance_chart
+        if not points:
+            commands.append(pdf_text(48, y-14, "Curva de evolución pendiente de resultados.", 10, "F2"))
+            y -= 28
+            return
+        chart_top, base = y - 41, y - 167
+        left, right = 76, 533
+        maximum = max([Decimal(5), target or Decimal(0), *(value for _, value in points)])
+        ceiling = ((int(maximum) + 5) // 5) * 5
+        def x(age):
+            return left + (right - left) * age / last_age
+
+        def point_y(value):
+            return base + (chart_top - base) * float(value / ceiling)
+
+        commands.append(f"{alternate} rg 40 {y-208} 515 208 re f".encode())
+        commands.append(pdf_text(50, y-16, "Curva de evolución de resistencia", 12, "F2"))
+        commands.append(pdf_text(50, y-31, "Resistencia (MPa)", 8))
+        for tick in range(6):
+            value = ceiling * tick // 5
+            plot_y = point_y(Decimal(value))
+            commands.append(f"{border} RG 0.35 w {left} {plot_y:.2f} m {right} {plot_y:.2f} l S".encode())
+            commands.append(pdf_text(48, f"{plot_y-2:.2f}", str(value), 8))
+        for age in (0, *(age for age in STRENGTH_AGES if age <= last_age)):
+            label_y = base - (20 if age == 1 else 11)
+            commands.append(pdf_text(f"{x(age)-3:.2f}", label_y, str(age), 8))
+        if target:
+            plot_y = point_y(target)
+            commands.append(f"0.42 0.36 0.31 RG [3 3] 0 d {left} {plot_y:.2f} m {right} {plot_y:.2f} l S [] 0 d".encode())
+            commands.append(pdf_text(286, y-30, f"Objetivo: {target} MPa", 8, "F2"))
+        x_prev, y_prev = x(0), point_y(Decimal(0))
+        for age, value in points:
+            plot_x, plot_y = x(age), point_y(value)
+            commands.append(f"0.72 0.32 0.03 RG 1.65 w {x_prev:.2f} {y_prev:.2f} m {plot_x:.2f} {plot_y:.2f} l S".encode())
+            commands.append(f"0.72 0.32 0.03 rg {plot_x-2:.2f} {plot_y-2:.2f} 4 4 re f".encode())
+            x_prev, y_prev = plot_x, plot_y
+        commands.append(pdf_text(50, y-197, "El origen 0 es gráfico. Los marcadores corresponden a resultados disponibles.", 8))
+        commands.append(pdf_text(487, y-197, "Edad (días)", 8))
+        commands.append(b"1 w")
+        y -= 221
 
     def split_report_lines(value, width):
         return [line for paragraph in value.splitlines() or [""]
@@ -3789,7 +3948,10 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     start_page()
     header_length = len(commands)
-    if fundida and not executive:
+    if resistance_report:
+        draw_resistance_chart()
+        draw_fundida_sections()
+    elif fundida and not executive:
         draw_overview()
         draw_fundida_sections()
     elif fundida:
@@ -3903,7 +4065,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     page_ids = []
     for page_number, commands in enumerate(pages, 1):
         commands.append(f"{border} RG 40 49 m 555 49 l S".encode())
-        commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
+        commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento de resistencias" if resistance_report else "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
         commands.append(pdf_text(483, 34, f"Página {page_number} / {len(pages)}", 8))
         stream = compress(b"\n".join(commands), level=9)
         refs = [f"/CRLogo {logo_id} 0 R"]
@@ -4803,7 +4965,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 design = save_strength_record(form, username)
             except ValueError as error:
                 content = strength_page(previous_token, form.get("diseno", [""])[0],
-                                        form.get("id", [""])[0], error=str(error), values=form)
+                                        form.get("id", [""])[0], error=str(error), values=form, username=username)
                 self.send_page(400, "Resistencias de concreto", content)
                 return
             self.redirect("/concreto/resistencias?" + urlencode({"diseno": design, "guardado": "1"}))
@@ -5077,9 +5239,27 @@ class AppHandler(BaseHTTPRequestHandler):
                 content = concrete_design_page(token, saved=saved)
             else:
                 content = concrete_design_catalog()
-        elif path in ("/concreto/resistencias", "/concreto/resistencias/csv") and "/concreto" in allowed:
+        elif path in ("/concreto/resistencias", "/concreto/resistencias/csv", "/concreto/resistencias/pdf") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
             design = query.get("diseno", [""])[0]
+            if path.endswith("/pdf"):
+                if not can_build_concrete_report(username):
+                    self.send_error(403)
+                    return
+                selected = query.get("testigo", [""])[0]
+                report = strength_report(design, selected, username)
+                if report is None:
+                    self.send_error(404, "Sin registros de resistencia")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", 'attachment; filename="informe-resistencias.pdf"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(report)))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(report)
+                return
             if path.endswith("/csv"):
                 payload = strength_csv(design)
                 self.send_response(200)
@@ -5092,7 +5272,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     self.wfile.write(payload)
                 return
             title = "Resistencias de concreto"
-            content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"])
+            content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"], username=username)
         elif path == "/concreto/registros/asc-fo-07" and "/concreto" in allowed:
             if not can_build_concrete_report(username):
                 self.send_error(403)
