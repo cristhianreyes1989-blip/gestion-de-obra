@@ -756,6 +756,7 @@ SAMPLE_GROUPS = (
         ("obra", "Obra o proyecto"),
         ("eje_alfabetico", "Eje alfabético"),
         ("eje_numerico", "Eje numérico"),
+        ("columna", "Columna"),
         ("codigo_muestra", "Código de muestra"),
         ("proveedor", "Identificación de la planta en obra"),
         ("vehiculo_descarga", "Vehículo de descarga"),
@@ -812,7 +813,12 @@ AXES_NUMBER = (
     *(f"Eje {start}-{end}" for start in range(1, 99) for end in range(start + 1, 100)),
     "Eje 99-99",
 )
-COMMON_SAMPLE = {"eje_alfabetico", "eje_numerico", "mezcla", "objetivo", "tolerancia"}
+COLUMN_CODES = {
+    letter: tuple(f"{letter}{number}" for number in range(1, 100))
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+}
+SAMPLE_LOCATION_FIELDS = ("eje_alfabetico", "eje_numerico", "columna")
+COMMON_SAMPLE = {*SAMPLE_LOCATION_FIELDS, "mezcla", "objetivo", "tolerancia"}
 
 
 def assignment(username):
@@ -981,7 +987,7 @@ CONCRETE_ELEMENTS = {
 
 
 def element_identification(element, metadata):
-    axes = (metadata.get("eje_alfabetico"), metadata.get("eje_numerico"))
+    axes = (metadata.get(key) for key in SAMPLE_LOCATION_FIELDS)
     return " · ".join(part for part in (element, *axes) if part)
 
 
@@ -1458,7 +1464,12 @@ def save_sample(form, user, identifier=None):
     if sample_hour and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", sample_hour):
         raise ValueError("Selecciona una hora de muestreo válida.")
     metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE})
-    for key, options in (("eje_alfabetico", AXES_ALPHA), ("eje_numerico", AXES_NUMBER), ("mezcla", (*mix_names(), prior.get("mezcla", "")))):
+    for key, options in (
+        ("eje_alfabetico", AXES_ALPHA),
+        ("eje_numerico", AXES_NUMBER),
+        ("columna", COLUMN_CODES.get(metadata["columna"][:1], ())),
+        ("mezcla", (*mix_names(), prior.get("mezcla", ""))),
+    ):
         if metadata[key] and metadata[key] not in options and metadata[key] != prior.get(key):
             raise ValueError("Selecciona una opción válida para " + key.replace("_", " ") + ".")
     if type_key:
@@ -2885,12 +2896,12 @@ def fundida_report(day, issued_by=""):
                       for row, meta in entries)
     field_count = sum(bool(fundida_field_finding(meta)) for _, meta in entries)
     traceability_missing = sum(not row[2] or not meta.get("mezcla") or not
-                               (meta.get("eje_alfabetico") or meta.get("eje_numerico"))
+                               any(meta.get(key) for key in SAMPLE_LOCATION_FIELDS)
                                for row, meta in entries)
     coverage = (inside + outside) * 100 / len(entries)
     summary.append(("Cobertura de la evaluación", "", f"{coverage:.0f} % de las lecturas contaron con objetivo y tolerancia comparables. "
                     f"{photo_count} de {len(entries)} registros tienen evidencia fotográfica consignada. "
-                    f"Registros con remisión, diseño o eje pendiente: {traceability_missing}."))
+                    f"Registros con remisión, diseño o localización pendiente: {traceability_missing}."))
     priorities = []
     for count, label in ((outside, "desviaciones del intervalo"), (field_count, "incidencias de campo"),
                          (missing, "resultados sin criterio comparable")):
@@ -2986,7 +2997,7 @@ def fundida_report(day, issued_by=""):
     follow_up = fundida_follow_up(entries, ratings)
     if traceability_missing:
         identifiers = [f"{row[0]:05d}" for row, meta in entries if not row[2] or not meta.get("mezcla") or not
-                       (meta.get("eje_alfabetico") or meta.get("eje_numerico"))]
+                       any(meta.get(key) for key in SAMPLE_LOCATION_FIELDS)]
         follow_up.append(("Trazabilidad pendiente", "", f"Registros {', '.join(identifiers)}. "
                           "Conciliar remisión, diseño o localización pendiente con la documentación de producción y colocación."))
 
@@ -3065,6 +3076,15 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
             labels = (*labels, selected)
         return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
 
+    selected_column = values.get("columna", [""])[0]
+    column_groups = []
+    for letter, codes in COLUMN_CODES.items():
+        options = "".join(
+            f'<option value="{code}"{" selected" if code == selected_column else ""}>{code}</option>'
+            for code in codes
+        )
+        column_groups.append(f'<optgroup label="Eje {letter}">{options}</optgroup>')
+
     names = mix_names()
     old_mix = values.get("mezcla", [""])[0]
     if identifier is not None and old_mix and old_mix not in names:
@@ -3109,7 +3129,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
         else values.get("elemento", [""])[0].strip()
     )
     identification = element_identification(chosen_name, {
-        key: values.get(key, [""])[0] for key in ("eje_alfabetico", "eje_numerico")
+        key: values.get(key, [""])[0] for key in SAMPLE_LOCATION_FIELDS
     }) if chosen_name else ""
     return f"""
 <a class="back" href="/concreto/registros?fecha={day or concrete_today()}">Volver al historial</a>
@@ -3124,10 +3144,11 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {concrete_element_picker(values)}
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
+<label>Columna<select name="columna"><option value="">Seleccionar columna</option>{"".join(column_groups)}</select></label>
 <label class="wide" id="otro-elemento">Nombre del elemento si elegiste Otro
 <input name="elemento" maxlength="120" value="{attr('elemento')}" placeholder="Ej. ménsula"></label>
 <label class="wide">Identificación del elemento
-<input id="identificacion-elemento" readonly value="{escape(identification, quote=True)}" placeholder="Se completa al seleccionar el elemento y los ejes"></label>
+<input id="identificacion-elemento" readonly value="{escape(identification, quote=True)}" placeholder="Se completa con el elemento y la ubicación seleccionada"></label>
 <label>Tipo de concreto{type_options}</label>
 <label><span id="medicion-etiqueta">{metric} · valor medido ({unit})</span>{measured_select}</label>
 {common_select("mezcla", "Diseño de mezcla", names, "Seleccionar diseño")}
@@ -3184,7 +3205,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     otherInput.disabled = !manual;
     otherInput.required = selected?.value === 'otro';
     const name = manual ? otherInput.value.trim() : selected?.dataset.elementLabel;
-    const axes = [concreteForm.elements.eje_alfabetico.value, concreteForm.elements.eje_numerico.value];
+    const axes = {json.dumps(SAMPLE_LOCATION_FIELDS)}.map(key => concreteForm.elements[key].value);
     identification.value = name ? [name, ...axes].filter(Boolean).join(' · ') : '';
   }}
   concreteForm.addEventListener('input', updateIdentification);
