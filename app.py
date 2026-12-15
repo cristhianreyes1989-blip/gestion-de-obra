@@ -1033,6 +1033,12 @@ def concrete_element_picker(values):
     return '<fieldset class="wide element-picker"><legend>Tipo de elemento</legend><div class="element-grid">' + "".join(cards) + "</div></fieldset>"
 
 
+ACCEPTANCE_TEXT = (
+    "La consistencia del concreto está dentro del rango de tolerancia y cumple los criterios "
+    "de aceptación evaluados según la especificación técnica registrada."
+)
+
+
 def concrete_comparison(reading, metadata):
     try:
         target = measurement_value(metadata.get("objetivo") or "", metadata)
@@ -1116,11 +1122,13 @@ def technical_appearance(metadata):
     return " ".join(filter(None, (flow, appearance)))
 
 
-def guided_concept(metadata):
+def guided_concept(metadata, comparison):
+    if comparison == "Dentro del intervalo":
+        return ACCEPTANCE_TEXT
     return " ".join(filter(None, (
         CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
         metadata.get("concepto_nota", "").strip(),
-        CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), ""),
+        CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), "") if comparison == "Fuera del intervalo" else "",
     )))
 
 
@@ -1184,7 +1192,7 @@ def correction_fields(values):
     )
     evidence = escape(values.get("soporte_correccion", [""])[0])
     return f"""
-<fieldset class="wide sample-form sample-group correction-fields">
+<fieldset class="wide sample-form sample-group correction-fields" hidden disabled>
 <legend>Correcciones realizadas</legend>
 <input type="hidden" name="registro_correcciones" value="si">
 <p class="wide">Marca las acciones ejecutadas y registra su soporte o resultado.</p>
@@ -1209,7 +1217,7 @@ def concept_builder(values):
 <legend>Observaciones del ensayo</legend>
 {field_control_inputs(values)}
 <label>¿Qué viste en la prueba?{observation}</label>
-<label>¿Qué se debe hacer después?{action}</label>
+<label id="follow-up" hidden>¿Qué se debe hacer después?{action}</label>
 <div class="wide concept-preview"><b>Borrador automático</b>
 <p id="concepto-borrador" class="notes">Selecciona lo que observaste y el siguiente paso.</p></div>
 </fieldset>
@@ -1224,6 +1232,8 @@ def concrete_analysis(reading, metadata):
     context = f" para el diseño {design}" if design else ""
     reading_sentence = f"El control de consistencia del concreto fresco{context} registró un valor de {metric.lower()} de {measured_text}."
     result = concrete_comparison(reading, metadata)
+    if result == "Dentro del intervalo":
+        return ACCEPTANCE_TEXT
     if result == "Sin criterio comparable":
         assessment = "La medición queda documentada para trazabilidad. La evaluación frente al diseño requiere un objetivo y una tolerancia comparables."
     else:
@@ -1236,7 +1246,7 @@ def concrete_analysis(reading, metadata):
         assessment = (
             f"La lectura {movement} ({target:.2f} {unit}). "
             f"Frente al intervalo de control de {lower:.2f} a {upper:.2f} {unit}, "
-            f"la lectura {'se encuentra dentro del criterio consignado' if result == 'Dentro del intervalo' else 'presenta una desviación respecto al criterio consignado'}."
+            "la lectura presenta una desviación respecto al criterio consignado."
         )
     shape = metadata.get("forma", "").strip()
     shape_note = f"Se registró una forma {shape.lower().rstrip('.')}." if shape else ""
@@ -1255,7 +1265,7 @@ def concrete_analysis(reading, metadata):
         *field_control_phrases(metadata), shape_note,
         CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
     )))
-    action = CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), follow_up)
+    action = CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), follow_up) if result == "Fuera del intervalo" else ""
     return "\n".join(filter(None, (
         result_detail,
         f"Observación de campo. {observations}" if observations else "",
@@ -1529,7 +1539,12 @@ def save_sample(form, user, identifier=None):
         prior.get("resistencia", "") if identifier is not None and metadata["mezcla"] == prior.get("mezcla", "")
         else mix_resistance(metadata["mezcla"])
     )
+    metadata["unidad_asentamiento"] = unit
+    outside = concrete_comparison(reading, metadata) == "Fuera del intervalo"
     for key, options in (("concepto_observacion", CONCEPT_OBSERVATIONS), ("concepto_accion", CONCEPT_ACTIONS)):
+        if key == "concepto_accion" and not outside:
+            metadata[key] = prior.get(key, "")
+            continue
         selected = field(key, 30, False) if key in form else prior.get(key, "")
         if selected and selected not in options:
             raise ValueError("Selecciona una opción válida para construir el concepto técnico.")
@@ -1541,7 +1556,7 @@ def save_sample(form, user, identifier=None):
     for key in ("referencia", "frente"):
         if key in prior:
             metadata[key] = prior[key]
-    metadata.update(unidad_asentamiento=unit, cargo_registro=prior.get("cargo_registro") or assignment(user), normas=norms)
+    metadata.update(cargo_registro=prior.get("cargo_registro") or assignment(user), normas=norms)
     metadata["tipo_registro"] = "muestra" if choice == "si" else "asentamiento"
 
 
@@ -1589,7 +1604,7 @@ def save_sample(form, user, identifier=None):
     support = prior.get("soporte_correccion", "")
     author = prior.get("correcciones_usuario", "")
     recorded_at = prior.get("correcciones_fecha", "")
-    if form.get("registro_correcciones") == ["si"]:
+    if outside and form.get("registro_correcciones") == ["si"]:
         actions = list(dict.fromkeys(form.get("correcciones_realizadas", [])))
         support = field("soporte_correccion", 1000, False)
         if any(action not in CORRECTION_ACTIONS for action in actions):
@@ -2623,6 +2638,8 @@ def engineering_criterion(reading, metadata):
         pending = " y ".join(missing) or "criterio de control"
         return f"{observed} Resultado sin clasificación. Validar {pending} con la ficha de mezcla y la especificación aplicable."
 
+    if classification == "Dentro del intervalo":
+        return ACCEPTANCE_TEXT
     target = measurement_value(metadata["objetivo"], metadata)
     tolerance = measurement_value(metadata["tolerancia"], metadata)
     low, high = max(Decimal(0), target - tolerance), target + tolerance
@@ -2631,10 +2648,8 @@ def engineering_criterion(reading, metadata):
                f"Intervalo consignado: {low:.2f} a {high:.2f} {unit}. Desviación frente al objetivo: {delta:+.2f} {unit}.")
     if measured < low:
         result = f"Lectura fuera del intervalo: {low - measured:.2f} {unit} por debajo del límite inferior."
-    elif measured > high:
-        result = f"Lectura fuera del intervalo: {measured - high:.2f} {unit} por encima del límite superior."
     else:
-        result = "Lectura dentro del intervalo consignado para el control de consistencia."
+        result = f"Lectura fuera del intervalo: {measured - high:.2f} {unit} por encima del límite superior."
     return f"{observed} {details} {result}"
 
 
@@ -2648,10 +2663,11 @@ def fundida_field_finding(metadata):
 
 
 def fundida_corrective_rows(metadata, classification):
+    if classification != "Fuera del intervalo":
+        return []
     actions = [CORRECTION_ACTIONS[key] for key in metadata.get("correcciones_realizadas", []) if key in CORRECTION_ACTIONS]
     if not actions:
-        return ([("Estado de correcciones", "", "Sin correcciones ejecutadas registradas para esta remisión.")]
-                if classification == "Fuera del intervalo" or fundida_field_finding(metadata) else [])
+        return [("Estado de correcciones", "", "Sin correcciones ejecutadas registradas para esta remisión.")]
     details = " ".join(actions)
     author = metadata.get("correcciones_usuario")
     recorded_at = metadata.get("correcciones_fecha")
@@ -2986,11 +3002,11 @@ def fundida_report(day, issued_by=""):
                 follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                     "de la fuente antes de cerrar la evaluación.")
             else:
-                follow_up_record = ("La lectura es compatible con el intervalo registrado. Su interpretación se limita "
-                                    "al ensayo de consistencia y debe vincularse con los demás controles del bache.")
-            if fundida_field_finding(metadata):
+                follow_up_record = ""
+            if follow_up_record and fundida_field_finding(metadata):
                 follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
-            rows.append(("Interpretación y seguimiento", "", follow_up_record))
+            if follow_up_record:
+                rows.append(("Interpretación y seguimiento", "", follow_up_record))
             rows.extend(fundida_corrective_rows(metadata, classification))
             comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
                               metadata.get("tipo_concreto"), measurement_method(metadata))
@@ -3017,7 +3033,7 @@ def fundida_report(day, issued_by=""):
             notes_and_actions = "\n".join(filter(None, (notes, metadata.get("concepto_nota"), metadata.get("dictamen"))))
             recorded_action = " ".join(filter(None, (CONCEPT_ACTIONS.get(metadata.get("concepto_accion")),
                                                        metadata.get("acciones"))))
-            if recorded_action:
+            if classification == "Fuera del intervalo" and recorded_action:
                 rows.append(("Seguimiento consignado", "", recorded_action))
             if notes_and_actions:
                 rows.append(("Observaciones de campo", "", notes_and_actions))
@@ -3321,8 +3337,21 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const observationPhrases = {json.dumps(CONCEPT_OBSERVATIONS, ensure_ascii=False)};
   const actionPhrases = {json.dumps(CONCEPT_ACTIONS, ensure_ascii=False)};
   const controls = {json.dumps({key: {code: value[1] for code, value in choices.items()} for key, (_, choices) in FIELD_CONTROL.items()}, ensure_ascii=False)};
+  const corrections = form.querySelector('.correction-fields');
+  const nextStep = document.getElementById('follow-up');
   function updateConcept() {{
     const measured = form.elements.asentamiento.value.trim();
+    const values = [measured, form.elements.objetivo.value, form.elements.tolerancia.value];
+    const comparable = values.every(value => value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) >= 0);
+    const [reading, target, tolerance] = values.map(value => Math.round(Number(value) * 10000));
+    const outside = comparable && Math.abs(reading - target) > tolerance;
+    corrections.hidden = corrections.disabled = !outside;
+    nextStep.hidden = form.elements.concepto_accion.disabled = !outside;
+    if (!outside) {{
+      preview.textContent = comparable ? {json.dumps(ACCEPTANCE_TEXT, ensure_ascii=False)}
+        : 'Para evaluar la consistencia se necesitan la medición, el valor especificado y la tolerancia.';
+      return;
+    }}
     const observation = form.elements.concepto_observacion.selectedOptions[0];
     const action = form.elements.concepto_accion.selectedOptions[0];
     preview.textContent = [
@@ -3330,7 +3359,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
       ...Object.entries(controls).map(([key, phrases]) => phrases[form.elements[key].value] || ''),
       observationPhrases[observation?.value] || '',
       actionPhrases[action?.value] || '',
-      'Al guardar, se agregará la comparación si hay objetivo y tolerancia.'
+      'El resultado está fuera del intervalo de tolerancia.'
     ].filter(Boolean).join(' ');
   }}
   form.addEventListener('input', updateConcept);
@@ -4950,7 +4979,7 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
         unit = measurement_settings(metadata)[1]
         detail = f"{element_identification(element, metadata)} · {measurement_label(reading, metadata)} {unit} · {comparison}."
         extras = [f"Remisión {remision}" if remision else "", metadata.get("mezcla", ""),
-                  notes, guided_concept(metadata)]
+                  notes, guided_concept(metadata, comparison)]
         tests = additional_test_results(metadata)
         if tests:
             extras.append(" · ".join(f"{label}: {value}" for label, value in tests))
