@@ -3972,81 +3972,136 @@ LOCONSTRUIMOS_LOGO_BASE64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwM
 LOCONSTRUIMOS_LOGO_SIZE = (214, 65)
 
 
-ELEMENT_DRAWINGS = {
-    "viga": "2 22 66 15 re f 0.65 0.25 0 rg 2 22 66 4 re f",
-    "columna": "25 8 18 50 re f 17 3 34 6 re f 0.65 0.25 0 rg 38 8 5 50 re f",
-    "columna_pantalla": (
-        "7 56 m 16 60 l 26 56 l 26 52 l 58 59 l 65 55 l 65 16 l 26 8 l 17 4 l 7 8 l h f "
-        "1 0.68 0.34 rg 7 56 m 16 60 l 26 56 l 17 52 l h f 26 52 m 58 59 l 65 55 l 26 47 l h f "
-        "0.52 0.21 0.02 rg 17 52 m 26 56 l 26 8 l 17 4 l h f"
-    ),
-    "placa": "3 34 m 40 52 l 68 40 l 32 20 l h f 0.65 0.25 0 rg 3 32 m 32 18 l 68 38 l 68 31 l 32 11 l 3 25 l h f",
-    "zapata": "26 24 18 28 re f 5 11 m 18 25 l 52 25 l 65 11 l h f 0.65 0.25 0 rg 5 4 60 7 re f",
-    "cimentacion": "17 18 15 42 re f 32 28 37 12 re f 2 12 m 9 22 l 40 22 l 47 12 l h f 0.65 0.25 0 rg 2 2 45 10 re f 27 22 5 38 re f 32 28 37 4 re f",
-    "muro": "10 7 m 10 50 l 54 58 l 54 15 l h f 0.65 0.25 0 rg 56 15 m 56 58 l 63 52 l 63 9 l h f",
-    "pilote": "26 15 m 26 54 l 44 54 l 44 15 l 35 3 l h f 0.65 0.25 0 rg 26 54 18 4 re f",
-    "escalera": "5 7 m 5 17 l 19 17 l 19 29 l 33 29 l 33 41 l 47 41 l 47 53 l 66 53 l 24 7 l h f",
-    "otro": "9 13 52 36 re f",
-}
+PLAN_HEIGHT = 173
+PLAN_INK = "0.14 0.22 0.28"
+PLAN_ORANGE = "0.84 0.31 0.025"
+
+
+def plan_axes(indices, limit):
+    """Include intervening axes when they fit. Mark gaps in long spans."""
+    if not indices:
+        return []
+    ordered = sorted(indices)
+    if ordered[-1] - ordered[0] < limit:
+        return list(range(ordered[0], ordered[-1]+1))
+    return ordered
 
 
 def location_panels(meta):
     kind = meta.get("tipo_elemento") or "otro"
-    def endpoints(key):
-        value = meta.get(key, "").removeprefix("Eje ")
-        return list(dict.fromkeys(value.split("-"))) if value else []
-
-    letters = endpoints("eje_alfabetico")
-    numbers = endpoints("eje_numerico")
-    columns = {code.strip() for code in meta.get("columna", "").split(",") if code.strip()}
-    if columns and all(code[0] in letters and code[1:] in numbers for code in columns):
-        return [(kind, letters, numbers, columns)]
+    letters = meta.get("eje_alfabetico", "").removeprefix("Eje ").split("-")
+    numbers = meta.get("eje_numerico", "").removeprefix("Eje ").split("-")
+    rows = {ord(a) for a in letters if a in COLUMN_CODES}
+    cols = {int(n) for n in numbers if n.isascii() and n.isdecimal()}
+    points = {(ord(code[0]), int(code[1:])) for code in map(str.strip, meta.get("columna", "").split(","))
+              if code in COLUMN_ORDER}
+    all_rows = rows | {a for a, n in points}
+    all_cols = cols | {n for a, n in points}
+    if len(all_rows) <= 5 and len(all_cols) <= 15:
+        return [(kind, plan_axes(all_rows, 5), plan_axes(all_cols, 15), rows, cols, points)]
+    # Keep the sector outline intact, then show dense column grids in readable tiles.
     panels = []
-    if letters or numbers or not columns:
-        panels.append((kind, letters, numbers, set()))
-    # Show only tiles containing a selected intersection.
-    letters = sorted({code[0] for code in columns})
-    numbers = sorted({code[1:] for code in columns}, key=int)
-    for i in range(0, len(letters), 5):
-        rows = letters[i:i+5]
-        for j in range(0, len(numbers), 15):
-            cols = numbers[j:j+15]
-            points = {a+n for a in rows for n in cols if a+n in columns}
-            if points:
-                panels.append((kind, rows, cols, points))
+    if rows or cols:
+        panels.append((kind, plan_axes(rows, 5), plan_axes(cols, 15), rows, cols, set()))
+    for i in range(0, len(all_rows), 5):
+        tile_rows = sorted(all_rows)[i:i+5]
+        for j in range(0, len(all_cols), 15):
+            tile_cols = sorted(all_cols)[j:j+15]
+            selected = {(a,n) for a,n in points if a in tile_rows and n in tile_cols}
+            if selected:
+                panels.append((kind, tile_rows, tile_cols, set(), set(), selected))
     return panels
 
 
-def location_drawing(top, kind, letters, numbers, points):
-    label = CONCRETE_ELEMENTS.get(kind, CONCRETE_ELEMENTS["otro"])[0]
-    shape = ELEMENT_DRAWINGS.get(kind, ELEMENT_DRAWINGS["otro"])
-    yield f"q 0.9 0.36 0.04 rg 0.9 0 0 0.9 75 {top-67} cm {shape} Q".encode()
-    yield pdf_text(65, top-80, label, 10, "F2")
-    if not letters and not numbers:
-        yield pdf_text(185, top-47, "Ubicación pendiente de registro")
-        return
-    yield pdf_text(180, top-13, "Ejes y columnas seleccionadas" if points else "Ejes del elemento", 9, "F2")
-    yield pdf_text(458, top-13, "Esquema sin escala", 8)
-    def positions(labels, start, span):
-        if len(labels) == 1:
-            return [start + span // 2]
-        return [start + round(i * span / (len(labels)-1)) for i in range(len(labels))]
+def plan_circle(x, y, r):
+    k = round(r * 0.552285, 3)
+    return (f"{x+r} {y} m {x+r} {y+k} {x+k} {y+r} {x} {y+r} c "
+            f"{x-k} {y+r} {x-r} {y+k} {x-r} {y} c "
+            f"{x-r} {y-k} {x-k} {y-r} {x} {y-r} c "
+            f"{x+k} {y-r} {x+r} {y-k} {x+r} {y} c h")
 
-    xs = positions(numbers, 214, 310)
-    ys = positions(letters, top-36, -46)
-    yield b"q 0.60 0.51 0.43 RG 0.6 w [3 2] 0 d"
-    for number, x in zip(numbers, xs):
-        yield pdf_text(x-2.3*len(number), top-26, number, 8, "F2")
-        yield f"{x} {top-30} m {x} {top-87} l S".encode()
-    for letter, y in zip(letters, ys):
-        yield pdf_text(182, y-3, letter, 9, "F2")
-        yield f"197 {y} m 540 {y} l S".encode()
-    yield b"Q q 0.94 0.35 0.01 rg"
-    for letter, y in zip(letters, ys):
-        for number, x in zip(numbers, xs):
-            if letter + number in points:
-                yield f"{x-3} {y-3} 6 6 re f".encode()
+
+def plan_symbol(kind, x, y):
+    yield f"q {PLAN_ORANGE} RG 0.9 w 1 0.92 0.80 rg".encode()
+    if kind == "pilote":
+        yield (plan_circle(x, y, 7) + f" B {x-5} {y-5} m {x+5} {y+5} l {x-5} {y+5} m {x+5} {y-5} l S").encode()
+    elif kind == "escalera":
+        yield f"{x-13} {y-7} 26 14 re B".encode()
+        for dx in range(-9, 12, 4):
+            yield f"{x+dx} {y-7} m {x+dx} {y+7} l S".encode()
+    else:
+        if kind in ("cimentacion", "zapata"):
+            yield f"{x-10} {y-10} 20 20 re B {x-10} {y-10} m {x+10} {y+10} l {x-10} {y+10} m {x+10} {y-10} l S".encode()
+        if kind == "columna_pantalla":
+            yield f"{x} {y-2} 16 4 re B".encode()
+        yield f"{PLAN_ORANGE} rg {x-4} {y-4} 8 8 re B".encode()
     yield b"Q"
+
+
+def location_drawing(top, height_pt, kind, letters, numbers, rows, cols, points):
+    label = CONCRETE_ELEMENTS.get(kind, CONCRETE_ELEMENTS["otro"])[0]
+    yield pdf_text(51, top-14, f"Vista en planta  /  {label}", 10, "F2", PLAN_INK)
+    yield pdf_text(440, top-14, "Esquema sin escala", 9, "F1", PLAN_INK)
+    if not letters and not numbers:
+        yield pdf_text(51, top-37, "Ubicación pendiente de registro.")
+        return
+
+    def positions(keys, center, step):
+        return {key: round(center + (i-(len(keys)-1)/2)*step) for i,key in enumerate(keys)}
+
+    xs = positions(numbers, 298, min(144, 396/max(1, len(numbers)-1)))
+    ys = positions(letters, top-height_pt//2-9, -min(68, 82/max(1, len(letters)-1)))
+    left, right = min(xs.values(), default=222)-27, max(xs.values(), default=374)+27
+    high, low = max(ys.values(), default=top-61)+23, min(ys.values(), default=top-119)-18
+    line = kind in ("viga", "muro", "cimentacion", "columna_pantalla")
+    caption = "Cruces seleccionados" if points else "Ejes seleccionados"
+    yield b"q"
+    if rows and cols:
+        x, y = xs[min(cols)], ys[max(rows)]
+        width, height = xs[max(cols)]-x, ys[min(rows)]-y
+        if width and height:
+            caption = "Área de fundida" if kind == "placa" else "Sector de referencia"
+            yield f"q 1 0.94 0.85 rg {PLAN_ORANGE} RG 1 w {x} {y} {width} {height} re B".encode()
+            if kind == "placa":
+                yield f"{x} {y} {width} {height} re W n 0.95 0.70 0.45 RG 0.45 w".encode()
+                for offset in range(-height, width, 8):
+                    yield f"{x+offset} {y} m {x+offset+height} {y+height} l S".encode()
+            yield b"Q"
+        elif line and (width or height):
+            caption = "Tramo de fundida"
+            thick = 6 if kind == "viga" else 9
+            yield f"q {PLAN_ORANGE} RG {thick} w {x} {y} m {x+width} {y+height} l S".encode()
+            yield f"1 0.79 0.51 RG {thick-2} w {x} {y} m {x+width} {y+height} l S Q".encode()
+        elif not width and not height and not points:
+            points = {(min(rows), min(cols))}
+            caption = "Ubicación del elemento"
+
+    def bubble(x, y, text, active):
+        color = PLAN_ORANGE if active else PLAN_INK
+        yield f"q 1 g {color} RG 0.9 w {plan_circle(x,y,8)} B Q".encode()
+        yield pdf_text(x-len(text)*2.35, y-3, text, 8, "F2", color)
+
+    for coordinates, selected, vertical in ((xs,cols,True), (ys,rows,False)):
+        previous = None
+        for key, pos in coordinates.items():
+            active = key in selected or any(key == pair[1 if vertical else 0] for pair in points)
+            path = f"{pos} {low} m {pos} {high-8} l" if vertical else f"{left+8} {pos} m {right} {pos} l"
+            yield f"q {PLAN_INK} RG 0.55 w [8 2 1 2] 0 d {path} S Q".encode()
+            yield from bubble(pos if vertical else left, high if vertical else pos,
+                              str(key) if vertical else chr(key), active)
+            if previous is not None and key-previous > 1:
+                mid = (pos+coordinates[previous])//2
+                yield pdf_text(mid-4 if vertical else left-4, high-2 if vertical else mid-2, "...", 8)
+            previous = key
+    for a, n in sorted(points):
+        marker = kind if kind in ("zapata", "pilote", "cimentacion", "columna_pantalla", "escalera") else "columna"
+        yield from plan_symbol(marker, xs[n], ys[a])
+    if kind == "escalera" and len(rows)==len(cols)==2:
+        yield from plan_symbol(kind, (xs[min(cols)]+xs[max(cols)])//2, (ys[min(rows)]+ys[max(rows)])//2)
+    yield b"Q"
+    if points and caption in ("Sector de referencia", "Tramo de fundida", "Área de fundida"):
+        caption += "   /   Cruces seleccionados"
+    yield pdf_text(51, top-height_pt+6, caption, 8, "F2", PLAN_ORANGE)
 
 
 def pdf_logo_command():
@@ -4241,7 +4296,13 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                        for label, _, value in rows]
             row_heights = [row_padding + leading * max(len(label), len(value)) for label, value in wrapped]
             panels = location_panels(diagrams[title]) if diagrams and title in diagrams else []
-            panel_height = 94
+            panel_height = PLAN_HEIGHT
+            if len(panels) == 1:
+                _, letters, numbers, _, _, _ = panels[0]
+                if not letters and not numbers:
+                    panel_height = 46
+                elif len(letters) == 1:
+                    panel_height = 105
             height = block_header + photo_height + sum(row_heights) + panel_height * len(panels)
             opening_rows = sum(min(size, 38) for size in row_heights[:2])
             minimum = block_header + photo_height + opening_rows + (panel_height if panels else 0)
@@ -4283,7 +4344,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     close_block(top)
                     start_page()
                     top = open_block(continued=True)
-                commands.extend(location_drawing(y, *panel))
+                commands.extend(location_drawing(y, panel_height, *panel))
                 y -= panel_height
             if photos:
                 draw_evidence(photos, photo_height, mark, measured, status)
