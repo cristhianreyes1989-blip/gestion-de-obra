@@ -983,6 +983,7 @@ def norm_summary(metadata):
 CONCRETE_ELEMENTS = {
     "viga": ("Viga", "M12 30h50v13H12zm7-3h36v3H19z"),
     "columna": ("Columna", "M26 8h20v43H26zm-7 43h34v5H19z"),
+    "columna_pantalla": ("Columna y pantalla", "M7 10L16 6L26 10V14L58 7L65 11V50L26 58L17 62L7 58Z"),
     "placa": ("Placa o losa", "M6 38l31-20 29 12-33 21zM6 40l27 13 33-21v5L33 58 6 45z"),
     "zapata": ("Zapata", "M27 11h18v21H27zM20 32h32l12 15H8zm-12 17h56v7H8z"),
     "cimentacion": ("Cimentación", "M17 4H32V24H69V36H32V42H40L47 52V62H2V52L9 42H17Z"),
@@ -1000,6 +1001,14 @@ def element_identification(element, metadata):
 
 def element_silhouette(key):
     shape = CONCRETE_ELEMENTS[key][1]
+    if key == "columna_pantalla":
+        return (
+            '<svg class="foundation" viewBox="0 0 72 66" fill="currentColor" role="img" '
+            'aria-label="Columna unida a una pantalla de concreto">'
+            f'<path d="{shape}"/>'
+            '<path fill="#ffad56" d="M7 10L16 6L26 10L17 14ZM26 14L58 7L65 11L26 19Z"/>'
+            '<path fill="#853605" d="M17 14L26 10V58L17 62Z"/></svg>'
+        )
     if key == "cimentacion":
         return (
             '<svg class="foundation" viewBox="0 0 72 66" fill="currentColor" role="img" '
@@ -3487,7 +3496,7 @@ def sample_report(sample_id, issued_by=""):
 <p>{escape(day)} · {escape(hour)} · Remisión {escape(remision)}</p>
 </div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
-{element_silhouette("cimentacion") if metadata.get("tipo_elemento") == "cimentacion" else ""}
+{element_silhouette(metadata["tipo_elemento"]) if metadata.get("tipo_elemento") in ("cimentacion", "columna_pantalla") else ""}
 <div><span>Valor medido</span><p class="reading">{escape(measurement_label(reading, metadata))} {escape(unit)}</p></div>
 <div><span>Valor especificado</span><b>{escape(f"{specified} {unit}" if specified else "Sin consignar")}</b></div>
 </div>
@@ -3744,6 +3753,11 @@ LOCONSTRUIMOS_LOGO_SIZE = (214, 65)
 ELEMENT_DRAWINGS = {
     "viga": "2 22 66 15 re f 0.65 0.25 0 rg 2 22 66 4 re f",
     "columna": "25 8 18 50 re f 17 3 34 6 re f 0.65 0.25 0 rg 38 8 5 50 re f",
+    "columna_pantalla": (
+        "7 56 m 16 60 l 26 56 l 26 52 l 58 59 l 65 55 l 65 16 l 26 8 l 17 4 l 7 8 l h f "
+        "1 0.68 0.34 rg 7 56 m 16 60 l 26 56 l 17 52 l h f 26 52 m 58 59 l 65 55 l 26 47 l h f "
+        "0.52 0.21 0.02 rg 17 52 m 26 56 l 26 8 l 17 4 l h f"
+    ),
     "placa": "3 34 m 40 52 l 68 40 l 32 20 l h f 0.65 0.25 0 rg 3 32 m 32 18 l 68 38 l 68 31 l 32 11 l 3 25 l h f",
     "zapata": "26 24 18 28 re f 5 11 m 18 25 l 52 25 l 65 11 l h f 0.65 0.25 0 rg 5 4 60 7 re f",
     "cimentacion": "17 18 15 42 re f 32 28 37 12 re f 2 12 m 9 22 l 40 22 l 47 12 l h f 0.65 0.25 0 rg 2 2 45 10 re f 27 22 5 38 re f 32 28 37 4 re f",
