@@ -442,6 +442,10 @@ summary { cursor:pointer; font-weight:650; }
 .element-picker legend { font-weight:750; padding:0 .35rem; }
 .element-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(7.65rem,1fr)); gap:.56rem; }
 .sample-form .element-card { position:relative; display:grid; justify-items:center; align-content:center; gap:.15rem; padding:.65rem .3rem; background:#fff2e3; border:1px solid #edc9a8; color:#542900; border-radius:.65rem; cursor:pointer; text-align:center; }
+.column-picker { min-width:0; border:1px solid #f2caa8; border-radius:12px; padding:.8rem; }
+.column-picker > div { display:flex; flex-wrap:wrap; gap:.5rem; }
+.column-picker select { flex:1 1 12rem; min-width:0; }
+#selected-columns button { background:#fff1e3; color:#8b3900; margin-top:.45rem; padding:.6rem .8rem; box-shadow:none; }
 .element-card svg { width:3.75rem; height:3.3rem; }
 .sample-form .element-card input { position:absolute; top:.32rem; left:.38rem; width:1rem; height:1rem; accent-color:#763400; }
 .element-card:has(:checked) { border:2px solid #763400; background:#ffe6cb; }
@@ -758,7 +762,6 @@ SAMPLE_GROUPS = (
         ("obra", "Obra o proyecto"),
         ("eje_alfabetico", "Eje alfabético"),
         ("eje_numerico", "Eje numérico"),
-        ("columna", "Columna"),
         ("codigo_muestra", "Código de muestra"),
         ("proveedor", "Identificación de la planta en obra"),
         ("vehiculo_descarga", "Vehículo de descarga"),
@@ -805,7 +808,7 @@ NORMS = {
     "NTC 3357": "Determinación de la temperatura del concreto fresco.",
     "NTC 1032": "Contenido de aire del concreto fresco por el método de presión.",
 }
-AXES_ALPHA = tuple(
+AXES_ALPHA = tuple(f"Eje {letter}" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ") + tuple(
     f"Eje {chr(start)}-{chr(end)}"
     for start in range(ord("A"), ord("Z"))
     for end in range(start + 1, ord("Z") + 1)
@@ -819,6 +822,7 @@ COLUMN_CODES = {
     letter: tuple(f"{letter}{number}" for number in range(1, 100))
     for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 }
+COLUMN_ORDER = {code: (letter, int(code[1:])) for letter, codes in COLUMN_CODES.items() for code in codes}
 SAMPLE_LOCATION_FIELDS = ("eje_alfabetico", "eje_numerico", "columna")
 COMMON_SAMPLE = {*SAMPLE_LOCATION_FIELDS, "mezcla", "objetivo", "tolerancia"}
 
@@ -1479,11 +1483,14 @@ def save_sample(form, user, identifier=None):
     sample_hour = metadata.get("hora_muestreo")
     if sample_hour and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", sample_hour):
         raise ValueError("Selecciona una hora de muestreo válida.")
-    metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE})
+    metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key != "columna"})
+    codes = {code.strip() for code in form.get("columna", [""])[0].split(",") if code.strip()}
+    if not codes.issubset(COLUMN_ORDER):
+        raise ValueError("Selecciona columnas válidas de la lista.")
+    metadata["columna"] = ", ".join(sorted(codes, key=COLUMN_ORDER.get))
     for key, options in (
         ("eje_alfabetico", AXES_ALPHA),
         ("eje_numerico", AXES_NUMBER),
-        ("columna", COLUMN_CODES.get(metadata["columna"][:1], ())),
         ("mezcla", (*mix_names(), prior.get("mezcla", ""))),
     ):
         if metadata[key] and metadata[key] not in options and metadata[key] != prior.get(key):
@@ -2939,9 +2946,12 @@ def fundida_report(day, issued_by=""):
     cards = {}
     card_statuses = {}
     previous = {}
+    diagrams = {}
     for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
         location = " · ".join(filter(None, (project, element, area)))
-        sections.append((f"Sector {sector:02d} · Elemento y eje", [
+        sector_title = f"Sector {sector:02d} · Elemento y ejes"
+        diagrams[sector_title] = group[0][1]
+        sections.append((sector_title, [
             ("Identificación de la fundida", "", location),
             *sector_control_rows(group),
         ]))
@@ -3032,7 +3042,7 @@ def fundida_report(day, issued_by=""):
     photo = admin_report_signature(issued_by)
     signature = pdf_jpeg(photo) if photo else None
     return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None,
-                         sections, cards=cards, signature_image=signature, card_statuses=card_statuses,
+                         sections, cards=cards, signature_image=signature, card_statuses=card_statuses, diagrams=diagrams,
                          overview=(("Mediciones", len(entries)), ("Dentro del intervalo", inside),
                                    ("Fuera del intervalo", outside), ("Sin criterio", missing)))
 
@@ -3095,11 +3105,10 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
             labels = (*labels, selected)
         return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
 
-    selected_column = values.get("columna", [""])[0]
     column_groups = []
     for letter, codes in COLUMN_CODES.items():
         options = "".join(
-            f'<option value="{code}"{" selected" if code == selected_column else ""}>{code}</option>'
+            f'<option value="{code}">{code}</option>'
             for code in codes
         )
         column_groups.append(f'<optgroup label="Eje {letter}">{options}</optgroup>')
@@ -3163,7 +3172,11 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {concrete_element_picker(values)}
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
-<label>Columna<select name="columna"><option value="">Seleccionar columna</option>{"".join(column_groups)}</select></label>
+<fieldset class="wide column-picker"><legend>Columnas</legend>
+<input type="hidden" name="columna" value="{attr('columna')}">
+<div><select id="column-code" aria-label="Seleccionar columna"><option value="">Seleccionar columna</option>{"".join(column_groups)}</select>
+<button type="button" id="add-column">+ Agregar columna</button></div>
+<div id="selected-columns" aria-live="polite"></div></fieldset>
 <label class="wide" id="otro-elemento">Nombre del elemento si elegiste Otro
 <input name="elemento" maxlength="120" value="{attr('elemento')}" placeholder="Ej. ménsula"></label>
 <label class="wide">Identificación del elemento
@@ -3217,7 +3230,39 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const concreteForm = identification.closest('form');
   const other = document.getElementById('otro-elemento');
   const otherInput = concreteForm.elements.elemento;
+  const columnSelect = document.getElementById('column-code');
+  const columnList = document.getElementById('selected-columns');
+  const columnField = concreteForm.elements.columna;
+  const codes = new Set(columnField.value.split(',').map(code => code.trim()).filter(Boolean));
+  const addColumn = document.getElementById('add-column');
+  function renderColumns() {{
+    columnList.replaceChildren();
+    for (const code of codes) {{
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.textContent = code + ' ×';
+      chip.setAttribute('aria-label', 'Quitar columna ' + code);
+      chip.onclick = () => {{
+        codes.delete(code);
+        renderColumns();
+      }};
+      columnList.append(chip);
+    }}
+    updateIdentification();
+  }}
+  addColumn.onclick = () => {{
+    if (!columnSelect.value) return;
+    codes.add(columnSelect.value);
+    columnSelect.value = '';
+    renderColumns();
+    columnSelect.focus();
+  }};
   function updateIdentification() {{
+    const pending = columnSelect.value;
+    addColumn.disabled = !pending || codes.has(pending);
+    const selectedCodes = new Set(codes);
+    if (pending) selectedCodes.add(pending);
+    columnField.value = [...selectedCodes].sort((a,b) => a.localeCompare(b, 'es', {{numeric:true}})).join(', ');
     const selected = concreteForm.querySelector('[name="tipo_elemento"]:checked');
     const manual = selected?.value === 'otro' || (!selected && otherInput.value.trim() !== '');
     other.hidden = !manual;
@@ -3229,7 +3274,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   }}
   concreteForm.addEventListener('input', updateIdentification);
   concreteForm.addEventListener('change', updateIdentification);
-  updateIdentification();
+  renderColumns();
   const config = {measurement_config.replace("<", "\u003c")};
   const type = concreteForm.elements.tipo_concreto;
   let activeMethod = config.initialMethod;
@@ -3696,6 +3741,78 @@ LOCONSTRUIMOS_LOGO_BASE64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwM
 LOCONSTRUIMOS_LOGO_SIZE = (214, 65)
 
 
+ELEMENT_DRAWINGS = {
+    "viga": "2 22 66 15 re f 0.65 0.25 0 rg 2 22 66 4 re f",
+    "columna": "25 8 18 50 re f 17 3 34 6 re f 0.65 0.25 0 rg 38 8 5 50 re f",
+    "placa": "3 34 m 40 52 l 68 40 l 32 20 l h f 0.65 0.25 0 rg 3 32 m 32 18 l 68 38 l 68 31 l 32 11 l 3 25 l h f",
+    "zapata": "26 24 18 28 re f 5 11 m 18 25 l 52 25 l 65 11 l h f 0.65 0.25 0 rg 5 4 60 7 re f",
+    "cimentacion": "17 18 15 42 re f 32 28 37 12 re f 2 12 m 9 22 l 40 22 l 47 12 l h f 0.65 0.25 0 rg 2 2 45 10 re f 27 22 5 38 re f 32 28 37 4 re f",
+    "muro": "10 7 m 10 50 l 54 58 l 54 15 l h f 0.65 0.25 0 rg 56 15 m 56 58 l 63 52 l 63 9 l h f",
+    "pilote": "26 15 m 26 54 l 44 54 l 44 15 l 35 3 l h f 0.65 0.25 0 rg 26 54 18 4 re f",
+    "escalera": "5 7 m 5 17 l 19 17 l 19 29 l 33 29 l 33 41 l 47 41 l 47 53 l 66 53 l 24 7 l h f",
+    "otro": "9 13 52 36 re f",
+}
+
+
+def location_panels(meta):
+    kind = meta.get("tipo_elemento") or "otro"
+    def endpoints(key):
+        value = meta.get(key, "").removeprefix("Eje ")
+        return list(dict.fromkeys(value.split("-"))) if value else []
+
+    letters = endpoints("eje_alfabetico")
+    numbers = endpoints("eje_numerico")
+    columns = {code.strip() for code in meta.get("columna", "").split(",") if code.strip()}
+    if columns and all(code[0] in letters and code[1:] in numbers for code in columns):
+        return [(kind, letters, numbers, columns)]
+    panels = []
+    if letters or numbers or not columns:
+        panels.append((kind, letters, numbers, set()))
+    # Show only tiles containing a selected intersection.
+    letters = sorted({code[0] for code in columns})
+    numbers = sorted({code[1:] for code in columns}, key=int)
+    for i in range(0, len(letters), 5):
+        rows = letters[i:i+5]
+        for j in range(0, len(numbers), 15):
+            cols = numbers[j:j+15]
+            points = {a+n for a in rows for n in cols if a+n in columns}
+            if points:
+                panels.append((kind, rows, cols, points))
+    return panels
+
+
+def location_drawing(top, kind, letters, numbers, points):
+    label = CONCRETE_ELEMENTS.get(kind, CONCRETE_ELEMENTS["otro"])[0]
+    shape = ELEMENT_DRAWINGS.get(kind, ELEMENT_DRAWINGS["otro"])
+    yield f"q 0.9 0.36 0.04 rg 0.9 0 0 0.9 75 {top-67} cm {shape} Q".encode()
+    yield pdf_text(65, top-80, label, 10, "F2")
+    if not letters and not numbers:
+        yield pdf_text(185, top-47, "Ubicación pendiente de registro")
+        return
+    yield pdf_text(180, top-13, "Ejes y columnas seleccionadas" if points else "Ejes del elemento", 9, "F2")
+    yield pdf_text(458, top-13, "Esquema sin escala", 8)
+    def positions(labels, start, span):
+        if len(labels) == 1:
+            return [start + span // 2]
+        return [start + round(i * span / (len(labels)-1)) for i in range(len(labels))]
+
+    xs = positions(numbers, 214, 310)
+    ys = positions(letters, top-36, -46)
+    yield b"q 0.60 0.51 0.43 RG 0.6 w [3 2] 0 d"
+    for number, x in zip(numbers, xs):
+        yield pdf_text(x-2.3*len(number), top-26, number, 8, "F2")
+        yield f"{x} {top-30} m {x} {top-87} l S".encode()
+    for letter, y in zip(letters, ys):
+        yield pdf_text(182, y-3, letter, 9, "F2")
+        yield f"197 {y} m 540 {y} l S".encode()
+    yield b"Q q 0.94 0.35 0.01 rg"
+    for letter, y in zip(letters, ys):
+        for number, x in zip(numbers, xs):
+            if letter + number in points:
+                yield f"{x-3} {y-3} 6 6 re f".encode()
+    yield b"Q"
+
+
 def pdf_logo_command():
     width, height = CR_LOGO_SIZE
     scale = min(82 / width, 84 / height)
@@ -3703,7 +3820,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None):
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
@@ -3871,16 +3988,18 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
                        for label, _, value in rows]
             row_heights = [row_padding + leading * max(len(label), len(value)) for label, value in wrapped]
-            height = block_header + photo_height + sum(row_heights)
+            panels = location_panels(diagrams[title]) if diagrams and title in diagrams else []
+            panel_height = 94
+            height = block_header + photo_height + sum(row_heights) + panel_height * len(panels)
             opening_rows = sum(min(size, 38) for size in row_heights[:2])
-            minimum = block_header + photo_height + opening_rows
+            minimum = block_header + photo_height + opening_rows + (panel_height if panels else 0)
             next_is_sample = index + 1 < len(sections) and sections[index + 1][0] in cards
             if title not in cards and next_is_sample and height <= 160:
                 # Reserve the sector description and the beginning of its first sample together.
                 next_title = sections[index + 1][0]
                 minimum = height + 5 + title_height + 15 + evidence_height(cards[next_title]) + 38
             available = y - bottom
-            keep_whole = height <= page_top - bottom and available < 145
+            keep_whole = height <= page_top - bottom and (panels or available < 145)
             if index and available < (max(minimum, height) if keep_whole else minimum):
                 start_page()
 
@@ -3901,6 +4020,13 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 commands.append(f"{border} RG 0.55 w 40 {y} 515 {top-y} re S 1 w".encode())
 
             top = open_block()
+            for panel in panels:
+                if y - bottom < panel_height:
+                    close_block(top)
+                    start_page()
+                    top = open_block(continued=True)
+                commands.extend(location_drawing(y, *panel))
+                y -= panel_height
             if photos:
                 draw_evidence(photos, photo_height)
             for position, (label, value) in enumerate(wrapped):
