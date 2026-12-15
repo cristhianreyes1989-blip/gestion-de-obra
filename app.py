@@ -20,6 +20,7 @@ from sqlite3 import IntegrityError, Row, connect
 from threading import Lock
 from time import monotonic
 from textwrap import wrap
+from gzip import compress as gzip_compress
 from zlib import compress
 
 ROLES = {"administrativo": "Administrativo", "operativo": "Operativo"}
@@ -250,7 +251,7 @@ dd { margin:.25rem 0 0; overflow-wrap:anywhere; }
 #mark-editor .measure-photo { touch-action:none; cursor:crosshair; user-select:none; }
 #mark-editor img { pointer-events:none; }
 #mark-editor p { margin:.45rem 0; }
-#informe.sample-report .measure-photo img { width:auto; height:auto; max-height:29mm; }
+#informe.sample-report .measure-photo img { width:auto; height:auto; max-height:var(--photo-height, 16rem); }
 #informe.sample-report .measure-photo b { font-size:9pt; }
 #informe.sample-report .sample-report-photos:has(figure:only-child) { grid-template-columns:1fr; }
 td.measured-value { white-space:nowrap; font-size:1.1em; }
@@ -645,9 +646,16 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 .concrete-screen td.is-low,.strength-alert { background:#fde9e7; color:#9a2721; font-weight:750; }
 #strength-form td input { min-width:5rem; }
 .concrete-hub .card-copy strong { overflow-wrap:anywhere; }
-.concrete-hub .card-art { background:linear-gradient(145deg,#ffe5c7,#fff9f1); }
-.concrete-card-mark { display:grid; place-items:center; width:4.8rem; height:4.8rem; border:1px solid #edc9a8;
-  border-radius:1rem; color:#9a3e00; background:#fff; font:700 2.8rem/1 system-ui,sans-serif; }
+.concrete-hub .card-art { background:linear-gradient(135deg,#fff0d9,#fff8ee); }
+.concrete-hub .service-art { width:100%; height:100%; max-width:17rem; min-height:0; }
+.concrete-hub .card-action::after { content:"→"; float:right; }
+@media (prefers-reduced-motion:no-preference) {
+  .concrete-hub .interactive-card, .concrete-hub .service-art, .concrete-hub .service-detail,
+  .concrete-hub .card-action::after { transition:transform .14s ease-out; }
+  .concrete-hub a:is(:hover,:focus-visible) .service-detail { transform:translateY(-3px); }
+  .concrete-hub a:is(:hover,:focus-visible) .card-action::after { transform:translateX(4px); }
+  .concrete-hub a:active .service-art { transform:scale(.96); }
+}
 .strength-chart { display:block; width:min(100%, 720px); height:auto; }
 #informe.sample-report { max-width:54rem; margin-inline:auto; }
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
@@ -658,8 +666,9 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 #informe.sample-report dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.3rem .6rem; margin:.45rem 0; }
 #informe.sample-report dl > div { min-width:0; overflow-wrap:anywhere; padding:.2rem 0; border-bottom:1px solid var(--report-line); }
 #informe.sample-report .sample-report-concept { border-top:1px solid var(--report-line); padding-top:.35rem; overflow-wrap:anywhere; }
-.sample-report-photos { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.45rem; text-align:center; margin-top:.4rem; }
-.sample-report-photos img { display:block; width:100%; height:7rem; object-fit:contain; background:#fff6ec; }
+.sample-report-photos { --photo-height:16rem; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr)); gap:.45rem; text-align:center; margin-top:.4rem; }
+.sample-report-photos figure { min-width:0; }
+.sample-report-photos img { display:block; width:100%; height:var(--photo-height); object-fit:contain; background:#fff6ec; }
 .sample-report-photos figcaption { font-size:.8em; }
 .sample-report-signature { width:max-content; max-width:100%; margin:.45rem 0 0; font-size:.88em; break-inside:avoid; }
 .sample-report-signature .report-signature-image { display:block; width:6.4rem; height:1.7rem; object-fit:contain; mix-blend-mode:multiply; }
@@ -674,11 +683,11 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 }
 #informe.sample-report.measure-print { padding:2.5mm; font:9pt/1.2 system-ui,sans-serif; }
 #informe.sample-report.measure-print .report-heading { padding:2mm 3mm; }
-#informe.sample-report.measure-print .sample-report-photos img { height:29mm; }
+#informe.sample-report.measure-print .sample-report-photos { --photo-height:42mm; grid-template-columns:none; grid-auto-flow:column; grid-auto-columns:1fr; }
 @media print {
   #informe.sample-report { padding:2.5mm; font:9pt/1.2 system-ui,sans-serif; }
   #informe.sample-report .report-heading { padding:2mm 3mm; }
-  #informe.sample-report .sample-report-photos img { height:29mm; }
+  #informe.sample-report .sample-report-photos { --photo-height:42mm; grid-template-columns:none; grid-auto-flow:column; grid-auto-columns:1fr; }
 }
 @media print {
   #informe.sample-report { break-inside:avoid; }
@@ -772,7 +781,7 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 
 SAMPLES_DB = DATA_DIR / "asentamientos.sqlite3"
 PHOTO_PREFIX = "data:image/jpeg;base64,"
-PHOTO_LIMITS = {"foto": 12 * 1024, "foto_aire": 16 * 1024, "foto_temperatura": 16 * 1024}
+PHOTO_LIMITS = {"foto": 10 * 1024, "foto_aire": 8 * 1024, "foto_temperatura": 8 * 1024}
 
 
 SAMPLE_GROUPS = (
@@ -1853,9 +1862,8 @@ PHOTO_SCRIPT = """
       if (!width || !height) throw new Error('Imagen sin dimensiones');
       const canvas = document.createElement('canvas');
       const context = canvas.getContext('2d', {alpha: false});
-      const maxSide = limit > 12288 ? 760 : 650;
-      for (const [side, quality] of [[maxSide, .57], [580, .49], [490, .43], [410, .37],
-                                     [340, .33], [275, .30], [220, .27], [160, .25]]) {
+      let side = Math.min(720, Math.max(width, height));
+      for (const quality of [.53, .44, .38, .34, .30, .27, .24]) {
         const scale = Math.min(1, side / Math.max(width, height));
         canvas.width = Math.max(1, Math.round(width * scale));
         canvas.height = Math.max(1, Math.round(height * scale));
@@ -1863,7 +1871,11 @@ PHOTO_SCRIPT = """
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.drawImage(source, 0, 0, canvas.width, canvas.height);
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
-        if (!blob || blob.type !== 'image/jpeg' || blob.size > limit) continue;
+        if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
+        if (blob.size > limit) {
+          side = Math.max(128, Math.floor(side * Math.min(.91, Math.sqrt(limit / blob.size) * 1.1)));
+          continue;
+        }
         const data = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result);
@@ -2681,22 +2693,86 @@ def asc_samples_workbook(day):
     return output.getvalue()
 
 
+CONCRETE_ART = {
+    "registros": """
+    <path fill="#53616d" d="M22 106l101-27 118 26-103 31-116-24z"/>
+    <path fill="#a8b3bb" d="M22 106l101-29 118 28-103 27z"/>
+    <path fill="#dfe5e7" d="M35 105l88-24 104 24-89 23z"/>
+    <g stroke="#713316" stroke-width="2" stroke-linejoin="round">
+      <path fill="#e86a17" d="M68 29h36l20 77q-36 15-76 0z"/>
+      <path fill="#ff9938" stroke="none" d="M70 30h14l-6 81-24-5z"/>
+      <path fill="#ac440b" stroke="none" d="M96 33l7-2 19 74-17 5z"/>
+      <ellipse cx="86" cy="29" rx="19" ry="6" fill="#ffb461"/>
+      <ellipse cx="86" cy="29" rx="14" ry="3.5" fill="#56301d" stroke="none"/>
+      <path fill="none" stroke-width="4" d="M60 62H49v16h7m57-16h10v16h-6"/>
+      <path d="M46 103l-11 3 11 5 10-3m65-5 12 3-8 6-8-3" fill="#f68825"/>
+    </g>
+    <path fill="#77828a" d="M139 103l10-21 9-6 7-10 13-4 14 5 7 13 9 5 8 19q-36 14-77-1"/>
+    <path fill="#b3bdc1" d="M139 103l10-21 9-6 7-10 13-4 14 5-17 8-11 22z"/>
+    <path stroke="#505b62" stroke-width="4" stroke-linecap="round" d="M174 87h1m12-10h1m-26 18h1m32 1h1"/>
+    <g class="service-detail">
+      <path stroke="#394b56" stroke-width="5" stroke-linecap="round" d="M53 24h168"/>
+      <path fill="#ffc354" stroke="#774415" d="M204 27h13v77h-13z"/>
+      <path stroke="#55341a" stroke-width="2" d="M204 35h7m-7 8h4m-4 8h7m-7 8h4m-4 8h7m-7 8h4m-4 8h7m-7 8h4"/>
+      <path stroke="#cb4710" stroke-width="2" d="M179 29v30m-4-25 4-5 4 5m0 20-4 5-4-5" fill="none"/>
+    </g>""",
+    "disenos": """
+    <g transform="rotate(-8 108 72)">
+      <rect x="53" y="15" width="108" height="119" rx="9" fill="#374753"/>
+      <rect x="60" y="23" width="94" height="103" rx="4" fill="white"/>
+      <rect x="86" y="10" width="42" height="19" rx="5" fill="#ff8526"/>
+      <circle cx="107" cy="17" r="3" fill="#fff3df"/>
+      <circle cx="91" cy="56" r="15" stroke="#ffae56" stroke-width="9" fill="none"/>
+      <path d="M91 41a15 15 0 0 1 13 22" stroke="#d9550c" stroke-width="9" fill="none"/>
+      <path d="M118 45h23m-23 10h17m-17 10h20M73 87h66m-66 12h66m-66 12h47" stroke="#a2afb7" stroke-width="4" stroke-linecap="round"/>
+    </g>
+    <g class="service-detail">
+      <path d="M173 22v26l-36 60q-8 16 9 16h74q16 0 8-16l-35-60V22" fill="#fff" stroke="#354957" stroke-width="4"/>
+      <rect x="166" y="15" width="34" height="10" rx="4" fill="#536979"/>
+      <path d="M145 110l17-29q10-7 22-2t19-1l19 32q3 7-5 7h-67q-9 0-5-7" fill="#ff8322"/>
+      <path d="M192 58h7m-7 11h13m-13 12h19m-19 12h12" stroke="#374753" stroke-width="3"/>
+      <g fill="#ffdda3"><circle cx="169" cy="100" r="6"/><circle cx="180" cy="89" r="3"/><circle cx="187" cy="108" r="4"/></g>
+    </g>""",
+    "resistencias": """
+    <path d="M46 19v87h179M46 43h179M46 72h179M90 19v87m45-87v87m45-87v87m45-87v87" stroke="#ebc99e" fill="none"/>
+    <g class="service-detail" fill="white" stroke="#e2620b" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M48 90l42-30 45-24 45-10 45-6m-11-7 11 7-8 11" fill="none"/>
+      <circle cx="90" cy="60" r="5"/><circle cx="135" cy="36" r="5"/><circle cx="180" cy="26" r="5"/>
+    </g>
+    """ + "".join(f"""
+    <g transform="translate({x} {y})">
+      <path d="M-23 0v{h}a23 8 0 0 0 46 0V0" fill="#647582"/>
+      <path d="M-21 0v{h}q2 5 22 7V0" fill="#9fadb5"/>
+      <ellipse rx="23" ry="8" fill="#d9e0e4" stroke="#586874" stroke-width="1.5"/>
+      <path d="M-23 15q23 15 46 0v9q-23 15-46 0z" fill="#ff8422"/>
+      <path d="M-13 0l6-2m8 4h5m5-4h3" stroke="#8d9ba5" stroke-width="2"/>
+    </g>""" for x, y, h in ((83,91,31),(187,57,65),(135,73,52))),
+}
+
+
+def concrete_art(service):
+    return f"""<svg class="service-art" aria-hidden="true" viewBox="0 0 264 148">
+    <circle cx="132" cy="74" r="66" fill="#ffdfb5"/>
+    <ellipse cx="132" cy="129" rx="105" ry="9" fill="#a9460e" opacity=".13"/>
+    {CONCRETE_ART[service]}</svg>"""
+
+
 def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
-         "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "▤", "Abrir registros"),
+         "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "registros", "Abrir registros"),
         ("/concreto/disenos", "Diseños",
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
-          else "Consulta los nombres de los diseños de mezcla disponibles."), "▧", "Abrir diseños"),
+          else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
         ("/concreto/resistencias", "Resistencias",
-         "Registra resultados de cilindros y consulta las curvas por testigo y diseño.", "▥", "Abrir resistencias"),
+         "Registra resultados de cilindros y consulta las curvas por testigo y diseño.", "resistencias", "Abrir resistencias"),
     )
     cards = "".join(
         f'<a class="card interactive-card" href="{route}">'
-        f'<span class="card-art" aria-hidden="true"><span class="concrete-card-mark">{symbol}</span></span>'
+        f'<span class="card-art" aria-hidden="true">{concrete_art(service)}</span>'
         f'<span class="card-copy"><strong>{title}</strong><span>{description}</span></span>'
         f'<span class="card-action">{action}</span></a>'
-        for route, title, description, symbol, action in destinations
+        for route, title, description, service, action in destinations
     )
     return f'<nav class="dashboard-grid concrete-hub" aria-label="Secciones de Concreto">{cards}</nav>'
 
@@ -4191,12 +4267,20 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
     def draw_evidence(photos, height, mark, measured, status):
         nonlocal y
-        column_width = 515 / len(photos)
         commands.append(f"{alternate} rg 40 {y-height} 515 {height} re f".encode())
         for index, (label, photo) in enumerate(photos):
-            x = 40 + index * column_width
-            commands.append(pdf_text(x + 9, y - 14, label, 9, "F2"))
-            left, bottom, w, h = add_page_image(photo, x + 8, y - height + 7, column_width - 16, height - 27)
+            column_width = 515 / len(photos)
+            x, top, cell_height = 40 + index * column_width, y, height
+            if stack_secondary(photos):
+                if index == 0:
+                    column_width = 312
+                else:
+                    column_width, cell_height = 203, height / 2
+                    x, top = 352, y - (index - 1) * cell_height
+            commands.append(pdf_text(x + 9, top - 14, label, 9, "F2"))
+            image_height = min(cell_height - 27, (column_width - 16) * photo[2] / photo[1])
+            base = top - cell_height + 7 + (cell_height - 27 - image_height) / 2
+            left, bottom, w, h = add_page_image(photo, x + 8, base, column_width - 16, cell_height - 27)
             if mark and label == "Foto de asentamiento":
                 a, b, c, d = [int(n)/10000 for n in mark.split(",")]
                 x1, x2 = left + a*w, left + c*w
@@ -4213,12 +4297,17 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 commands.append(pdf_text(round(tx+4, 2), round(ty+4, 2), measured.replace("″", '"'), 11, "F2", color_for_result(status)))
         y -= height
 
+    def stack_secondary(photos):
+        return len(photos) == 3 and all(image[1] >= image[2] for _, image in photos[1:])
+
     def evidence_height(photos):
         if not photos:
             return 0
-        if len(photos) == 1 and photos[0][0] == "Foto de asentamiento":
-            return 222
-        return 130 if len(photos) == 1 else 114
+        if stack_secondary(photos):
+            return 310
+        available_width = 515 / len(photos) - 16
+        tallest = max(available_width * image[2] / image[1] for _, image in photos)
+        return min((310, 245, 210)[len(photos)-1], round(tallest) + 27)
 
     def draw_overview():
         nonlocal y
@@ -5340,7 +5429,15 @@ class AppHandler(BaseHTTPRequestHandler):
         navigation, account = app_navigation(username, token, path) if username else ("", "")
         concrete = not login and (path == "/concreto" or path.startswith("/concreto/"))
         body = page(title, content, navigation, account, login, concrete=concrete).encode("utf-8")
+        encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
+        use_gzip = any(fullmatch(r"gzip(?:\s*;\s*q=(?:1(?:\.0*)?|0?\.[0-9]*[1-9][0-9]*))?", item.strip())
+                       for item in encodings)
+        if use_gzip:
+            body = gzip_compress(body, compresslevel=4, mtime=0)
         self.send_response(status)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
