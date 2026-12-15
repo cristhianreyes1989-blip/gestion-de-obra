@@ -9,7 +9,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from hashlib import pbkdf2_hmac
+from hashlib import pbkdf2_hmac, sha256
 from hmac import compare_digest
 from pathlib import Path
 from os import environ
@@ -781,7 +781,26 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 
 SAMPLES_DB = DATA_DIR / "asentamientos.sqlite3"
 PHOTO_PREFIX = "data:image/jpeg;base64,"
-PHOTO_LIMITS = {"foto": 10 * 1024, "foto_aire": 8 * 1024, "foto_temperatura": 8 * 1024}
+PHOTO_LIMITS = {"foto": 240 * 1024, "foto_aire": 180 * 1024, "foto_temperatura": 180 * 1024}
+PHOTO_ROUTE = r"/concreto/foto/([0-9]{1,18})/(foto|foto_aire|foto_temperatura)/([0-9a-f]{32})"
+
+
+def evidence_path(identifier, key, source):
+    digest = sha256(source.encode()).hexdigest()[:32]
+    return f"/concreto/foto/{identifier}/{key}/{digest}"
+
+
+def evidence_bytes(identifier, key, digest):
+    with connect(SAMPLES_DB) as db:
+        row = db.execute("SELECT photo, metadata FROM samples WHERE id=? AND deleted_at IS NULL",
+                         (identifier,)).fetchone()
+    if not row:
+        return None
+    source = row[0] if key == "foto" else json.loads(row[1]).get(key)
+    if not source or not compare_digest(sha256(source.encode()).hexdigest()[:32], digest):
+        return None
+    image = pdf_jpeg(source)
+    return image[0] if image else None
 
 
 SAMPLE_GROUPS = (
@@ -1048,6 +1067,7 @@ CONCRETE_ELEMENTS = {
     "placa": ("Placa o losa", "M6 38l31-20 29 12-33 21zM6 40l27 13 33-21v5L33 58 6 45z"),
     "zapata": ("Zapata", "M27 11h18v21H27zM20 32h32l12 15H8zm-12 17h56v7H8z"),
     "cimentacion": ("Cimentación", "M17 4H32V24H69V36H32V42H40L47 52V62H2V52L9 42H17Z"),
+    "pantalla": ("Pantalla", "M6 14h60v40H6zM3 10h8v48H3zm58 0h8v48h-8z"),
     "muro": ("Muro", "M12 18l42-8v45l-42 8zM56 11l7 5v43l-7-4z"),
     "pilote": ("Pilote", "M27 15h18v32l-9 12-9-12zm0-4c0-5 18-5 18 0s-18 5-18 0z"),
     "escalera": ("Escalera", "M8 49h13V37h14V26h14V15h15v15L27 57H8z"),
@@ -1862,18 +1882,19 @@ PHOTO_SCRIPT = """
       if (!width || !height) throw new Error('Imagen sin dimensiones');
       const canvas = document.createElement('canvas');
       const context = canvas.getContext('2d', {alpha: false});
-      let side = Math.min(720, Math.max(width, height));
-      for (const quality of [.53, .44, .38, .34, .30, .27, .24]) {
+      let side = Math.min(1800, Math.max(width, height));
+      for (const quality of [.88, .82, .78, .74, .70, .66, .62]) {
         const scale = Math.min(1, side / Math.max(width, height));
         canvas.width = Math.max(1, Math.round(width * scale));
         canvas.height = Math.max(1, Math.round(height * scale));
         context.fillStyle = '#fff';
         context.fillRect(0, 0, canvas.width, canvas.height);
+        context.imageSmoothingQuality = 'high';
         context.drawImage(source, 0, 0, canvas.width, canvas.height);
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
         if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
         if (blob.size > limit) {
-          side = Math.max(128, Math.floor(side * Math.min(.91, Math.sqrt(limit / blob.size) * 1.1)));
+          side = Math.max(480, Math.floor(side * Math.min(.96, Math.max(.75, Math.sqrt(limit / blob.size) * 1.14))));
           continue;
         }
         const data = await new Promise((resolve, reject) => {
@@ -3143,7 +3164,7 @@ def concrete_design_page(token, saved=False, error="", values=None):
 """
 
 
-def fundida_report(day, issued_by=""):
+def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
             SELECT id, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
@@ -3288,8 +3309,11 @@ def fundida_report(day, issued_by=""):
                 ("Foto del contenido de aire", metadata.get("foto_aire")),
                 ("Foto de temperatura", metadata.get("foto_temperatura")),
             )
-            cards[title] = [(label, image) for label, source in photos
-                            if source and (image := pdf_jpeg(source))]
+            cards[title] = [
+                (label, image, origin + evidence_path(identifier, key, source))
+                for key, (label, source) in zip(PHOTO_LIMITS, photos)
+                if source and (image := pdf_jpeg(source))
+            ]
             sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
     if traceability_missing:
@@ -3764,20 +3788,22 @@ def sample_report(sample_id, issued_by=""):
             value = CONCRETE_TYPES.get(metadata[key], (metadata[key], ""))[0] if key == "tipo_concreto" else metadata[key]
             fields.append((label, value))
     fields.extend(additional_test_results(metadata))
-    def figure(label, source):
+    def figure(key, label, source):
         if label == "Foto de asentamiento" and metadata.get("marca_foto"):
             image = marked_photo(source, metadata["marca_foto"], measured_label(reading, metadata),
                                  result_state(concrete_comparison(reading, metadata)))
         else:
             image = f'<img src="{escape(source, quote=True)}" alt="{escape(label)}">'
-        return f'<figure>{image}<figcaption>{escape(label)}</figcaption></figure>'
+        href = evidence_path(sample_id, key, source)
+        return (f'<figure><a href="{href}" target="_blank" rel="noopener" title="Ampliar foto">{image}</a>'
+                f'<figcaption>{escape(label)}</figcaption></figure>')
 
     evidence = "".join(
-        figure(label, source) for label, source in (
+        figure(key, label, source) for key, (label, source) in zip(PHOTO_LIMITS, (
             (f"Foto de {method.lower()}", photo),
             ("Foto del contenido de aire", metadata.get("foto_aire")),
             ("Foto de temperatura", metadata.get("foto_temperatura")),
-        ) if source
+        )) if source
     )
     standards = norm_summary(metadata)
     concept = concrete_analysis(reading, metadata)
@@ -4073,16 +4099,16 @@ def location_panels(meta):
               if code in COLUMN_ORDER}
     all_rows = rows | {a for a, n in points}
     all_cols = cols | {n for a, n in points}
-    if len(all_rows) <= 5 and len(all_cols) <= 15:
-        return [(kind, plan_axes(all_rows, 5), plan_axes(all_cols, 15), rows, cols, points)]
+    if len(all_rows) <= 5 and len(all_cols) <= 11:
+        return [(kind, plan_axes(all_rows, 5), plan_axes(all_cols, 11), rows, cols, points)]
     # Keep the sector outline intact, then show dense column grids in readable tiles.
     panels = []
     if rows or cols:
-        panels.append((kind, plan_axes(rows, 5), plan_axes(cols, 15), rows, cols, set()))
+        panels.append((kind, plan_axes(rows, 5), plan_axes(cols, 11), rows, cols, set()))
     for i in range(0, len(all_rows), 5):
         tile_rows = sorted(all_rows)[i:i+5]
-        for j in range(0, len(all_cols), 15):
-            tile_cols = sorted(all_cols)[j:j+15]
+        for j in range(0, len(all_cols), 11):
+            tile_cols = sorted(all_cols)[j:j+11]
             selected = {(a,n) for a,n in points if a in tile_rows and n in tile_cols}
             if selected:
                 panels.append((kind, tile_rows, tile_cols, set(), set(), selected))
@@ -4114,22 +4140,119 @@ def plan_symbol(kind, x, y):
     yield b"Q"
 
 
+def element_perspective(kind, top, height):
+    """Illustrative projection only. All geometry is in drawing units."""
+    paths = []
+    concrete = "0.90 0.91 0.90"
+    steel = "0.11 0.32 0.43"
+    ties = "0.32 0.46 0.52"
+
+    def path(vertices, color=steel, width=0.9, fill=None, closed=False):
+        projected = [(x - .67*y, z - .32*x - .43*y) for x, y, z in vertices]
+        paths.append((projected, color, width, fill, closed))
+
+    def box(x, y, z, length, depth, rise):
+        a, b, c = x+length, y+depth, z+rise
+        path([(x,b,z),(a,b,z),(a,b,c),(x,b,c)], ties, .5, "0.76 0.80 0.81", True)
+        path([(a,y,z),(a,b,z),(a,b,c),(a,y,c)], ties, .5, "0.61 0.67 0.69", True)
+        path([(x,y,c),(a,y,c),(a,b,c),(x,b,c)], ties, .5, concrete, True)
+
+    def slab(length, depth, rise):
+        box(0,0,0,length,depth,rise)
+        for x in range(4,length,7):
+            path([(x,3,rise+1),(x,depth-3,rise+1),(x,depth-3,rise+5)])
+        for y in range(4,depth,7):
+            path([(3,y,rise+1),(length-3,y,rise+1),(length-3,y,rise+5)])
+
+    def column(x, y, base, rise):
+        box(x,y,base,22,22,rise)
+        for dx in (3,19):
+            for dy in (3,19):
+                path([(x+dx,y+dy,base),(x+dx,y+dy,base+rise+17)], steel, 1.35)
+        for z in range(base+3,base+rise,7):
+            path([(x+dx,y+dy,z) for dx,dy in ((2,2),(20,2),(20,20),(2,20))],ties,.8,closed=True)
+
+    def beam(x,y,z,length):
+        box(x,y,z,length,17,19)
+        for dy in (2,15):
+            for dz in (2,17):
+                path([(x,y+dy,z+dz),(x+length+6,y+dy,z+dz)],steel,1.25)
+        for dx in range(3,length,7):
+            path([(x+dx,y+dy,z+dz) for dy,dz in ((1,1),(16,1),(16,18),(1,18))],ties,.8,closed=True)
+
+    if kind in ("zapata", "cimentacion"):
+        slab(88,76,13)
+        if kind == "cimentacion":
+            beam(54,30,14,66)
+        column(33,27,14,55)
+    elif kind == "columna":
+        column(0,0,0,78)
+    elif kind == "viga":
+        beam(0,0,0,105)
+    elif kind in ("muro", "pantalla", "columna_pantalla"):
+        depth = 9 if kind == "muro" else 14
+        box(0,0,0,85,depth,58)
+        for x in range(4,85,8):
+            path([(x,depth,3),(x,depth,69)],steel,1)
+        for z in range(5,59,7):
+            path([(1,depth,z),(83,depth,z),(83,1,z)],ties,.8)
+        if kind == "columna_pantalla":
+            column(-10,-4,0,66)
+        elif kind == "pantalla":
+            for x in (1,3,81,83):
+                path([(x,depth,1),(x,depth,72)],steel,1.45)
+    elif kind == "placa":
+        slab(104,72,9)
+    elif kind == "pilote":
+        from math import cos, sin, pi
+        def ring(z, radius):
+            return [(radius*cos(i*pi/16),radius*sin(i*pi/16),z) for i in range(32)]
+        box_color = "0.78 0.81 0.82"
+        path(ring(0,14),ties,.5,box_color,True)
+        path([(-11.6,7.8,0),(11.6,-7.8,0),(11.6,-7.8,76),(-11.6,7.8,76)],box_color,.5,box_color,True)
+        path(ring(76,14),ties,.5,concrete,True)
+        for x,y,z in ring(0,11)[::4]:
+            path([(x,y,2),(x,y,92)],steel,1)
+        for z in range(3,78,6):
+            path(ring(z,12),ties,.7,closed=True)
+    elif kind == "escalera":
+        for i in range(8):
+            box(i*10,0,(7-i)*7,10,36,10)
+        for y in range(4,36,7):
+            path([(0,y,52),(80,y,-4)],steel,1)
+    else:
+        box(0,0,0,55,42,26)
+
+    xx = [x for vertices,*_ in paths for x,y in vertices]
+    yy = [y for vertices,*_ in paths for x,y in vertices]
+    scale = min(151/(max(xx)-min(xx)), (height-20)/(max(yy)-min(yy)))
+    cx = 131 - scale*(max(xx)+min(xx))/2
+    cy = top - height/2 - scale*(max(yy)+min(yy))/2
+    yield f"q 1 J 1 j 0.86 0.85 0.82 RG .5 w 220 {top-10} m 220 {top-height+10} l S".encode()
+    for vertices, color, width, fill, closed in paths:
+        line = " ".join(f"{cx+x*scale:.2f} {cy+y*scale:.2f} {'l' if i else 'm'}" for i,(x,y) in enumerate(vertices))
+        paint = f"{fill} rg h B" if fill else "h S" if closed else "S"
+        yield f"{color} RG {width} w {line} {paint}".encode()
+    yield b"Q"
+
+
 def location_drawing(top, height_pt, kind, letters, numbers, rows, cols, points):
     label = CONCRETE_ELEMENTS.get(kind, CONCRETE_ELEMENTS["otro"])[0]
-    yield pdf_text(51, top-14, f"Vista en planta  /  {label}", 10, "F2", PLAN_INK)
+    yield from element_perspective(kind, top, height_pt)
+    yield pdf_text(232, top-14, f"Vista en planta  /  {label}", 10, "F2", PLAN_INK)
     yield pdf_text(440, top-14, "Esquema sin escala", 9, "F1", PLAN_INK)
     if not letters and not numbers:
-        yield pdf_text(51, top-37, "Ubicación pendiente de registro.")
+        yield pdf_text(232, top-65, "Ubicación pendiente de registro.")
         return
 
     def positions(keys, center, step):
         return {key: round(center + (i-(len(keys)-1)/2)*step) for i,key in enumerate(keys)}
 
-    xs = positions(numbers, 298, min(144, 396/max(1, len(numbers)-1)))
+    xs = positions(numbers, 387, min(136, 247/max(1, len(numbers)-1)))
     ys = positions(letters, top-height_pt//2-9, -min(68, 82/max(1, len(letters)-1)))
-    left, right = min(xs.values(), default=222)-27, max(xs.values(), default=374)+27
-    high, low = max(ys.values(), default=top-61)+23, min(ys.values(), default=top-119)-18
-    line = kind in ("viga", "muro", "cimentacion", "columna_pantalla")
+    left, right = min(xs.values(), default=284)-27, max(xs.values(), default=488)+27
+    high, low = max(ys.values(), default=top-61)+23, min(ys.values(), default=top-height_pt+40)-18
+    line = kind in ("viga", "muro", "pantalla", "cimentacion", "columna_pantalla")
     caption = "Cruces seleccionados" if points else "Ejes seleccionados"
     yield b"q"
     if rows and cols:
@@ -4172,12 +4295,12 @@ def location_drawing(top, height_pt, kind, letters, numbers, rows, cols, points)
     for a, n in sorted(points):
         marker = kind if kind in ("zapata", "pilote", "cimentacion", "columna_pantalla", "escalera") else "columna"
         yield from plan_symbol(marker, xs[n], ys[a])
-    if kind == "escalera" and len(rows)==len(cols)==2:
+    if kind == "escalera" and len(rows) == len(cols) == 2:
         yield from plan_symbol(kind, (xs[min(cols)]+xs[max(cols)])//2, (ys[min(rows)]+ys[max(rows)])//2)
     yield b"Q"
     if points and caption in ("Sector de referencia", "Tramo de fundida", "Área de fundida"):
         caption += "   /   Cruces seleccionados"
-    yield pdf_text(51, top-height_pt+6, caption, 8, "F2", PLAN_ORANGE)
+    yield pdf_text(232, top-height_pt+6, caption, 8, "F2", PLAN_ORANGE)
 
 
 def pdf_logo_command():
@@ -4199,6 +4322,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     heading = "1 0.89 0.74"
     alternate = "1 0.97 0.92"
     photo_pages = {}
+    photo_links = {}
     pages = []
     commands = []
     y = 0
@@ -4268,7 +4392,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     def draw_evidence(photos, height, mark, measured, status):
         nonlocal y
         commands.append(f"{alternate} rg 40 {y-height} 515 {height} re f".encode())
-        for index, (label, photo) in enumerate(photos):
+        for index, (label, photo, href) in enumerate(photos):
             column_width = 515 / len(photos)
             x, top, cell_height = 40 + index * column_width, y, height
             if stack_secondary(photos):
@@ -4281,6 +4405,9 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             image_height = min(cell_height - 27, (column_width - 16) * photo[2] / photo[1])
             base = top - cell_height + 7 + (cell_height - 27 - image_height) / 2
             left, bottom, w, h = add_page_image(photo, x + 8, base, column_width - 16, cell_height - 27)
+            photo_links.setdefault(len(pages), []).append((left, bottom, left+w, bottom+h, href))
+            commands.append(pdf_text(x + column_width - 46, top - 14, "Ampliar", 8, "F2", PLAN_ORANGE))
+            photo_links[len(pages)].append((x+column_width-49, top-18, x+column_width-4, top-3, href))
             if mark and label == "Foto de asentamiento":
                 a, b, c, d = [int(n)/10000 for n in mark.split(",")]
                 x1, x2 = left + a*w, left + c*w
@@ -4298,7 +4425,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         y -= height
 
     def stack_secondary(photos):
-        return len(photos) == 3 and all(image[1] >= image[2] for _, image in photos[1:])
+        return len(photos) == 3 and all(image[1] >= image[2] for _, image, _ in photos[1:])
 
     def evidence_height(photos):
         if not photos:
@@ -4306,7 +4433,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         if stack_secondary(photos):
             return 310
         available_width = 515 / len(photos) - 16
-        tallest = max(available_width * image[2] / image[1] for _, image in photos)
+        tallest = max(available_width * image[2] / image[1] for _, image, _ in photos)
         return min((310, 245, 210)[len(photos)-1], round(tallest) + 27)
 
     def draw_overview():
@@ -4388,10 +4515,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             panel_height = PLAN_HEIGHT
             if len(panels) == 1:
                 _, letters, numbers, _, _, _ = panels[0]
-                if not letters and not numbers:
-                    panel_height = 46
-                elif len(letters) == 1:
-                    panel_height = 105
+                if len(letters) <= 1:
+                    panel_height = 145
             height = block_header + photo_height + sum(row_heights) + panel_height * len(panels)
             opening_rows = sum(min(size, 38) for size in row_heights[:2])
             minimum = block_header + photo_height + opening_rows + (panel_height if panels else 0)
@@ -4649,14 +4774,20 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 refs.append(f"/{name} {len(objects) + 1} 0 R")
                 color = "/DeviceGray" if channels == 1 else "/DeviceRGB"
                 image_header = (f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
-                                f"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode /Length {len(data)} >>")
+                                f"/ColorSpace {color} /BitsPerComponent 8 /Interpolate true /Filter /DCTDecode /Length {len(data)} >>")
                 objects.append(image_header.encode() + b"\nstream\n" + data + b"\nendstream")
         xobjects = f"/XObject << {' '.join(refs)} >>"
         transparency = "/ExtGState << /SignatureBlend << /BM /Multiply >> >>" if signature_image else ""
+        links = []
+        for x1, y1, x2, y2, url in photo_links.get(page_number, []):
+            uri = url.encode("utf-8").hex()
+            links.append(f"<< /Type /Annot /Subtype /Link /Rect [{x1:.2f} {y1:.2f} {x2:.2f} {y2:.2f}] "
+                         f"/Border [0 0 0] /A << /S /URI /URI <{uri}> >> >>")
+        annotations = f"/Annots [{' '.join(links)}]" if links else ""
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] {annotations} "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
@@ -5447,7 +5578,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if include_body:
             self.wfile.write(body)
 
-    def login_page(self, include_body=True, failed=False):
+    def login_page(self, include_body=True, failed=False, photo_path=""):
         message = (
             '<p class="error" role="alert">Usuario o contraseña incorrectos.</p>'
             if failed else ""
@@ -5457,6 +5588,7 @@ class AppHandler(BaseHTTPRequestHandler):
 <p>Ingresa con tu cuenta para abrir el panel de trabajo.</p>
 {message}
 <form method="post" action="/ingresar">
+<input type="hidden" name="volver_foto" value="{escape(photo_path, quote=True)}">
 <label for="login-user">Usuario
 <input id="login-user" name="usuario" autocomplete="username" autocapitalize="none" maxlength="40" required></label>
 <div class="password-field">
@@ -5708,10 +5840,13 @@ class AppHandler(BaseHTTPRequestHandler):
             token = accounts.login(username, password, previous_token)
         finally:
             LOGIN_SLOTS.release()
+        target = form.get("volver_foto", [""])[0]
+        if not fullmatch(PHOTO_ROUTE, target):
+            target = ""
         if token is None:
-            self.login_page(failed=True)
+            self.login_page(failed=True, photo_path=target)
             return
-        self.redirect("/", token)
+        self.redirect(target or "/", token)
 
     def respond(self, include_body):
         path = urlsplit(self.path).path.rstrip("/") or "/"
@@ -5734,8 +5869,11 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         token = self.session_token()
         username = self.server.accounts.current_user(token)
+        photo_match = fullmatch(PHOTO_ROUTE, path)
         if not username:
-            if path == "/ingresar":
+            if photo_match:
+                self.login_page(include_body, photo_path=path)
+            elif path == "/ingresar":
                 self.login_page(include_body)
             else:
                 self.redirect("/ingresar")
@@ -5745,6 +5883,24 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         allowed = MODULE_ACCESS[role_of(username)]
+        if photo_match:
+            if "/concreto" not in allowed or not can_build_concrete_report(username):
+                self.send_error(403)
+                return
+            data = evidence_bytes(*photo_match.groups())
+            if not data:
+                self.send_error(404, "Foto no disponible o reemplazada")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Disposition", "inline")
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if include_body:
+                self.wfile.write(data)
+            return
         status = 200
         if path == "/usuarios":
             title = "Usuarios"
@@ -5888,7 +6044,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not can_build_concrete_report(username):
                     self.send_error(403)
                     return
-                report = fundida_report(day, username)
+                host, port = self.server.server_address
+                origin = PUBLIC_ORIGIN or f"http://{host}:{port}"
+                report = fundida_report(day, username, origin)
                 if report is None:
                     title = "Informe diario de fundida"
                     content = f'<p>No hay registros para {day}.</p><a href="/concreto/registros?fecha={day}">Volver al historial</a>'
