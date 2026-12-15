@@ -631,6 +631,8 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 #informe.sample-report .report-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
 #informe.sample-report :is(h2,h3,p,figure) { margin:.15em 0; }
 #informe.sample-report .report-summary { grid-template-columns:repeat(2,1fr); margin:.55rem 0; padding:.45rem .65rem; }
+#informe.sample-report .report-summary:has(.foundation) { grid-template-columns:auto 1fr 1fr; align-items:center; }
+.foundation { width:3.8em; height:3.5em; color:#d45a08; }
 #informe.sample-report dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.3rem .6rem; margin:.45rem 0; }
 #informe.sample-report dl > div { min-width:0; overflow-wrap:anywhere; padding:.2rem 0; border-bottom:1px solid var(--report-line); }
 #informe.sample-report .sample-report-concept { border-top:1px solid var(--report-line); padding-top:.35rem; overflow-wrap:anywhere; }
@@ -979,6 +981,7 @@ CONCRETE_ELEMENTS = {
     "columna": ("Columna", "M26 8h20v43H26zm-7 43h34v5H19z"),
     "placa": ("Placa o losa", "M6 38l31-20 29 12-33 21zM6 40l27 13 33-21v5L33 58 6 45z"),
     "zapata": ("Zapata", "M27 11h18v21H27zM20 32h32l12 15H8zm-12 17h56v7H8z"),
+    "cimentacion": ("Cimentación", "M17 4H32V24H69V36H32V42H40L47 52V62H2V52L9 42H17Z"),
     "muro": ("Muro", "M12 18l42-8v45l-42 8zM56 11l7 5v43l-7-4z"),
     "pilote": ("Pilote", "M27 15h18v32l-9 12-9-12zm0-4c0-5 18-5 18 0s-18 5-18 0z"),
     "escalera": ("Escalera", "M8 49h13V37h14V26h14V15h15v15L27 57H8z"),
@@ -991,14 +994,27 @@ def element_identification(element, metadata):
     return " · ".join(part for part in (element, *axes) if part)
 
 
+def element_silhouette(key):
+    shape = CONCRETE_ELEMENTS[key][1]
+    if key == "cimentacion":
+        return (
+            '<svg class="foundation" viewBox="0 0 72 66" fill="currentColor" role="img" '
+            'aria-label="Viga de cimentación unida a la columna y la zapata">'
+            f'<path d="{shape}"/>'
+            '<path fill="#853605" d="M2 52H47V62H2ZM27 4H32V42H27ZM32 32H69V36H32Z"/>'
+            '<path fill="#ffa448" d="M9 42H40L47 52H2ZM32 24H69V27H32Z"/></svg>'
+        )
+    return f'<svg viewBox="0 0 72 66" fill="currentColor" aria-hidden="true"><path d="{shape}"/></svg>'
+
+
 def concrete_element_picker(values):
     selected = values.get("tipo_elemento", [""])[0]
     cards = []
-    for key, (label, shape) in CONCRETE_ELEMENTS.items():
+    for key, (label, _) in CONCRETE_ELEMENTS.items():
         checked = " checked" if key == selected else ""
         cards.append(
             f'<label class="element-card"><input type="radio" name="tipo_elemento" value="{key}" data-element-label="{escape(label, quote=True)}"{checked}>'
-            f'<svg viewBox="0 0 72 66" fill="currentColor" aria-hidden="true"><path d="{shape}"/></svg>'
+            f'{element_silhouette(key)}'
             f'<span>{label}</span></label>'
         )
     return '<fieldset class="wide element-picker"><legend>Tipo de elemento</legend><div class="element-grid">' + "".join(cards) + "</div></fieldset>"
@@ -2882,7 +2898,10 @@ def fundida_report(day, issued_by=""):
     groups = {}
     for entry in entries:
         groups.setdefault(fundida_sector_key(*entry), []).append(entry)
-    summary.insert(0, ("Sectores de fundida", "", f"{len(groups)} grupos por elemento y eje."))
+    summary[:0] = [
+        (f"Sector {number:02d} · Elemento y ejes", "", " · ".join(filter(None, (element, project, area))))
+        for number, (project, element, area) in enumerate(groups, 1)
+    ]
     summary.append(("Base de evaluación", "", "Cada lectura se contrasta con el objetivo y la tolerancia de su registro. El asentamiento y la expansión se presentan por separado. Los promedios por diseño son descriptivos y la revisión de conformidad se realiza por lectura."))
     inside = ratings.count("Dentro del intervalo")
     outside = ratings.count("Fuera del intervalo")
@@ -3423,6 +3442,7 @@ def sample_report(sample_id, issued_by=""):
 <p>{escape(day)} · {escape(hour)} · Remisión {escape(remision)}</p>
 </div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
+{element_silhouette("cimentacion") if metadata.get("tipo_elemento") == "cimentacion" else ""}
 <div><span>Valor medido</span><p class="reading">{escape(measurement_label(reading, metadata))} {escape(unit)}</p></div>
 <div><span>Valor especificado</span><b>{escape(f"{specified} {unit}" if specified else "Sin consignar")}</b></div>
 </div>
