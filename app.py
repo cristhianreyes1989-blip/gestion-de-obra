@@ -236,9 +236,23 @@ th,td { text-align:left; padding:.7rem; border-bottom:1px solid var(--line); ove
 th { background:#fff2e3; }
 dt { font-weight:700; }
 dd { margin:.25rem 0 0; overflow-wrap:anywhere; }
-.sample-form select[name="asentamiento"]:valid, .concrete-screen #informe .reading, #informe.sample-report .reading, td.measured-value {
-  color:#bd1125; font-weight:800; print-color-adjust:exact; -webkit-print-color-adjust:exact;
-}
+[data-result] { font-weight:800; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+[data-result="ok"] { color:#08723d !important; }
+[data-result="alert"], .range-alert { color:#bb1024 !important; }
+[data-result="pending"] { color:#394354 !important; }
+.range-alert { display:block; font-weight:700; font-size:.9rem; }
+.measure-photo { display:inline-block; position:relative; max-width:100%; vertical-align:middle; line-height:1; }
+.measure-photo > img { display:block; width:auto; height:auto; max-width:100%; max-height:55vh; }
+.measure-photo svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+.measure-photo b { position:absolute; background:white; border-radius:4px; padding:.22em .35em; font-size:1em; white-space:nowrap; transform:translate(8px,-50%); }
+.measure-photo b.left { transform:translate(calc(-100% - 8px),-50%); }
+#mark-editor { text-align:center; margin-bottom:.7rem; }
+#mark-editor .measure-photo { touch-action:none; cursor:crosshair; user-select:none; }
+#mark-editor img { pointer-events:none; }
+#mark-editor p { margin:.45rem 0; }
+#informe.sample-report .measure-photo img { width:auto; height:auto; max-height:29mm; }
+#informe.sample-report .measure-photo b { font-size:9pt; }
+#informe.sample-report .sample-report-photos:has(figure:only-child) { grid-template-columns:1fr; }
 td.measured-value { white-space:nowrap; font-size:1.1em; }
 .reading { font-size:2.7rem; font-weight:800; color:var(--accent); margin:.25rem 0 1rem; }
 .notes { white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -938,6 +952,24 @@ def measured_label(reading, metadata):
     return measured_value_text(measurement_label(reading, metadata), measurement_settings(metadata)[1])
 
 
+RESULT_COLORS = {"ok": "#08723d", "alert": "#bb1024", "pending": "#394354"}
+
+
+def result_state(classification):
+    return {"Dentro del intervalo": "ok", "Fuera del intervalo": "alert"}.get(classification, "pending")
+
+
+def color_for_result(status):
+    rgb = bytes.fromhex(RESULT_COLORS[result_state(status)][1:])
+    return " ".join(f"{channel/255:.4f}" for channel in rgb)
+
+
+def result_html(reading, metadata):
+    state = result_state(concrete_comparison(reading, metadata))
+    warning = '<span class="range-alert">Alerta · Fuera de tolerancia</span>' if state == "alert" else ""
+    return f'<strong data-result="{state}">{measured_label(reading, metadata)}</strong>{warning}'
+
+
 def measurement_option(value, unit):
     if unit == "cm":
         return f"{value} cm"
@@ -1634,6 +1666,17 @@ def save_sample(form, user, identifier=None):
     metadata.update(correcciones_realizadas=actions, soporte_correccion=support,
                     correcciones_usuario=author, correcciones_fecha=recorded_at)
     photo = checked_evidence_photo("foto", field("foto", 1_200_000, False), prior_photo)
+    if photo and method == "slump":
+        mark = field("marca_foto", 24, False)
+        if "marca_foto" not in form and prior_photo == photo:
+            mark = prior.get("marca_foto", "")
+        if mark and mark != "clear":
+            if not fullmatch(r"[0-9]{1,5}(,[0-9]{1,5}){3}", mark):
+                raise ValueError("Marca los dos puntos de la medición en la foto.")
+            x1, y1, x2, y2 = map(int, mark.split(","))
+            if max(x1, y1, x2, y2) > 10000 or y1 < y2:
+                raise ValueError("Marca primero el concreto y luego el borde inferior de la varilla.")
+            metadata["marca_foto"] = mark
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
             changed = db.execute("""
@@ -1654,6 +1697,20 @@ def save_sample(form, user, identifier=None):
         """, (day, hour, remision, elemento, format(reading, "f"), notes, photo, user,
               json.dumps(metadata, ensure_ascii=False)))
         return result.lastrowid
+
+
+def marked_photo(source, mark="", label="", state="pending"):
+    # Coordinates are relative to the original frame, in ten-thousandths.
+    x1, y1, x2, y2 = [int(n) / 100 for n in (mark or "0,0,0,0").split(",")]
+    side = "left" if x1+x2 > 100 else ""
+    return f"""
+<span class="measure-photo"><img alt="Foto de asentamiento" {f'src="{escape(source, quote=True)}"' if source else ''}>
+<svg aria-hidden="true" style="display:{'block' if mark else 'none'}">
+<line x1="{x1}%" y1="{y1}%" x2="{x2}%" y2="{y2}%" stroke="white" stroke-width="5"/>
+<line x1="{x1}%" y1="{y1}%" x2="{x2}%" y2="{y2}%" stroke="#252525" stroke-width="2"/>
+<circle cx="{x1}%" cy="{y1}%" r="4" stroke="white" stroke-width="2" fill="#252525"/>
+<circle cx="{x2}%" cy="{y2}%" r="4" stroke="white" stroke-width="2" fill="#252525"/>
+</svg><b class="{side}" data-result="{state}" style="left:{(x1+x2)/2}%;top:{(y1+y2)/2}%" {'' if mark else 'hidden'}>{escape(label)}</b></span>"""
 
 
 def photo_control(key, title, value=""):
@@ -1684,6 +1741,95 @@ def photo_control(key, title, value=""):
 </fieldset>
 """
 
+
+
+MARK_SCRIPT = """
+  const editor = document.getElementById('mark-editor');
+  const surface = editor.querySelector('.measure-photo');
+  const photo = form.elements.foto;
+  const card = photo.closest('[data-photo]');
+  const field = form.elements.marca_foto;
+  const picture = surface.querySelector('img');
+  const overlay = surface.querySelector('svg');
+  const badge = surface.querySelector('b');
+  const help = document.getElementById('mark-help');
+  const dots = overlay.querySelectorAll('circle');
+  let points = /^([0-9]{1,5},){3}[0-9]{1,5}$/.test(field.value) ? field.value.split(',').map(Number) : [];
+  let dragging = null;
+  function showMark(state) {
+    const enabled = activeMethod === 'slump' && !!photo.value;
+    editor.hidden = !enabled;
+    card.querySelector('.photo-zone').hidden = enabled;
+    if (!enabled) return;
+    if (picture.getAttribute('src') !== photo.value) picture.src = photo.value;
+    const complete = points.length === 4;
+    field.value = complete ? points.join(',') : 'clear';
+    overlay.style.display = points.length ? 'block' : 'none';
+    const [x, y, endX = x, endY = y] = points;
+    help.textContent = complete ? 'Arrastra los extremos para ajustar la línea.' :
+      points.length ? '2. Toca el borde inferior de la varilla.' : '1. Toca la parte más alta del concreto asentado.';
+    badge.hidden = !complete || !form.elements.asentamiento.value;
+    badge.dataset.result = state;
+    if (!points.length) return;
+    const pct = n => (n / 100) + '%';
+    for (const line of overlay.querySelectorAll('line')) {
+      line.setAttribute('x1', pct(x));
+      line.setAttribute('y1', pct(y));
+      line.setAttribute('x2', pct(endX));
+      line.setAttribute('y2', pct(endY));
+    }
+    dots[0].setAttribute('cx', pct(x));
+    dots[0].setAttribute('cy', pct(y));
+    dots[1].setAttribute('cx', pct(endX));
+    dots[1].setAttribute('cy', pct(endY));
+    badge.style.left = pct((x + endX)/2);
+    badge.style.top = pct((y + endY)/2);
+    badge.classList.toggle('left', x + endX > 10000);
+    badge.textContent = form.elements.asentamiento.selectedOptions[0]?.textContent || '';
+  }
+  function resetMark() {
+    points = [];
+    dragging = null;
+    field.value = 'clear';
+    showMark(form.elements.asentamiento.dataset.result);
+  }
+  card.addEventListener('photochange', resetMark);
+  document.getElementById('reset-mark').onclick = resetMark;
+  function position(event) {
+    const rect = picture.getBoundingClientRect();
+    const clamp = v => Math.round(10000 * Math.min(1, Math.max(0, v)));
+    return [clamp((event.clientX-rect.left)/rect.width), clamp((event.clientY-rect.top)/rect.height)];
+  }
+  function movePoint(event) {
+    if (!dragging || dragging.id !== event.pointerId) return;
+    const [x,y] = position(event);
+    const index = dragging.index;
+    if ((index === 2 && y > points[1]) || (index === 0 && y < points[3])) {
+      help.textContent = 'La varilla debe quedar arriba del concreto. Ajusta el punto.';
+      return;
+    }
+    points[index] = x;
+    points[index+1] = y;
+    showMark(form.elements.asentamiento.dataset.result);
+  }
+  surface.onpointerdown = event => {
+    if (dragging || !picture.naturalWidth) return;
+    event.preventDefault();
+    let index = points.length;
+    if (index === 4) {
+      const [x,y] = position(event);
+      const distance = i => Math.hypot((points[i]-x)*picture.width, (points[i+1]-y)*picture.height);
+      index = distance(0) < distance(2) ? 0 : 2;
+    }
+    dragging = {index, id:event.pointerId};
+    surface.setPointerCapture(event.pointerId);
+    movePoint(event);
+  };
+  surface.onpointermove = movePoint;
+  surface.onlostpointercapture = event => {
+    if (dragging?.id === event.pointerId) dragging = null;
+  };
+"""
 
 
 PHOTO_SCRIPT = """
@@ -1747,6 +1893,7 @@ PHOTO_SCRIPT = """
       pending.delete(card);
       submit.disabled = pending.size > 0;
       encoded.value = '';
+      card.dispatchEvent(new Event('photochange'));
       preview.removeAttribute('src');
       preview.hidden = remove.hidden = true;
       placeholder.hidden = false;
@@ -1764,6 +1911,7 @@ PHOTO_SCRIPT = """
         const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit));
         if (attempt !== version) return;
         encoded.value = data;
+        card.dispatchEvent(new Event('photochange'));
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
@@ -2582,7 +2730,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
         """, (day,)).fetchall()
     rows = "".join(
         f'<tr><td>{escape(hour)}</td><td>{escape(remision) or "—"}</td>'
-        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td class="measured-value">{measured_label(reading, json.loads(metadata))}</td>'
+        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td class="measured-value">{result_html(reading, json.loads(metadata))}</td>'
         f'<td>{concrete_record_type(json.loads(metadata))}</td>'
         f'<td>{actions(sample_id, revision)}</td></tr>'
         for sample_id, hour, remision, element, reading, metadata, revision in recent
@@ -3003,7 +3151,7 @@ def fundida_report(day, issued_by=""):
             metric, unit, _, _ = measurement_settings(metadata)
             title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}"
             classification = concrete_comparison(reading, metadata)
-            card_statuses[title] = (classification, metric, measured_label(reading, metadata))
+            card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto"))
             concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
             details = [concrete_type]
             details.extend(f"{label}: {value}" for label, value in (
@@ -3230,7 +3378,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label class="wide">Identificación del elemento
 <input id="identificacion-elemento" readonly value="{escape(identification, quote=True)}" placeholder="Se completa con el elemento y la ubicación seleccionada"></label>
 <label>Tipo de concreto{type_options}</label>
-<label><span id="medicion-etiqueta">{metric} · valor medido ({unit})</span>{measured_select}</label>
+<label><span id="medicion-etiqueta">{metric} · valor medido ({unit})</span>{measured_select}<span id="range-warning" class="range-alert" role="alert" hidden></span></label>
 {common_select("mezcla", "Diseño de mezcla", names, "Seleccionar diseño")}
 <label><span id="objetivo-etiqueta">{metric} · valor especificado ({unit})</span>{target_select}</label>
 <label>Tolerancia del método
@@ -3239,6 +3387,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 <fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
+<div class="wide" id="mark-editor" hidden>
+<input type="hidden" name="marca_foto" value="{attr('marca_foto')}">
+<p role="status" id="mark-help"></p>
+{marked_photo("")}
+<div><button type="button" id="reset-mark">Volver a marcar</button></div>
+</div>
 {choices("hacer_muestra", "campos-muestra", "¿Se va a hacer una muestra de concreto?")}
 <div class="wide sample-form" id="campos-muestra">{sample_extra_fields(values)}{asc_sample_fields(values)}</div>
 {choices("hacer_otros_ensayos", "campos-otros-ensayos", "¿Se van a hacer otros ensayos?")}
@@ -3362,6 +3516,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const observationPhrases = {json.dumps(CONCEPT_OBSERVATIONS, ensure_ascii=False)};
   const actionPhrases = {json.dumps(CONCEPT_ACTIONS, ensure_ascii=False)};
   const controls = {json.dumps({key: {code: value[1] for code, value in choices.items()} for key, (_, choices) in FIELD_CONTROL.items()}, ensure_ascii=False)};
+  {MARK_SCRIPT}
   const corrections = form.querySelector('.correction-fields');
   const nextStep = document.getElementById('follow-up');
   function updateConcept() {{
@@ -3370,6 +3525,16 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const comparable = values.every(value => value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) >= 0);
     const [reading, target, tolerance] = values.map(value => Math.round(Number(value) * 10000));
     const outside = comparable && Math.abs(reading - target) > tolerance;
+    const state = !comparable ? 'pending' : outside ? 'alert' : 'ok';
+    form.elements.asentamiento.dataset.result = state;
+    const warning = document.getElementById('range-warning');
+    warning.hidden = !outside;
+    if (outside) {{
+      const low = Math.max(0, target - tolerance) / 10000;
+      const high = (target + tolerance) / 10000;
+      warning.textContent = 'Alerta · Medición fuera de tolerancia. Rango de ' + low + ' a ' + high + ' ' + config.settings[activeMethod][1] + '.';
+    }}
+    showMark(state);
     corrections.hidden = corrections.disabled = !outside;
     nextStep.hidden = form.elements.concepto_accion.disabled = !outside;
     const observation = form.elements.concepto_observacion.selectedOptions[0];
@@ -3523,9 +3688,16 @@ def sample_report(sample_id, issued_by=""):
             value = CONCRETE_TYPES.get(metadata[key], (metadata[key], ""))[0] if key == "tipo_concreto" else metadata[key]
             fields.append((label, value))
     fields.extend(additional_test_results(metadata))
+    def figure(label, source):
+        if label == "Foto de asentamiento" and metadata.get("marca_foto"):
+            image = marked_photo(source, metadata["marca_foto"], measured_label(reading, metadata),
+                                 result_state(concrete_comparison(reading, metadata)))
+        else:
+            image = f'<img src="{escape(source, quote=True)}" alt="{escape(label)}">'
+        return f'<figure>{image}<figcaption>{escape(label)}</figcaption></figure>'
+
     evidence = "".join(
-        f'<figure><img src="{escape(source, quote=True)}" alt="{escape(label)}"><figcaption>{escape(label)}</figcaption></figure>'
-        for label, source in (
+        figure(label, source) for label, source in (
             (f"Foto de {method.lower()}", photo),
             ("Foto del contenido de aire", metadata.get("foto_aire")),
             ("Foto de temperatura", metadata.get("foto_temperatura")),
@@ -3547,7 +3719,7 @@ def sample_report(sample_id, issued_by=""):
 </div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
 {element_silhouette(metadata["tipo_elemento"]) if metadata.get("tipo_elemento") in ("cimentacion", "columna_pantalla") else ""}
-<div><span>Valor medido</span><p class="reading">{escape(measured_label(reading, metadata))}</p></div>
+<div><span>Valor medido</span><p class="reading">{result_html(reading, metadata)}</p></div>
 <div><span>Valor especificado</span><b>{escape(f"{specified} {unit}" if specified else "Sin consignar")}</b></div>
 </div>
 {report_fields(fields)}
@@ -3960,14 +4132,30 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         commands.append(f"q {blend}{drawn_w:.2f} 0 0 {drawn_h:.2f} "
                         f"{x + (max_width-drawn_w)/2:.2f} {bottom:.2f} cm /{name} Do Q".encode())
 
-    def draw_evidence(photos, height):
+        return x + (max_width-drawn_w)/2, bottom, drawn_w, drawn_h
+
+    def draw_evidence(photos, height, mark, measured, status):
         nonlocal y
         column_width = 515 / len(photos)
         commands.append(f"{alternate} rg 40 {y-height} 515 {height} re f".encode())
         for index, (label, photo) in enumerate(photos):
             x = 40 + index * column_width
             commands.append(pdf_text(x + 9, y - 14, label, 9, "F2"))
-            add_page_image(photo, x + 8, y - height + 7, column_width - 16, height - 27)
+            left, bottom, w, h = add_page_image(photo, x + 8, y - height + 7, column_width - 16, height - 27)
+            if mark and label == "Foto de asentamiento":
+                a, b, c, d = [int(n)/10000 for n in mark.split(",")]
+                x1, x2 = left + a*w, left + c*w
+                y1, y2 = bottom + (1-b)*h, bottom + (1-d)*h
+                path = (f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l "
+                        f"{x1-4:.2f} {y1:.2f} m {x1+4:.2f} {y1:.2f} l "
+                        f"{x2-4:.2f} {y2:.2f} m {x2+4:.2f} {y2:.2f} l S")
+                commands.append(f"q 1 J 1 G 3.5 w {path} 0 G 1.4 w {path} Q".encode())
+                mid = (x1+x2)/2
+                tx = mid + 7 if mid < left+w/2 else mid-53
+                tx = max(x+5, min(tx, x+column_width-51))
+                ty = max(bottom, min((y1+y2)/2-8, bottom+h-16))
+                commands.append(f"q 1 g {tx:.2f} {ty:.2f} 46 16 re f Q".encode())
+                commands.append(pdf_text(round(tx+4, 2), round(ty+4, 2), measured.replace("″", '"'), 11, "F2", color_for_result(status)))
         y -= height
 
     def evidence_height(photos):
@@ -4046,7 +4234,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         for index, (title, rows) in enumerate(sections):
             photos = cards.get(title, [])
             photo_height = evidence_height(photos)
-            status, metric, measured = card_statuses.get(title, ("", "", ""))
+            status, metric, measured, mark = card_statuses.get(title, ("", "", "", None))
             badge_height = 15 if status else 0
             block_header = title_height + badge_height
             wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
@@ -4076,12 +4264,13 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     commands.append(pdf_text(360, y-13, metric + " medido" if metric == "Asentamiento" else "Expansión medida", 9, "F2"))
                     # Helvetica WinAnsi uses the straight inch mark.
                     value = measured.replace("″", '"')
-                    commands.append(pdf_text(470, y-14, value, 13, "F2", "0.74 0.06 0.14"))
+                    color = color_for_result(status)
+                    commands.append(pdf_text(470, y-14, value, 13, "F2", color))
                 y -= title_height
                 if status:
-                    color = "0.63 0.18 0.12" if status == "Fuera del intervalo" else "0.54 0.29 0.06"
+                    badge = "ALERTA · FUERA DEL INTERVALO DE TOLERANCIA" if status == "Fuera del intervalo" else status.upper()
                     commands.append(f"{alternate} rg 40 {y-badge_height} 515 {badge_height} re f".encode())
-                    commands.append(pdf_text(48, y-11, status.upper(), 8, "F2", color))
+                    commands.append(pdf_text(48, y-11, badge, 8, "F2", color if status == "Fuera del intervalo" else "0.32 0.21 0.12"))
                     y -= badge_height
                 return top
 
@@ -4097,7 +4286,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 commands.extend(location_drawing(y, *panel))
                 y -= panel_height
             if photos:
-                draw_evidence(photos, photo_height)
+                draw_evidence(photos, photo_height, mark, measured, status)
             for position, (label, value) in enumerate(wrapped):
                 offset = 0
                 total = max(len(label), len(value))
