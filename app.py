@@ -781,8 +781,8 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 
 SAMPLES_DB = DATA_DIR / "asentamientos.sqlite3"
 PHOTO_PREFIX = "data:image/jpeg;base64,"
-PHOTO_LIMITS = {"foto": 240 * 1024, "foto_aire": 180 * 1024, "foto_temperatura": 180 * 1024}
-PHOTO_ROUTE = r"/concreto/foto/([0-9]{1,18})/(foto|foto_aire|foto_temperatura)/([0-9a-f]{32})"
+PHOTO_LIMITS = {"foto": 240 * 1024, "foto_extension": 240 * 1024, "foto_aire": 180 * 1024, "foto_temperatura": 180 * 1024}
+PHOTO_ROUTE = r"/concreto/foto/([0-9]{1,18})/(foto|foto_extension|foto_aire|foto_temperatura)/([0-9a-f]{32})"
 
 
 def evidence_path(identifier, key, source):
@@ -840,6 +840,22 @@ OTHER_TEST_FIELDS = (
     ("temperatura_ambiente", "Temperatura ambiente (°C)"),
     ("otros_resultados", "Otros ensayos y resultados"),
 )
+
+
+def sample_photos(photo, metadata):
+    if measurement_method(metadata) == "expansion":
+        yield "foto", "Extensión · Diámetro 1" if metadata.get("diametro_1") else "Foto de extensión 1", photo
+        yield "foto_extension", "Extensión · Diámetro 2" if metadata.get("diametro_2") else "Foto de extensión 2", metadata.get("foto_extension")
+    else:
+        yield "foto", "Foto de asentamiento", photo
+    yield "foto_aire", "Foto del contenido de aire", metadata.get("foto_aire")
+    yield "foto_temperatura", "Foto de temperatura", metadata.get("foto_temperatura")
+
+
+def extension_calculation(reading, metadata):
+    if metadata.get("diametro_1") and metadata.get("diametro_2"):
+        return f"({metadata['diametro_1']} + {metadata['diametro_2']}) ÷ 2 = {measurement_label(reading, metadata)} cm"
+    return ""
 
 
 def additional_test_results(metadata):
@@ -1540,13 +1556,26 @@ def save_sample(form, user, identifier=None):
         raise ValueError("Selecciona un tipo de concreto válido.")
     method = CONCRETE_TYPES[type_key][1] if type_key else measurement_method(prior)
     metric, unit, default_tolerance, presets = MEASUREMENT_SETTINGS[method]
-    raw_reading = field("asentamiento", 8).replace(",", ".")
+    diameters = {}
+    if method == "expansion":
+        for key in ("diametro_1", "diametro_2"):
+            value = field(key, 6, False).replace(",", ".")
+            if value:
+                if not fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,2})?", value) or Decimal(value) <= 0:
+                    raise ValueError("Ingresa diámetros positivos en cm, con hasta dos decimales.")
+                diameters[key] = value
+    if len(diameters) == 1:
+        raise ValueError("Completa ambos diámetros para calcular la extensión.")
+    if diameters:
+        raw_reading = format(sum(map(Decimal, diameters.values())) / 2, "f")
+    else:
+        raw_reading = field("asentamiento", 8).replace(",", ".")
     if not fullmatch(r"[0-9]{1,4}(?:[.][0-9]{1,4})?", raw_reading):
         raise ValueError(f"Ingresa un valor numérico en {unit} para {metric.lower()}.")
     reading = Decimal(raw_reading)
     if not reading.is_finite() or reading < 0:
         raise ValueError(f"Ingresa un valor en {unit} mayor o igual a cero.")
-    if type_key and reading not in tuple(map(Decimal, presets)):
+    if type_key and not diameters and reading not in tuple(map(Decimal, presets)):
         unchanged = identifier is not None and method == measurement_method(prior) and reading == Decimal(prior_reading)
         if not unchanged:
             raise ValueError(f"Selecciona el valor medido de {metric.lower()} en la lista.")
@@ -1610,6 +1639,11 @@ def save_sample(form, user, identifier=None):
                 metadata[key] = raw
     metadata["tipo_concreto"] = type_key
     metadata["metodo_medicion"] = method
+    if method == "expansion":
+        metadata.update(diameters)
+        metadata["foto_extension"] = checked_evidence_photo(
+            "foto_extension", field("foto_extension", 1_200_000, False), prior.get("foto_extension", "")
+        )
     norms = list(dict.fromkeys(form.get("normas", [])))
     if any(code not in NORMS for code in norms) or len(norms) > len(NORMS):
         raise ValueError("Selecciona las normas del listado.")
@@ -2981,7 +3015,7 @@ def sector_control_rows(group):
         classifications.append(classification)
         if classification == "Fuera del intervalo":
             flagged.append(f"{row[0]:05d}")
-        documented += bool(metadata.get("foto_aire") or metadata.get("foto_temperatura") or row[6])
+        documented += any(source for _, _, source in sample_photos(row[6], metadata))
         samples += concrete_record_type(metadata) == "Asentamiento y muestra"
     rows = [
         ("Alcance del control", "", f"{len(group)} mediciones de concreto fresco y {samples} registros con toma de muestra."),
@@ -3206,7 +3240,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         f"{inside} dentro del intervalo, {outside} fuera y {missing} sin criterio comparable. "
         f"Se pudieron comparar {inside + outside} de {len(entries)} registros."
     ))
-    photo_count = sum(bool(row[6] or meta.get("foto_aire") or meta.get("foto_temperatura"))
+    photo_count = sum(any(source for _, _, source in sample_photos(row[6], meta))
                       for row, meta in entries)
     field_count = sum(bool(fundida_field_finding(meta)) for _, meta in entries)
     traceability_missing = sum(not row[2] or not meta.get("mezcla") or not
@@ -3257,6 +3291,8 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
                 ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
             ) if value)
             rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
+            if calculation := extension_calculation(reading, metadata):
+                rows.append(("Extensión promedio", "", calculation))
             rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
             if classification == "Fuera del intervalo":
                 follow_up_record = ("Se documentó una desviación del criterio de consistencia del registro. "
@@ -3304,14 +3340,9 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             if norm_summary(metadata):
                 rows.append(("Referencias consignadas", "", norm_summary(metadata)))
             rows.append(("Responsable del registro", "", record_designation(metadata, username)))
-            photos = (
-                (f"Foto de {metric.lower()}", photo),
-                ("Foto del contenido de aire", metadata.get("foto_aire")),
-                ("Foto de temperatura", metadata.get("foto_temperatura")),
-            )
             cards[title] = [
                 (label, image, origin + evidence_path(identifier, key, source))
-                for key, (label, source) in zip(PHOTO_LIMITS, photos)
+                for key, label, source in sample_photos(photo, metadata)
                 if source and (image := pdf_jpeg(source))
             ]
             sections.append((title, rows))
@@ -3478,6 +3509,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label class="wide">Identificación del elemento
 <input id="identificacion-elemento" readonly value="{escape(identification, quote=True)}" placeholder="Se completa con el elemento y la ubicación seleccionada"></label>
 <label>Tipo de concreto{type_options}</label>
+<fieldset class="wide sample-form sample-group" id="diametros" hidden disabled>
+<legend>Extensión promedio</legend>
+<label>Diámetro 1 (cm)<input name="diametro_1" inputmode="decimal" maxlength="6" value="{attr('diametro_1')}" placeholder="Ej. 60"></label>
+<label>Diámetro 2 (cm)<input name="diametro_2" inputmode="decimal" maxlength="6" value="{attr('diametro_2')}" placeholder="Ej. 63"></label>
+<output class="wide" id="promedio-extension" aria-live="polite"></output>
+</fieldset>
 <label><span id="medicion-etiqueta">{metric} · valor medido ({unit})</span>{measured_select}<span id="range-warning" class="range-alert" role="alert" hidden></span></label>
 {common_select("mezcla", "Diseño de mezcla", names, "Seleccionar diseño")}
 <label><span id="objetivo-etiqueta">{metric} · valor especificado ({unit})</span>{target_select}</label>
@@ -3487,6 +3524,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 <fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
+<div class="wide" id="foto-segunda" hidden>
+{photo_control("foto_extension", "Foto de extensión · Diámetro 2", values.get("foto_extension", [""])[0])}
+</div>
 <div class="wide" id="mark-editor" hidden>
 <input type="hidden" name="marca_foto" value="{attr('marca_foto')}">
 <p role="status" id="mark-help"></p>
@@ -3580,6 +3620,48 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const config = {measurement_config.replace("<", "\u003c")};
   const type = concreteForm.elements.tipo_concreto;
   let activeMethod = config.initialMethod;
+  const diameters = document.getElementById('diametros');
+  const diameterInputs = Array.from(diameters.querySelectorAll('input'));
+  const average = document.getElementById('promedio-extension');
+  const secondPhoto = document.getElementById('foto-segunda');
+  const readingSelect = concreteForm.elements.asentamiento;
+  function updateAverage() {{
+    const expansion = activeMethod === 'expansion';
+    diameters.hidden = diameters.disabled = secondPhoto.hidden = !expansion;
+    secondPhoto.querySelector('fieldset').disabled = !expansion;
+    const values = diameterInputs.map(input => input.value.trim().replace(',', '.'));
+    const calculating = expansion && values.some(Boolean);
+    const previous = readingSelect.querySelector('[data-average]');
+    if (previous) {{
+      previous.remove();
+      readingSelect.value = '';
+    }}
+    readingSelect.disabled = calculating;
+    readingSelect.hidden = calculating;
+    document.getElementById('medicion-etiqueta').hidden = calculating;
+    average.textContent = '(Diámetro 1 + Diámetro 2) ÷ 2';
+    const valid = values.map(v => /^[0-9]{{1,3}}(?:[.][0-9]{{1,2}})?$/.test(v) && Number(v) > 0);
+    diameterInputs.forEach((input, index) => {{
+      input.setCustomValidity(calculating && !valid[index] ? 'Ingresa un diámetro positivo con hasta dos decimales.' : '');
+    }});
+    if (!calculating) return;
+    readingSelect.value = '';
+    if (!valid.every(Boolean)) {{
+      average.textContent = 'Completa los dos diámetros en centímetros.';
+      return;
+    }}
+    const [a,b] = values.map(v => Math.round(Number(v) * 100));
+    const mean = String((a+b)/200);
+    const option = new Option(mean + ' cm', mean, true, true);
+    option.dataset.average = 'true';
+    readingSelect.add(option);
+    option.selected = true;
+    average.textContent = '(' + values.join(' + ') + ') ÷ 2 = ' + mean + ' cm';
+  }}
+  for (const input of diameterInputs) {{
+    input.addEventListener('input', updateAverage);
+    input.addEventListener('change', updateAverage);
+  }}
   function updateMeasurement() {{
     const method = config.types[type.value] || config.initialMethod;
     const [label, unit, tolerance, targets] = config.settings[method];
@@ -3603,7 +3685,8 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const shownTolerance = type.value ? tolerance : config.historicalTolerance;
     concreteForm.elements.tolerancia.value = shownTolerance;
     document.getElementById('tolerancia-visible').value = shownTolerance ? '±' + shownTolerance + ' ' + unit : 'Sin consignar';
-    document.getElementById('foto-titulo-foto').textContent = 'Foto de ' + label;
+    document.getElementById('foto-titulo-foto').textContent = method === 'expansion' ? 'Foto de extensión · Diámetro 1' : 'Foto de ' + label;
+    updateAverage();
     document.getElementById('medicion-etiqueta').textContent = label + ' · valor medido (' + unit + ')';
     document.getElementById('objetivo-etiqueta').textContent = label + ' · valor especificado (' + unit + ')';
   }}
@@ -3627,6 +3710,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const outside = comparable && Math.abs(reading - target) > tolerance;
     const state = !comparable ? 'pending' : outside ? 'alert' : 'ok';
     form.elements.asentamiento.dataset.result = state;
+    average.dataset.result = state;
     const warning = document.getElementById('range-warning');
     warning.hidden = !outside;
     if (outside) {{
@@ -3787,6 +3871,8 @@ def sample_report(sample_id, issued_by=""):
         if metadata.get(key):
             value = CONCRETE_TYPES.get(metadata[key], (metadata[key], ""))[0] if key == "tipo_concreto" else metadata[key]
             fields.append((label, value))
+    if calculation := extension_calculation(reading, metadata):
+        fields.append(("Extensión promedio", calculation))
     fields.extend(additional_test_results(metadata))
     def figure(key, label, source):
         if label == "Foto de asentamiento" and metadata.get("marca_foto"):
@@ -3799,11 +3885,7 @@ def sample_report(sample_id, issued_by=""):
                 f'<figcaption>{escape(label)}</figcaption></figure>')
 
     evidence = "".join(
-        figure(key, label, source) for key, (label, source) in zip(PHOTO_LIMITS, (
-            (f"Foto de {method.lower()}", photo),
-            ("Foto del contenido de aire", metadata.get("foto_aire")),
-            ("Foto de temperatura", metadata.get("foto_temperatura")),
-        )) if source
+        figure(key, label, source) for key, label, source in sample_photos(photo, metadata) if source
     )
     standards = norm_summary(metadata)
     concept = concrete_analysis(reading, metadata)
@@ -4395,7 +4477,10 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         for index, (label, photo, href) in enumerate(photos):
             column_width = 515 / len(photos)
             x, top, cell_height = 40 + index * column_width, y, height
-            if stack_secondary(photos):
+            if len(photos) == 4:
+                column_width, cell_height = 515 / 2, height / 2
+                x, top = 40 + (index % 2) * column_width, y - (index // 2) * cell_height
+            elif stack_secondary(photos):
                 if index == 0:
                     column_width = 312
                 else:
@@ -4430,6 +4515,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     def evidence_height(photos):
         if not photos:
             return 0
+        if len(photos) == 4:
+            return 390
         if stack_secondary(photos):
             return 310
         available_width = 515 / len(photos) - 16
