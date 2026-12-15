@@ -1123,12 +1123,11 @@ def technical_appearance(metadata):
 
 
 def guided_concept(metadata, comparison):
-    if comparison == "Dentro del intervalo":
-        return ACCEPTANCE_TEXT
     return " ".join(filter(None, (
         CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
         metadata.get("concepto_nota", "").strip(),
         CONCEPT_ACTIONS.get(metadata.get("concepto_accion"), "") if comparison == "Fuera del intervalo" else "",
+        ACCEPTANCE_TEXT if comparison == "Dentro del intervalo" else "",
     )))
 
 
@@ -1232,8 +1231,6 @@ def concrete_analysis(reading, metadata):
     context = f" para el diseño {design}" if design else ""
     reading_sentence = f"El control de consistencia del concreto fresco{context} registró un valor de {metric.lower()} de {measured_text}."
     result = concrete_comparison(reading, metadata)
-    if result == "Dentro del intervalo":
-        return ACCEPTANCE_TEXT
     if result == "Sin criterio comparable":
         assessment = "La medición queda documentada para trazabilidad. La evaluación frente al diseño requiere un objetivo y una tolerancia comparables."
     else:
@@ -1246,7 +1243,7 @@ def concrete_analysis(reading, metadata):
         assessment = (
             f"La lectura {movement} ({target:.2f} {unit}). "
             f"Frente al intervalo de control de {lower:.2f} a {upper:.2f} {unit}, "
-            "la lectura presenta una desviación respecto al criterio consignado."
+            f"la lectura {'se encuentra dentro del criterio consignado' if result == 'Dentro del intervalo' else 'presenta una desviación respecto al criterio consignado'}."
         )
     shape = metadata.get("forma", "").strip()
     shape_note = f"Se registró una forma {shape.lower().rstrip('.')}." if shape else ""
@@ -1272,6 +1269,7 @@ def concrete_analysis(reading, metadata):
         f"Seguimiento. {action}" if action else "",
         metadata.get("concepto_nota", "").strip(),
         metadata.get("dictamen", "").strip(),
+        ACCEPTANCE_TEXT if result == "Dentro del intervalo" else "",
     )))
 
 
@@ -2638,8 +2636,6 @@ def engineering_criterion(reading, metadata):
         pending = " y ".join(missing) or "criterio de control"
         return f"{observed} Resultado sin clasificación. Validar {pending} con la ficha de mezcla y la especificación aplicable."
 
-    if classification == "Dentro del intervalo":
-        return ACCEPTANCE_TEXT
     target = measurement_value(metadata["objetivo"], metadata)
     tolerance = measurement_value(metadata["tolerancia"], metadata)
     low, high = max(Decimal(0), target - tolerance), target + tolerance
@@ -2648,8 +2644,10 @@ def engineering_criterion(reading, metadata):
                f"Intervalo consignado: {low:.2f} a {high:.2f} {unit}. Desviación frente al objetivo: {delta:+.2f} {unit}.")
     if measured < low:
         result = f"Lectura fuera del intervalo: {low - measured:.2f} {unit} por debajo del límite inferior."
-    else:
+    elif measured > high:
         result = f"Lectura fuera del intervalo: {measured - high:.2f} {unit} por encima del límite superior."
+    else:
+        result = "Lectura dentro del intervalo consignado para el control de consistencia. " + ACCEPTANCE_TEXT
     return f"{observed} {details} {result}"
 
 
@@ -3002,7 +3000,8 @@ def fundida_report(day, issued_by=""):
                 follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                     "de la fuente antes de cerrar la evaluación.")
             else:
-                follow_up_record = ""
+                follow_up_record = ("La lectura es compatible con el intervalo registrado. Su interpretación se limita "
+                                    "al ensayo de consistencia y debe vincularse con los demás controles del bache.")
             if follow_up_record and fundida_field_finding(metadata):
                 follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
             if follow_up_record:
@@ -3347,19 +3346,15 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const outside = comparable && Math.abs(reading - target) > tolerance;
     corrections.hidden = corrections.disabled = !outside;
     nextStep.hidden = form.elements.concepto_accion.disabled = !outside;
-    if (!outside) {{
-      preview.textContent = comparable ? {json.dumps(ACCEPTANCE_TEXT, ensure_ascii=False)}
-        : 'Para evaluar la consistencia se necesitan la medición, el valor especificado y la tolerancia.';
-      return;
-    }}
     const observation = form.elements.concepto_observacion.selectedOptions[0];
     const action = form.elements.concepto_accion.selectedOptions[0];
     preview.textContent = [
       measured ? config.settings[activeMethod][0] + ': ' + form.elements.asentamiento.selectedOptions[0].textContent + '.' : '',
       ...Object.entries(controls).map(([key, phrases]) => phrases[form.elements[key].value] || ''),
       observationPhrases[observation?.value] || '',
-      actionPhrases[action?.value] || '',
-      'El resultado está fuera del intervalo de tolerancia.'
+      outside ? actionPhrases[action?.value] || '' : '',
+      !comparable ? 'Para evaluar la consistencia se necesitan la medición, el valor especificado y la tolerancia.'
+        : outside ? 'El resultado está fuera del intervalo de tolerancia.' : {json.dumps(ACCEPTANCE_TEXT, ensure_ascii=False)}
     ].filter(Boolean).join(' ');
   }}
   form.addEventListener('input', updateConcept);
