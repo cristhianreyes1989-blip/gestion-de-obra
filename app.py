@@ -251,6 +251,11 @@ dd { margin:.25rem 0 0; overflow-wrap:anywhere; }
 #mark-editor .measure-photo { touch-action:none; cursor:crosshair; user-select:none; }
 #mark-editor img { pointer-events:none; }
 #mark-editor p { margin:.45rem 0; }
+#mark-editor .scale-point { position:absolute; width:15px; height:15px; border:2px solid white; border-radius:50%; background:#ed6907; transform:translate(-50%,-50%); box-shadow:0 0 0 1px #69340a; }
+#mark-editor .verify-reading { display:flex; align-items:center; gap:.6rem; padding:.8rem; background:#fff2df; text-align:left; }
+#mark-editor .verify-reading input { width:1.3rem; min-height:1.3rem; flex:none; }
+#mark-editor select { max-width:25rem; margin:auto; }
+#estimate { display:block; font-size:1.15rem; margin:.6rem auto; font-weight:700; }
 #informe.sample-report .measure-photo img { width:auto; height:auto; max-height:var(--photo-height, 16rem); }
 #informe.sample-report .measure-photo b { font-size:9pt; }
 #informe.sample-report .sample-report-photos:has(figure:only-child) { grid-template-columns:1fr; }
@@ -1487,6 +1492,27 @@ FLUIDITY_OPTIONS = ("Baja", "Media", "Alta", "No evaluada")
 ASPECT_OPTIONS = ("Homogéneo", "Con segregación visible", "Con exudación visible", "No evaluado")
 
 
+TAPE_MARKS = {
+    "50": "5 cm", "100": "10 cm", "150": "15 cm", "200": "20 cm", "250": "25 cm",
+    "50.8": "2 pulgadas", "101.6": "4 pulgadas", "152.4": "6 pulgadas", "203.2": "8 pulgadas",
+}
+
+
+def photo_reading(mark, reference, scale_mm):
+    if scale_mm not in TAPE_MARKS or not fullmatch(r"[0-9]{1,5},[0-9]{1,5}", reference):
+        raise ValueError("Selecciona y marca una graduación visible del flexómetro.")
+    x, tick = map(int, reference.split(","))
+    _, zero, _, rod = map(int, mark.split(","))
+    if max(x, tick) > 10000 or zero - tick < 500:
+        raise ValueError("Elige una graduación más alejada del cero o toma la foto más cerca.")
+    # Both distances use the same vertical scale. Round to the nearest quarter inch.
+    numerator = (zero - rod) * int(Decimal(scale_mm) * 10) * 4
+    denominator = (zero - tick) * 254
+    if numerator > 48 * denominator:
+        raise ValueError("La estimación supera 12 pulgadas. Revisa la escala y los puntos.")
+    return Decimal((2 * numerator + denominator) // (2 * denominator)) / 4
+
+
 def checked_photo(data):
     if data and (not data.startswith(PHOTO_PREFIX) or pdf_jpeg(data) is None):
         raise ValueError("Selecciona una fotografía JPEG válida.")
@@ -1740,6 +1766,15 @@ def save_sample(form, user, identifier=None):
             if max(x1, y1, x2, y2) > 10000 or y1 < y2:
                 raise ValueError("Marca primero el concreto y luego el borde inferior de la varilla.")
             metadata["marca_foto"] = mark
+        reference = field("marca_escala", 11, False)
+        if reference:
+            if not metadata.get("marca_foto"):
+                raise ValueError("Completa los puntos de la medición en la foto.")
+            scale_mm = field("escala_mm", 5)
+            estimate = photo_reading(mark, reference, scale_mm)
+            if reading != estimate or field("lectura_verificada", 2, False) != "si":
+                raise ValueError("Confirma la lectura con la medida de campo o selecciona la medida manual.")
+            metadata.update(marca_escala=reference, escala_mm=scale_mm, lectura_verificada="si")
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
             changed = db.execute("""
@@ -1818,19 +1853,60 @@ MARK_SCRIPT = """
   const help = document.getElementById('mark-help');
   const dots = overlay.querySelectorAll('circle');
   let points = /^([0-9]{1,5},){3}[0-9]{1,5}$/.test(field.value) ? field.value.split(',').map(Number) : [];
+  const scaleControl = form.elements.escala_mm;
+  const scaleField = form.elements.marca_escala;
+  const verify = form.elements.lectura_verificada;
+  const estimate = document.getElementById('estimate');
+  const scaleDot = document.createElement('span');
+  scaleDot.className = 'scale-point';
+  surface.append(scaleDot);
+  if (points.length === 4 && /^[0-9]{1,5},[0-9]{1,5}$/.test(scaleField.value)) {
+    points.push(...scaleField.value.split(',').map(Number));
+  }
   let dragging = null;
+  function refreshEstimate() {
+    verify.checked = false;
+    if (activeMethod === 'slump' && photo.value && scaleControl.value && points.length === 6) {
+      const numerator = (points[1]-points[3]) * Math.round(Number(scaleControl.value)*10) * 4;
+      const denominator = (points[1]-points[5]) * 254;
+      const inches = Math.round(numerator/denominator)/4;
+      readingSelect.value = numerator > 48 * denominator ? '' : String(inches);
+    } else if (scaleField.value && activeMethod === 'slump') {
+      readingSelect.value = '';
+    }
+    updateConcept();
+  }
   function showMark(state) {
     const enabled = activeMethod === 'slump' && !!photo.value;
     editor.hidden = !enabled;
     card.querySelector('.photo-zone').hidden = enabled;
+    const calibrated = enabled && !!scaleControl.value && points.length === 6;
+    scaleField.value = calibrated ? points.slice(4).join(',') : '';
+    verify.required = calibrated && !!readingSelect.value;
+    verify.disabled = verify.parentElement.hidden = !verify.required;
+    scaleDot.hidden = !calibrated;
     if (!enabled) return;
     if (picture.getAttribute('src') !== photo.value) picture.src = photo.value;
-    const complete = points.length === 4;
-    field.value = complete ? points.join(',') : 'clear';
+    const complete = points.length >= 4;
+    field.value = complete ? points.slice(0,4).join(',') : 'clear';
+    document.getElementById('photo-advice').hidden = !scaleControl.value;
+    estimate.textContent = '';
+    if (calibrated) {
+      estimate.textContent = readingSelect.value ? 'Estimación · ' + readingSelect.selectedOptions[0].textContent :
+        'La estimación supera 12 pulgadas. Revisa los puntos y la escala.';
+    }
+    estimate.dataset.result = state;
+    if (calibrated) {
+      scaleDot.style.left = (points[4]/100) + '%';
+      scaleDot.style.top = (points[5]/100) + '%';
+    }
     overlay.style.display = points.length ? 'block' : 'none';
     const [x, y, endX = x, endY = y] = points;
-    help.textContent = complete ? 'Arrastra los extremos para ajustar la línea.' :
-      points.length ? '2. Toca el borde inferior de la varilla.' : '1. Toca la parte más alta del concreto asentado.';
+    if (!points.length) help.textContent = scaleControl.value ?
+      '1. Toca el cero del flexómetro donde apoya sobre el concreto.' : '1. Toca el punto de medición sobre el concreto.';
+    else if (!complete) help.textContent = '2. Toca la parte inferior de la varilla sobre ese punto.';
+    else if (scaleControl.value && !calibrated) help.textContent = '3. Toca la marca de ' + scaleControl.selectedOptions[0].textContent + ' en el flexómetro.';
+    else help.textContent = 'Arrastra los puntos para ajustar la medición.';
     badge.hidden = !complete || !form.elements.asentamiento.value;
     badge.dataset.result = state;
     if (!points.length) return;
@@ -1854,9 +1930,22 @@ MARK_SCRIPT = """
     points = [];
     dragging = null;
     field.value = 'clear';
-    showMark(form.elements.asentamiento.dataset.result);
+    refreshEstimate();
   }
-  card.addEventListener('photochange', resetMark);
+  scaleControl.addEventListener('change', () => {
+    points = points.slice(0,4);
+    refreshEstimate();
+  });
+  readingSelect.addEventListener('change', () => {
+    if (activeMethod !== 'slump') return;
+    points = points.slice(0,4);
+    scaleControl.value = '';
+    verify.checked = false;
+  });
+  card.addEventListener('photochange', () => {
+    if (photo.value && !scaleControl.value) scaleControl.value = '100';
+    resetMark();
+  });
   document.getElementById('reset-mark').onclick = resetMark;
   function position(event) {
     const rect = picture.getBoundingClientRect();
@@ -1871,18 +1960,24 @@ MARK_SCRIPT = """
       help.textContent = 'La varilla debe quedar arriba del concreto. Ajusta el punto.';
       return;
     }
+    const tick = index === 4 ? y : points[5];
+    if (tick !== undefined && (index === 0 ? y : points[1]) - tick < 500) {
+      help.textContent = 'Toca una graduación por encima del cero, con suficiente separación.';
+      return;
+    }
     points[index] = x;
     points[index+1] = y;
-    showMark(form.elements.asentamiento.dataset.result);
+    refreshEstimate();
   }
   surface.onpointerdown = event => {
     if (dragging || !picture.naturalWidth) return;
     event.preventDefault();
     let index = points.length;
-    if (index === 4) {
+    if (index === 6 || (index === 4 && !scaleControl.value)) {
       const [x,y] = position(event);
       const distance = i => Math.hypot((points[i]-x)*picture.width, (points[i+1]-y)*picture.height);
       index = distance(0) < distance(2) ? 0 : 2;
+      if (points.length === 6 && distance(4) < distance(index)) index = 4;
     }
     dragging = {index, id:event.pointerId};
     surface.setPointerCapture(event.pointerId);
@@ -3293,6 +3388,9 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
             if calculation := extension_calculation(reading, metadata):
                 rows.append(("Extensión promedio", "", calculation))
+            if metadata.get("lectura_verificada") == "si":
+                rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
+                             + TAPE_MARKS[metadata["escala_mm"]] + "."))
             rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
             if classification == "Fuera del intervalo":
                 follow_up_record = ("Se documentó una desviación del criterio de consistencia del registro. "
@@ -3529,8 +3627,14 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 </div>
 <div class="wide" id="mark-editor" hidden>
 <input type="hidden" name="marca_foto" value="{attr('marca_foto')}">
+<label>Graduación de referencia del flexómetro
+{select_options("escala_mm", TAPE_MARKS.items(), values.get("escala_mm", ["100"])[0], "Usar medida manual")}</label>
+<input type="hidden" name="marca_escala" value="{attr('marca_escala')}">
+<p id="photo-advice">Toma la foto de frente, con el flexómetro vertical. El cero, la graduación elegida y el borde inferior de la varilla deben verse con claridad.</p>
 <p role="status" id="mark-help"></p>
 {marked_photo("")}
+<output id="estimate" aria-live="polite"></output>
+<label class="verify-reading" hidden><input type="checkbox" name="lectura_verificada" value="si" {"checked" if values.get("lectura_verificada") == ["si"] else ""}>Confirmo que coincide con la lectura de campo.</label>
 <div><button type="button" id="reset-mark">Volver a marcar</button></div>
 </div>
 {choices("hacer_muestra", "campos-muestra", "¿Se va a hacer una muestra de concreto?")}
@@ -3682,6 +3786,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
       if (allowed.some(([value]) => value === previous)) control.value = previous;
     }}
     activeMethod = method;
+    if (!sameMethod) resetMark();
     const shownTolerance = type.value ? tolerance : config.historicalTolerance;
     concreteForm.elements.tolerancia.value = shownTolerance;
     document.getElementById('tolerancia-visible').value = shownTolerance ? '±' + shownTolerance + ' ' + unit : 'Sin consignar';
@@ -3873,6 +3978,8 @@ def sample_report(sample_id, issued_by=""):
             fields.append((label, value))
     if calculation := extension_calculation(reading, metadata):
         fields.append(("Extensión promedio", calculation))
+    if metadata.get("lectura_verificada") == "si":
+        fields.append(("Lectura fotográfica", "Confirmada en campo · Referencia de " + TAPE_MARKS[metadata["escala_mm"]]))
     fields.extend(additional_test_results(metadata))
     def figure(key, label, source):
         if label == "Foto de asentamiento" and metadata.get("marca_foto"):
