@@ -236,6 +236,10 @@ th,td { text-align:left; padding:.7rem; border-bottom:1px solid var(--line); ove
 th { background:#fff2e3; }
 dt { font-weight:700; }
 dd { margin:.25rem 0 0; overflow-wrap:anywhere; }
+.sample-form select[name="asentamiento"]:valid, .concrete-screen #informe .reading, #informe.sample-report .reading, td.measured-value {
+  color:#bd1125; font-weight:800; print-color-adjust:exact; -webkit-print-color-adjust:exact;
+}
+td.measured-value { white-space:nowrap; font-size:1.1em; }
 .reading { font-size:2.7rem; font-weight:800; color:var(--accent); margin:.25rem 0 1rem; }
 .notes { white-space:pre-wrap; overflow-wrap:anywhere; }
 .sample-group { min-width:0; border:1px solid var(--line); border-radius:.65rem; padding:1rem; }
@@ -916,6 +920,22 @@ MEASUREMENT_SETTINGS = {
     "slump": ("Asentamiento", "in", "1", tuple(str(Decimal(i) / 4) for i in range(49))),
     "expansion": ("Expansión", "cm", "5", tuple(str(i) for i in range(30, 81))),
 }
+
+
+def measured_value_text(value, unit):
+    if unit == "cm":
+        return f"{value} cm"
+    amount = Decimal(value)
+    whole = int(amount)
+    rest = amount - whole
+    fraction = {Decimal("0.25"): "¼", Decimal("0.5"): "½", Decimal("0.75"): "¾"}.get(rest)
+    if fraction:
+        value = f"{whole} {fraction}" if whole else fraction
+    return f'{value}″'
+
+
+def measured_label(reading, metadata):
+    return measured_value_text(measurement_label(reading, metadata), measurement_settings(metadata)[1])
 
 
 def measurement_option(value, unit):
@@ -2562,7 +2582,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
         """, (day,)).fetchall()
     rows = "".join(
         f'<tr><td>{escape(hour)}</td><td>{escape(remision) or "—"}</td>'
-        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td>{measurement_label(reading, json.loads(metadata))} {measurement_settings(json.loads(metadata))[1]}</td>'
+        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td class="measured-value">{measured_label(reading, json.loads(metadata))}</td>'
         f'<td>{concrete_record_type(json.loads(metadata))}</td>'
         f'<td>{actions(sample_id, revision)}</td></tr>'
         for sample_id, hour, remision, element, reading, metadata, revision in recent
@@ -2981,9 +3001,9 @@ def fundida_report(day, issued_by=""):
         for row, metadata in group:
             identifier, hour, remision, element, reading, notes, photo, username = row
             metric, unit, _, _ = measurement_settings(metadata)
-            title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}  |  {measurement_label(reading, metadata)} {unit}"
+            title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}"
             classification = concrete_comparison(reading, metadata)
-            card_statuses[title] = classification
+            card_statuses[title] = (classification, metric, measured_label(reading, metadata))
             concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
             details = [concrete_type]
             details.extend(f"{label}: {value}" for label, value in (
@@ -3158,12 +3178,16 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     measured = values.get("asentamiento", [""])[0]
     def options_for(value, options, suffix):
         return select_options(
-            value, ((option, measurement_option(option, suffix)) for option in options),
+            value, ((option, measured_value_text(option, suffix) if value == "asentamiento" else measurement_option(option, suffix)) for option in options),
             measured if value == "asentamiento" else specified,
         )
     target_select = options_for("objetivo", measurement_choices(presets, specified), unit)
     measured_select = options_for("asentamiento", measurement_choices(presets, measured), unit).replace("<select ", "<select required ", 1)
     measurement_config = json.dumps({
+        "measuredLabels": {
+            key: {value: measured_value_text(value, suffix) for value in options}
+            for key, (_, suffix, _, options) in MEASUREMENT_SETTINGS.items()
+        },
         "types": {key: data[1] for key, data in CONCRETE_TYPES.items()},
         "settings": {
             key: (label, suffix, tolerance, [(value, measurement_option(value, suffix)) for value in options])
@@ -3316,7 +3340,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
         allowed.push(initial);
         allowed.sort((a, b) => Number(a[0]) - Number(b[0]));
       }}
-      control.replaceChildren(new Option('Seleccionar', ''), ...allowed.map(([value, text]) => new Option(text, value)));
+      const measuredLabels = config.measuredLabels[method];
+      control.replaceChildren(new Option('Seleccionar', ''), ...allowed.map(([value, text]) =>
+        new Option(control.name === 'asentamiento' ? measuredLabels[value] ?? text : text, value)));
       if (allowed.some(([value]) => value === previous)) control.value = previous;
     }}
     activeMethod = method;
@@ -3521,7 +3547,7 @@ def sample_report(sample_id, issued_by=""):
 </div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
 {element_silhouette(metadata["tipo_elemento"]) if metadata.get("tipo_elemento") in ("cimentacion", "columna_pantalla") else ""}
-<div><span>Valor medido</span><p class="reading">{escape(measurement_label(reading, metadata))} {escape(unit)}</p></div>
+<div><span>Valor medido</span><p class="reading">{escape(measured_label(reading, metadata))}</p></div>
 <div><span>Valor especificado</span><b>{escape(f"{specified} {unit}" if specified else "Sin consignar")}</b></div>
 </div>
 {report_fields(fields)}
@@ -4020,7 +4046,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         for index, (title, rows) in enumerate(sections):
             photos = cards.get(title, [])
             photo_height = evidence_height(photos)
-            status = card_statuses.get(title)
+            status, metric, measured = card_statuses.get(title, ("", "", ""))
             badge_height = 15 if status else 0
             block_header = title_height + badge_height
             wrapped = [(split_report_lines(label, 29), split_report_lines(value, 71))
@@ -4046,6 +4072,11 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 top = y
                 commands.append(f"{heading} rg 40 {y-title_height} 515 {title_height} re f".encode())
                 commands.append(pdf_text(48, y-13, title + (" (continuación)" if continued else ""), 10, "F2"))
+                if status:
+                    commands.append(pdf_text(360, y-13, metric + " medido" if metric == "Asentamiento" else "Expansión medida", 9, "F2"))
+                    # Helvetica WinAnsi uses the straight inch mark.
+                    value = measured.replace("″", '"')
+                    commands.append(pdf_text(470, y-14, value, 13, "F2", "0.74 0.06 0.14"))
                 y -= title_height
                 if status:
                     color = "0.63 0.18 0.12" if status == "Fuera del intervalo" else "0.54 0.29 0.06"
