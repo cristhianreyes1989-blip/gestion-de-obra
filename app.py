@@ -906,6 +906,25 @@ def mix_resistance(name):
     return row[0] if row else ""
 
 
+DOSIS = {"cemento":"Cemento", "arena":"Arena", "grava":"Grava", "agua":"Agua",
+         "adiflow":"Adiflow H264", "adicontrol":"Adicontrol 142"}
+
+
+def dose_fields(values):
+    fields = []
+    for key, label in DOSIS.items():
+        raw = escape(values.get(key, [""])[0], quote=True)
+        unit = "kg/m³" if key in ("cemento", "arena", "grava") else "L/m³"
+        fields.append(f'<label>{label} ({unit})<input inputmode="decimal" name="{key}" maxlength="11" value="{raw}" placeholder="0,00"></label>')
+    return '<fieldset class="wide sample-form sample-group"><legend>Dosificación por m³</legend>' + "".join(fields) + '</fieldset>'
+
+
+def dose_summary(raw):
+    items = json.loads(raw)
+    return "".join(f'<div>{label} · {escape(items[key])} {"kg/m³" if key in ("cemento","arena","grava") else "L/m³"}</div>'
+                   for key,label in DOSIS.items() if key in items)
+
+
 def concrete_admin_update(accounts, form):
     def value(key):
         return form.get(key, [""])[0].strip()
@@ -915,9 +934,16 @@ def concrete_admin_update(accounts, form):
         name, strength = value("nombre_diseno"), value("resistencia_diseno")
         if not 1 <= len(name) <= 100 or len(strength) > 60:
             raise ValueError("Escribe un nombre de diseño y una resistencia válida si aplica.")
+        doses = {}
+        for key,label in DOSIS.items():
+            amount = value(key).replace(",", ".")
+            if amount:
+                if not fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,4})?", amount):
+                    raise ValueError(f"{label} requiere una cantidad no negativa con hasta cuatro decimales.")
+                doses[key] = amount
         try:
             with connect(SAMPLES_DB) as db:
-                db.execute("INSERT INTO concrete_designs(name, resistance) VALUES (?, ?)", (name, strength))
+                db.execute("INSERT INTO concrete_designs(name, resistance, doses) VALUES (?, ?, ?)", (name, strength, json.dumps(doses)))
         except IntegrityError:
             raise ValueError("Ya existe un diseño con ese nombre.") from None
     elif action == "cargo":
@@ -1428,6 +1454,8 @@ def init_samples():
             )
         """)
         db.execute("CREATE TABLE IF NOT EXISTS concrete_designs (name TEXT PRIMARY KEY COLLATE NOCASE, resistance TEXT NOT NULL DEFAULT '')")
+        if "doses" not in {col[1] for col in db.execute("PRAGMA table_info(concrete_designs)")}:
+            db.execute("ALTER TABLE concrete_designs ADD COLUMN doses TEXT NOT NULL DEFAULT '{}'")
         db.execute("""
             CREATE TABLE IF NOT EXISTS concrete_strength (
                 id INTEGER PRIMARY KEY, design TEXT NOT NULL, specimen TEXT NOT NULL COLLATE NOCASE,
@@ -1755,6 +1783,33 @@ def save_sample(form, user, identifier=None):
     metadata.update(correcciones_realizadas=actions, soporte_correccion=support,
                     correcciones_usuario=author, correcciones_fecha=recorded_at)
     photo = checked_evidence_photo("foto", field("foto", 1_200_000, False), prior_photo)
+    if method == "expansion":
+        for i,src in enumerate((photo, metadata["foto_extension"]),1):
+            line = field(f"linea{i}",24,False)
+            tick = field(f"tick{i}",11,False)
+            scale = field(f"regla{i}",3,False)
+            if not src or not line:
+                continue
+            if not diameters or not fullmatch(r"(?:[0-9]{1,5},){3}[0-9]{1,5}",line):
+                raise ValueError("Completa ambos diámetros y revisa las marcas.")
+            coords = list(map(int,line.split(",")))
+            x,y,a,b = coords
+            if max(coords)>10000 or max(abs(a-x),abs(b-y))<100:
+                raise ValueError("Marca los dos extremos de la torta.")
+            metadata[f"linea{i}"] = line
+            metadata[f"regla{i}"] = scale
+            if scale:
+                if scale not in {str(n) for n in range(10,101,10)} or not fullmatch(r"[0-9]{1,5},[0-9]{1,5}",tick):
+                    raise ValueError(f"Marca la graduación del diámetro {i}.")
+                u,v = map(int,tick.split(","))
+                span,ref = (a-x,u-x) if abs(a-x)>=abs(b-y) else (b-y,v-y)
+                if max(u,v)>10000 or abs(ref)<500 or span*ref<=0 or abs((a-x)*(v-y)-(b-y)*(u-x))>500*abs(span):
+                    raise ValueError("Revisa la alineación del flexómetro y sus marcas.")
+                expected = (2*abs(span)*int(scale)*10+abs(ref))//(2*abs(ref))
+                if Decimal(diameters[f"diametro_{i}"])*10 != expected or field(f"ver_d{i}",3,False)!="si":
+                    raise ValueError(f"Confirma el diámetro {i} con la lectura en campo.")
+                metadata[f"tick{i}"] = tick
+                metadata[f"ver_d{i}"] = "si"
     if photo and method == "slump":
         mark = field("marca_foto", 24, False)
         if "marca_foto" not in form and prior_photo == photo:
@@ -1795,6 +1850,26 @@ def save_sample(form, user, identifier=None):
         """, (day, hour, remision, elemento, format(reading, "f"), notes, photo, user,
               json.dumps(metadata, ensure_ascii=False)))
         return result.lastrowid
+
+
+def diameter_label(metadata, i):
+    val = metadata.get(f"diametro_{i}")
+    return f"{val} cm" if val else ""
+
+
+def diameter_editor(i, values):
+    def val(key, default=""):
+        return escape(values.get(key+str(i), [default])[0], quote=True)
+    options = select_options(f"regla{i}", [(str(n),f"{n} cm") for n in range(10,101,10)],val("regla","30"),"Ingresar diámetro manualmente")
+    return f"""
+    <fieldset class="wide" id="diam-editor{i}" hidden disabled style="text-align:center">
+    <legend>Medir diámetro {i}</legend><label>Graduación visible del flexómetro{options}</label>
+    <input type="hidden" name="linea{i}" value="{val('linea')}">
+    <input type="hidden" name="tick{i}" value="{val('tick')}">
+    <p role="status"></p>{marked_photo("")}
+    <div><button type="button">Volver a marcar</button></div>
+    <label><input type="checkbox" name="ver_d{i}" value="si" style="width:auto" {"checked" if val("ver_d")=="si" else ""}> Confirmo el diámetro {i} con la lectura en campo</label>
+    </fieldset>"""
 
 
 def marked_photo(source, mark="", label="", state="pending"):
@@ -1840,6 +1915,74 @@ def photo_control(key, title, value=""):
 """
 
 
+
+DIAMETER_SCRIPT = """  const diameterViews=diameterInputs.map((input,index)=>{
+    const i=index+1, box=document.getElementById('diam-editor'+i);
+    const src=form.elements[index?'foto_extension':'foto'], parent=src.closest('[data-photo]');
+    const line=form.elements['linea'+i], tick=form.elements['tick'+i], scale=form.elements['regla'+i], check=form.elements['ver_d'+i];
+    const surface=box.querySelector('.measure-photo'), img=surface.querySelector('img'), svg=surface.querySelector('svg'), badge=surface.querySelector('b');
+    const tip=box.querySelector('p'), dot=document.createElement('span');
+    dot.style.cssText='position:absolute;background:#f70;border:2px solid white;border-radius:50%;width:14px;height:14px;transform:translate(-50%,-50%);pointer-events:none';
+    surface.append(dot);
+    img.alt='Extensión · Diámetro '+i;
+    surface.style.touchAction='none';
+    surface.style.cursor='crosshair';
+    img.draggable=false;
+    let p=line.value?line.value.split(',').map(Number):[];
+    if(tick.value && p.length===4)p.push(...tick.value.split(',').map(Number));
+    const pct=n=>n/100+'%';
+    function change(){
+      check.checked=false;
+      if(scale.value){
+        input.value='';
+        if(p.length===6){
+          const [x,y,a,b,u,v]=p, dx=a-x,dy=b-y;
+          const [span,ref]=Math.abs(dx)>=Math.abs(dy)?[dx,u-x]:[dy,v-y];
+          if(Math.abs(ref)>=500 && span*ref>0 && Math.abs(dx*(v-y)-dy*(u-x))<=500*Math.abs(span)){
+            const n=Math.floor((2*Math.abs(span)*Number(scale.value)*10+Math.abs(ref))/(2*Math.abs(ref)));
+            if(n>0 && n<10000)input.value=String(n/10);
+          }
+        }
+      }
+      updateAverage();updateConcept();
+    }
+    surface.onpointerdown=e=>{
+      if(!e.isPrimary)return;
+      e.preventDefault();
+      const rect=img.getBoundingClientRect(), norm=v=>Math.round(Math.max(0,Math.min(1,v))*10000);
+      const x=norm((e.clientX-rect.left)/rect.width),y=norm((e.clientY-rect.top)/rect.height);
+      if(p.length===(scale.value?6:4))p=[];
+      if(p.length===2 && Math.max(Math.abs(x-p[0]),Math.abs(y-p[1]))<100)return;
+      p.push(x,y);change();
+    };
+    scale.onchange=()=>{p=p.slice(0,4);change()};
+    input.addEventListener('input',()=>{if(p.length){scale.value='';p=p.slice(0,4);check.checked=false;}});
+    box.querySelector('button').onclick=()=>{p=[];change()};
+    parent.addEventListener('photochange',()=>{if(p.length)input.value='';p=[];check.checked=false;updateAverage();updateConcept()});
+    return state=>{
+      const enabled=activeMethod==='expansion' && !!src.value;
+      box.disabled=box.hidden=!enabled;
+      if(index || activeMethod==='expansion')parent.querySelector('.photo-zone').hidden=enabled;
+      if(!enabled)return;
+      if(img.getAttribute('src')!==src.value)img.src=src.value;
+      const [x,y,a,b,u,v]=p, full=p.length>=4;
+      line.value=full?p.slice(0,4).join(','):'';
+      tick.value=p.length===6?p.slice(4).join(','):'';
+      check.required=!!(p.length && scale.value);
+      check.disabled=check.parentElement.hidden=!check.required;
+      check.setCustomValidity(check.required && (!tick.value || !input.value)?'Completa las marcas del diámetro '+i:'');
+      tip.textContent=!p.length?'Toca el borde de la torta donde está el cero del flexómetro.':!full?'Toca el borde opuesto sobre el mismo diámetro.':scale.value && !tick.value?'Toca la marca de '+scale.value+' cm desde el cero.':input.value?'Diámetro '+i+' · '+input.value+' cm':scale.value?'Revisa la alineación y vuelve a marcar.':'Ingresa el diámetro en cm arriba.';
+      dot.hidden=!p.length || p.length===4;
+      if(!dot.hidden){dot.style.left=pct(u??x);dot.style.top=pct(v??y)}
+      svg.style.display=full?'block':'none';badge.hidden=!full || !input.value;
+      if(!full)return;
+      svg.querySelectorAll('line').forEach(l=>[x,y,a,b].forEach((n,j)=>l.setAttribute(['x1','y1','x2','y2'][j],pct(n))));
+      svg.querySelectorAll('circle').forEach((c,j)=>{c.setAttribute('cx',pct(p[2*j]));c.setAttribute('cy',pct(p[2*j+1]))});
+      badge.textContent=input.value+' cm';badge.dataset.result=state;
+      badge.style.left=pct((x+a)/2);badge.style.top=pct((y+b)/2);badge.classList.toggle('left',x+a>10000);
+    };
+  });
+"""
 
 MARK_SCRIPT = """
   const editor = document.getElementById('mark-editor');
@@ -3262,10 +3405,10 @@ def concrete_design_page(token, saved=False, error="", values=None):
     name = escape(values.get("nombre_diseno", [""])[0], quote=True)
     resistance = escape(values.get("resistencia_diseno", [""])[0], quote=True)
     with connect(SAMPLES_DB) as db:
-        designs = db.execute("SELECT name, resistance FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
+        designs = db.execute("SELECT name, resistance, doses FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
     registered = "".join(
-        f'<li><b>{escape(label)}</b>{(" · " + escape(value)) if value else ""}</li>'
-        for label, value in designs
+        f'<li><b>{escape(label)}</b>{(" · " + escape(value)) if value else ""}{dose_summary(doses)}</li>'
+        for label, value, doses in designs
     ) or "<li>Aún no hay diseños registrados.</li>"
     return f"""
 <a class="back" href="/concreto">Volver a Concreto</a>
@@ -3286,6 +3429,7 @@ def concrete_design_page(token, saved=False, error="", values=None):
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 <label>Nombre del diseño<input name="nombre_diseno" list="mix-name-options" maxlength="100" value="{name}" required></label>
 <label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" list="mix-strength-options" maxlength="60" value="{resistance}" placeholder="Ej. 4000 psi"></label>
+{dose_fields(values)}
 <datalist id="mix-name-options"></datalist><datalist id="mix-strength-options"></datalist>
 <div class="wide"><button type="submit">Guardar diseño de mezcla</button></div></form></section>
 <section class="module"><h2>Diseños disponibles para el laboratorista</h2><ul>{registered}</ul></section>
@@ -3377,7 +3521,8 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             metric, unit, _, _ = measurement_settings(metadata)
             title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}"
             classification = concrete_comparison(reading, metadata)
-            card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto"))
+            card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto") or {
+                f"Extensión · Diámetro {i}": (metadata.get(f"linea{i}"),diameter_label(metadata,i)) for i in (1,2)})
             concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
             details = [concrete_type]
             details.extend(f"{label}: {value}" for label, value in (
@@ -3622,9 +3767,11 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 <fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
+{diameter_editor(1,values)}
 <div class="wide" id="foto-segunda" hidden>
 {photo_control("foto_extension", "Foto de extensión · Diámetro 2", values.get("foto_extension", [""])[0])}
 </div>
+{diameter_editor(2,values)}
 <div class="wide" id="mark-editor" hidden>
 <input type="hidden" name="marca_foto" value="{attr('marca_foto')}">
 <label>Graduación de referencia del flexómetro
@@ -3805,6 +3952,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const actionPhrases = {json.dumps(CONCEPT_ACTIONS, ensure_ascii=False)};
   const controls = {json.dumps({key: {code: value[1] for code, value in choices.items()} for key, (_, choices) in FIELD_CONTROL.items()}, ensure_ascii=False)};
   {MARK_SCRIPT}
+  {DIAMETER_SCRIPT}
   const corrections = form.querySelector('.correction-fields');
   const nextStep = document.getElementById('follow-up');
   function updateConcept() {{
@@ -3824,6 +3972,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
       warning.textContent = 'Alerta · Medición fuera de tolerancia. Rango de ' + low + ' a ' + high + ' ' + config.settings[activeMethod][1] + '.';
     }}
     showMark(state);
+    diameterViews.forEach(draw=>draw(state));
     corrections.hidden = corrections.disabled = !outside;
     nextStep.hidden = form.elements.concepto_accion.disabled = !outside;
     const observation = form.elements.concepto_observacion.selectedOptions[0];
@@ -3946,6 +4095,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <input type="hidden" name="accion" value="diseno">
 <label>Nombre del diseño<input name="nombre_diseno" maxlength="100" required></label>
 <label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" maxlength="60"></label>
+{dose_fields({})}
 <div class="wide"><button type="submit">Crear diseño de mezcla</button></div>
 </form><ul>{designs}</ul></section>
 """
@@ -3982,7 +4132,12 @@ def sample_report(sample_id, issued_by=""):
         fields.append(("Lectura fotográfica", "Confirmada en campo · Referencia de " + TAPE_MARKS[metadata["escala_mm"]]))
     fields.extend(additional_test_results(metadata))
     def figure(key, label, source):
-        if label == "Foto de asentamiento" and metadata.get("marca_foto"):
+        i = {"foto":1,"foto_extension":2}.get(key)
+        if i and diameter_label(metadata,i):
+            label += " · " + diameter_label(metadata,i)
+        if i and metadata.get(f"linea{i}"):
+            image = marked_photo(source,metadata[f"linea{i}"],diameter_label(metadata,i),result_state(concrete_comparison(reading,metadata)))
+        elif label == "Foto de asentamiento" and metadata.get("marca_foto"):
             image = marked_photo(source, metadata["marca_foto"], measured_label(reading, metadata),
                                  result_state(concrete_comparison(reading, metadata)))
         else:
@@ -4593,15 +4748,17 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 else:
                     column_width, cell_height = 203, height / 2
                     x, top = 352, y - (index - 1) * cell_height
-            commands.append(pdf_text(x + 9, top - 14, label, 9, "F2"))
+            line, caption = mark.get(label, (None,"")) if isinstance(mark,dict) else ((mark,measured) if label == "Foto de asentamiento" else (None,""))
+            heading_text = label if not caption or label=="Foto de asentamiento" else label.replace("Extensión · ","") + " · " + caption
+            commands.append(pdf_text(x + 9, top - 14, heading_text, 9, "F2"))
             image_height = min(cell_height - 27, (column_width - 16) * photo[2] / photo[1])
             base = top - cell_height + 7 + (cell_height - 27 - image_height) / 2
             left, bottom, w, h = add_page_image(photo, x + 8, base, column_width - 16, cell_height - 27)
             photo_links.setdefault(len(pages), []).append((left, bottom, left+w, bottom+h, href))
             commands.append(pdf_text(x + column_width - 46, top - 14, "Ampliar", 8, "F2", PLAN_ORANGE))
             photo_links[len(pages)].append((x+column_width-49, top-18, x+column_width-4, top-3, href))
-            if mark and label == "Foto de asentamiento":
-                a, b, c, d = [int(n)/10000 for n in mark.split(",")]
+            if line:
+                a, b, c, d = [int(n)/10000 for n in line.split(",")]
                 x1, x2 = left + a*w, left + c*w
                 y1, y2 = bottom + (1-b)*h, bottom + (1-d)*h
                 path = (f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l "
@@ -4613,7 +4770,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 tx = max(x+5, min(tx, x+column_width-51))
                 ty = max(bottom, min((y1+y2)/2-8, bottom+h-16))
                 commands.append(f"q 1 g {tx:.2f} {ty:.2f} 46 16 re f Q".encode())
-                commands.append(pdf_text(round(tx+4, 2), round(ty+4, 2), measured.replace("″", '"'), 11, "F2", color_for_result(status)))
+                commands.append(pdf_text(round(tx+4, 2), round(ty+4, 2), caption.replace("″", '"'), 8 if caption.endswith(" cm") else 11, "F2", color_for_result(status)))
         y -= height
 
     def stack_secondary(photos):
