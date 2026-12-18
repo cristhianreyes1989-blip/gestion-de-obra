@@ -6355,7 +6355,12 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 160 if recording or path==CLAIM_ROUTE else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
+            # El diseño incluye sesión, nombre, resistencia y una entrada por material.
+            # El formulario de administración añade el campo de acción.
+            limits = {"/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
+            limit = (180 if equipment_action else 160 if recording or path == CLAIM_ROUTE
+                     else 40 if strength else 16 if work_action else limits.get(path, 4))
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=limit)
         except ValueError:
             self.send_error(400)
             return
