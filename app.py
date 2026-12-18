@@ -2564,6 +2564,140 @@ def strength_report(design, selected, issued_by):
                          resistance_chart=(points, ages[-1], Decimal(target) if target else None))
 
 
+SITE_STRENGTH="/concreto/resistencias"
+
+
+def site_sample(db, key):
+    if not fullmatch(r"[0-9]{1,18}",key):
+        raise ValueError("Selecciona una muestra de obra.")
+    row=db.execute("""SELECT id,sample_date,sample_time,remision,elemento,slump,revision,metadata
+        FROM samples WHERE deleted_at IS NULL AND id=?""",(int(key),)).fetchone()
+    if row:
+        meta=json.loads(row[-1])
+        if concrete_record_type(meta)=="Asentamiento y muestra":
+            return (*row[:-1],meta)
+    raise ValueError("La muestra no está disponible. Vuelve a seleccionarla.")
+
+
+def save_site_results(form):
+    def value(key):
+        return form.get(key,[""])[0].strip()
+    with connect(SAMPLES_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        i,_,_,_,_,_,revision,m=site_sample(db,value("muestra"))
+        if str(revision)!=value("revision"):
+            raise ValueError("El registro cambió. Vuelve a abrir la muestra antes de guardar.")
+        if not m.get("fc_mpa"):
+            m["fc_mpa"]=strength_mpa(value("fc_mpa"),"la resistencia de diseño")
+        for key in (*CYLINDERS,*WITNESSES):
+            if key in WITNESSES and not needs_witnesses(m):
+                continue
+            raw=value(key).replace(",",".")
+            if raw and (len(raw)>14 or not fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,4})?",raw) or Decimal(raw)<=0):
+                raise ValueError("Ingresa resultados positivos en MPa. Deja vacíos los ensayos pendientes.")
+            m[key]=raw
+        db.execute("UPDATE samples SET metadata=?, revision=revision+1 WHERE id=?",(json.dumps(m,ensure_ascii=False),i))
+
+
+def site_summary(row):
+    i,day,hour,rem,element,reading,revision,m=row
+    return [(k,"",v) for k,v in [
+        ("Muestra", " · ".join(filter(None,(m.get("codigo_muestra"),rem,day,hour)))),
+        ("Obra"," · ".join(filter(None,(m.get("cliente_muestra"),m.get("obra"))))),
+        ("Elemento y ejes",element_identification(element,m)),
+        ("Diseño"," · ".join(filter(None,(m.get("mezcla"),m.get("fc_mpa","")+" MPa" if m.get("fc_mpa") else m.get("resistencia"))))),
+        (measurement_settings(m)[0],measured_label(reading,m)),
+    ] if v]
+
+
+def site_report(key,group,user):
+    with connect(SAMPLES_DB) as db:
+        row=site_sample(db,key)
+    m=row[-1]
+    if group and not m.get("mezcla"):
+        raise ValueError("La muestra no tiene diseño asociado.")
+    points,rows=claim_curve(m,row[3],"group" if group else "sample")
+    sections=[]
+    if not group:
+        sections.append(("Muestra de obra",site_summary(row)))
+        for age in (*SAMPLE_AGES,56):
+            if age==56 and not needs_witnesses(m):continue
+            keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+            pct=sample_percent(m,age) if age!=56 else None
+            rows.append((f"Cilindros · {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"+(f" · {pct} %" if pct is not None else "")))
+        total=sample_total(m)
+        rows.append(("Promedio de porcentajes","",f"{total} %" if total is not None else "Pendiente"))
+        rows.extend(("Alerta","",a) for a in sample_alerts(m))
+    sections.append(("Seguimiento por diseño" if group else "Resultados de la muestra",rows))
+    if points:
+        last,val=points[-1]
+        note=f"Último promedio disponible a {last} días: {val:.3f} MPa."
+        if not group and m.get("fc_mpa"):
+            note+=f" Equivale al {val*100/Decimal(m['fc_mpa']):.1f} % de la resistencia de diseño."
+        rows.append(("Interpretación","",note+" Indicador de seguimiento de obra. La aceptación se evalúa según la especificación del proyecto."))
+    sig=admin_report_signature(user)
+    return checklist_pdf((m["mezcla"] if group else row[3])[:48],None,sections,executive=True,
+        signature_image=pdf_jpeg(sig) if sig else None,
+        resistance_chart=(points,max([28]+[a for a,_ in points]),Decimal(m["fc_mpa"]) if not group and m.get("fc_mpa") else None))
+
+
+def site_page(token,username,key="",saved=False,error="",form=None):
+    with connect(SAMPLES_DB) as db:
+        options=[(str(i)," · ".join(filter(None,(day,rem,code,element,design)))) for i,day,rem,code,element,design in db.execute("""
+            SELECT id,sample_date,remision,json_extract(metadata,'$.codigo_muestra'),
+            COALESCE(json_extract(metadata,'$.nombre_muestra'),elemento),json_extract(metadata,'$.mezcla')
+            FROM samples WHERE deleted_at IS NULL AND (json_extract(metadata,'$.tipo_registro')='muestra'
+            OR COALESCE(json_extract(metadata,'$.cantidad_muestras'),'')!='' OR COALESCE(json_extract(metadata,'$.especimenes'),'')!='')
+            ORDER BY sample_date DESC,sample_time DESC,id DESC""")]
+        row=site_sample(db,key) if key and any(k==key for k,_ in options) else None
+    top=f"""<a class="back" href="/concreto">Volver a Concreto</a>
+    <section class="module"><h2>Resistencias en obra</h2>
+    <form class="sample-form" method="get" action="{SITE_STRENGTH}">
+    <label class="wide">Muestra del registro de asentamiento
+    {select_options('muestra',options,key,'Selecciona por fecha, remisión o elemento')}</label>
+    <button>Abrir muestra</button></form>
+    <a class="back" href="{SITE_STRENGTH}?historico=1">Registros independientes anteriores</a></section>"""
+    if not row:
+        return top+('<p>Selecciona una muestra disponible.</p>' if options else
+            '<p>Para empezar, marca «Sí» al tomar una muestra en <a href="/concreto/registrar">Registrar Asentamiento Nuevo</a>.</p>')
+    i,day,hour,rem,element,reading,revision,m=row
+    vals={k:[v] for k,v in m.items() if isinstance(v,str)}
+    if form:
+        for k in (*CYLINDERS,*WITNESSES,"fc_mpa"):
+            if k in form:vals[k]=form[k]
+        revision=escape(form.get("revision",[""])[0],quote=True)
+    if m.get("fc_mpa"):vals["_stored_fc"]=True
+    if not vals.get("fc_mpa",[""])[0]:
+        match=fullmatch(r"([0-9]{1,4}(?:[.,][0-9]{1,3})?)\s*MPa",(m.get("resistencia") or "").strip(),flags=2)
+        if match:vals["fc_mpa"]=[match[1]]
+    notice=f'<p class="error" role="alert">{escape(error)}</p>' if error else '<p class="sample-tip" role="status">Resultados guardados en la muestra.</p>' if saved else ""
+    plots=[]
+    for scope,title in (("sample","Curva de la muestra"),("group","Promedio del diseño")):
+        if scope=="group" and not m.get("mezcla"):continue
+        try: points,_=claim_curve(m,rem,scope)
+        except ValueError:continue
+        if not points:continue
+        data=escape(json.dumps([(a,str(v)) for a,v in points]),quote=True)
+        link=f'<a href="{SITE_STRENGTH}/pdf?muestra={i}&amp;grupo={int(scope=="group")}">Descargar PDF</a>' if can_build_concrete_report(username) else ""
+        plots.append(f'<section class="module"><h2>{title}</h2><canvas class="strength-chart" width="720" height="325" data-site="1" data-strength="{data}" data-last-age="{max(28,points[-1][0])}"></canvas>{link}</section>')
+    return top+f"""
+    <section class="module">{notice}
+    {report_fields([(label,val) for label,_,val in site_summary(row)])}
+    <form method="post" action="{SITE_STRENGTH}" id="campos-muestra" class="sample-form">
+    <input type="hidden" name="sesion" value="{escape(token,quote=True)}">
+    <input type="hidden" name="muestra" value="{i}"><input type="hidden" name="revision" value="{revision}">
+    {sample_inputs(vals,results_only=True)}
+    <button class="wide">Guardar resultados</button></form></section>
+    <script>(()=>{{const sampleBox=document.getElementById('campos-muestra');
+    {PERCENT_SCRIPT}
+    let dirty=false;
+    sampleBox.addEventListener('input',()=>dirty=true);
+    sampleBox.addEventListener('submit',()=>dirty=false);
+    window.addEventListener('beforeunload',e=>{{if(dirty){{e.preventDefault();e.returnValue='';}}}});
+    }})();</script>
+    {''.join(plots)}{STRENGTH_CHART_SCRIPT}"""
+
+
 def strength_page(token, design="", selected="", error="", values=None, saved=False, username=""):
     designs = mix_names()
     with connect(SAMPLES_DB) as db:
@@ -2730,7 +2864,7 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
   const ctx = canvas.getContext('2d');
   if (!ctx) continue;
   const lastAge = Number(canvas.dataset.lastAge);
-  const ages = [0, 1, 3, 7, 14, 28, 56].filter(age => age <= lastAge);
+  const ages = (canvas.dataset.site?[0,3,7,28,56]:[0,1,3,7,14,28,56]).filter(age => age <= lastAge);
   const points = [[0, 0], ...JSON.parse(canvas.dataset.strength).map(([age, value]) => [age, Number(value)])];
   const max = Math.max(5, Math.ceil(Math.max(...points.map(p => p[1])) / 5) * 5);
   const x = age => 64 + age * 616 / lastAge;
@@ -2807,7 +2941,7 @@ def sample_alerts(meta):
     return messages
 
 
-def sample_inputs(values):
+def sample_inputs(values,results_only=False):
     def control(key,label):
         v=escape(values.get(key,[""])[0],quote=True)
         attrs='inputmode="decimal" maxlength="14"' if key in (*SAMPLE_NUMBERS,*WITNESSES) else 'maxlength="160"'
@@ -2816,10 +2950,17 @@ def sample_inputs(values):
                   + "".join(control(f"mpa_{age}_{n}",f"Cilindro {n} (MPa)") for n in (1,2))
                   + f'<div class="wide sample-tip">% de resistencia · <strong id="pct-{age}" aria-live="polite">Pendiente</strong></div></fieldset>' 
                   for age in SAMPLE_AGES)
-    return f"""
+    intro=f"""
     {control("cliente_muestra","Cliente")}{control("obra","Obra")}
     <div id="sample-design"></div>{control("volumen","Volumen (m³)")}
     {control("cementante_kg_m3","Cemento (kg/m³)")}{control("fc_mpa","Resistencia de diseño (MPa)")}
+    """
+    if results_only:
+        intro=(f'<input type="hidden" name="fc_mpa" value="{escape(values["fc_mpa"][0],quote=True)}">'
+               if values.get("fc_mpa",[""])[0] and values.get("_stored_fc") else
+               control("fc_mpa","Resistencia de diseño (MPa)"))
+    return f"""
+    {intro}
     {tests}
     <div class="wide sample-tip" style="background:#993b00;color:white">% total de la muestra · <strong id="pct-total" aria-live="polite">Pendiente</strong></div>
     <div class="wide" id="sample-alerts" role="alert" style="white-space:pre-line;color:#a12400;background:#fff0ea;border-left:4px solid #c43100;padding:1rem;font-weight:bold" hidden></div>
@@ -2881,12 +3022,7 @@ SAVE_SCRIPT = """  const saveBtn=document.getElementById('guardar'), record=save
   });
 """
 
-SAMPLE_SCRIPT = """
-  const sampleBox=document.getElementById('campos-muestra');
-  const design=formDesign();
-  function formDesign(){return document.querySelector('select[name="mezcla"]').closest('label')}
-  const home=document.createComment('Diseño');
-  design.before(home);
+PERCENT_SCRIPT = """
   function percentages(){
     const read=k=>Math.round(Number(sampleBox.querySelector('[name="'+k+'"]').value.trim().replace(',','.'))*10000);
     const target=read('fc_mpa'), rates=[], means={}, alerts=[];
@@ -2920,6 +3056,13 @@ SAMPLE_SCRIPT = """
   sampleBox.addEventListener('input',percentages);
   percentages();
 """
+SAMPLE_SCRIPT = """
+  const sampleBox=document.getElementById('campos-muestra');
+  const design=formDesign();
+  function formDesign(){return document.querySelector('select[name="mezcla"]').closest('label')}
+  const home=document.createComment('Diseño');
+  design.before(home);
+""" + PERCENT_SCRIPT
 
 
 ASC_TEMPLATE_XLSX = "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"
@@ -3049,7 +3192,7 @@ def concrete_hub(username):
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
           else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
         ("/concreto/resistencias", "Resistencias",
-         "Registra resultados de cilindros y consulta las curvas por testigo y diseño.", "resistencias", "Abrir resistencias"),
+         "Elige la muestra de obra, registra los fallos y consulta su evolución.", "resistencias", "Abrir resistencias"),
     )
     if can_build_concrete_report(username):
         destinations+=((CLAIM_ROUTE,CLAIM_TITLE,"Contrasta el registro de cargue con el diseño y analiza las resistencias.","reclamo","Preparar reclamación"),)
@@ -3122,6 +3265,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
         <h3>{escape(location)}</h3>{escape(mix)}</div>
         <div>{escape(metric)}<br>{result_html(reading,meta)}</div>
         <div><b>{"Con muestra" if sampled else "Sin muestra"}</b><br>{escape(details)}{notice}</div>
+        {f'<a href="/concreto/resistencias?muestra={sample_id}">Registrar resistencias</a>' if sampled else ""}
         {actions(sample_id,revision)}</article>""")
     history = f"""
     <div class="sample-tip">{len(rows)} registros del día · {samples} con muestra · {len(rows)-samples} sin muestra</div>
@@ -3483,7 +3627,7 @@ def concrete_design_page(token, saved=False, error="", values=None):
 CLAIM_TITLE = "Informe Técnico de Reclamación en Calidad"
 CLAIM_ROUTE = "/concreto/reclamacion"
 CLAIM_CURVES = {"sample":"Muestra seleccionada", "group":"Muestras del mismo diseño",
-                "lab":"Resistencias · registro asociado a la remisión", "labs":"Resistencias · grupo del mismo diseño"}
+                "lab":"Histórico · registro independiente de la remisión", "labs":"Histórico · grupo independiente del diseño"}
 
 
 def claim_case(identifier,reference=""):
@@ -6545,6 +6689,15 @@ class AppHandler(BaseHTTPRequestHandler):
                 or not compare_digest(previous_token.encode(), submitted.encode())):
                 self.send_error(403)
                 return
+            if "muestra" in form:
+                key=form["muestra"][0]
+                try:
+                    save_site_results(form)
+                except ValueError as error:
+                    self.send_page(400,"Resistencias en obra",site_page(previous_token,username,key,error=str(error),form=form))
+                    return
+                self.redirect(SITE_STRENGTH+"?"+urlencode(dict(muestra=key,guardado="1")))
+                return
             try:
                 design = save_strength_record(form, username)
             except ValueError as error:
@@ -6876,7 +7029,13 @@ class AppHandler(BaseHTTPRequestHandler):
                     self.send_error(403)
                     return
                 selected = query.get("testigo", [""])[0]
-                report = strength_report(design, selected, username)
+                if "muestra" in query:
+                    try:
+                        report=site_report(query["muestra"][0],query.get("grupo")==["1"],username)
+                    except ValueError:
+                        report=None
+                else:
+                    report = strength_report(design, selected, username)
                 if report is None:
                     self.send_error(404, "Sin registros de resistencia")
                     return
@@ -6901,7 +7060,10 @@ class AppHandler(BaseHTTPRequestHandler):
                     self.wfile.write(payload)
                 return
             title = "Resistencias de concreto"
-            content = strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"], username=username)
+            if any(k in query for k in ("historico","diseno","testigo")):
+                content = '<a class="back" href="/concreto/resistencias">Volver a muestras de obra</a>'+strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"], username=username)
+            else:
+                content=site_page(token,username,query.get("muestra",[""])[0],saved=query.get("guardado")==["1"])
         elif path == "/concreto/registros/asc-fo-07" and "/concreto" in allowed:
             if not can_build_concrete_report(username):
                 self.send_error(403)
