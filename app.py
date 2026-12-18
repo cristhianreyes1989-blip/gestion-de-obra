@@ -3390,7 +3390,8 @@ def concrete_design_page(token, saved=False, error="", values=None):
     with connect(SAMPLES_DB) as db:
         designs = db.execute("SELECT name, resistance, doses FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
     registered = "".join(
-        f'<li><b>{escape(label)}</b>{(" · " + escape(value)) if value else ""}{dose_summary(doses)}</li>'
+        f'<li><b>{escape(label)}</b>{(" · " + escape(value)) if value else ""}{dose_summary(doses)}'
+        f'<a href="{CLAIM_ROUTE}?{urlencode(dict(referencia=label))}">Usar en carta de reclamación</a></li>'
         for label, value, doses in designs
     ) or "<li>Aún no hay diseños registrados.</li>"
     return f"""
@@ -3426,16 +3427,16 @@ CLAIM_CURVES = {"sample":"Muestra seleccionada", "group":"Muestras del mismo dis
                 "lab":"Resistencias · registro asociado a la remisión", "labs":"Resistencias · grupo del mismo diseño"}
 
 
-def claim_case(identifier):
+def claim_case(identifier,reference=""):
     with connect(SAMPLES_DB) as db:
         row=db.execute("""SELECT sample_date,sample_time,remision,elemento,slump,observaciones,username,metadata,revision,photo
             FROM samples WHERE id=? AND deleted_at IS NULL""",(identifier,)).fetchone()
         if not row:
             raise ValueError("Selecciona un registro disponible.")
         meta=json.loads(row[7])
-        design=db.execute("SELECT doses,resistance FROM concrete_designs WHERE name=?",(meta.get("mezcla",""),)).fetchone()
+        design=db.execute("SELECT doses,resistance FROM concrete_designs WHERE name=? COLLATE BINARY",(reference or meta.get("mezcla",""),)).fetchone()
     if not design:
-        raise ValueError("La muestra no tiene un diseño registrado. Vincúlalo desde Editar en el historial.")
+        raise ValueError("Elige un diseño guardado para comparar el cargue.")
     return row,meta,json.loads(design[0]),design[1]
 
 
@@ -3443,21 +3444,48 @@ def claim_unit(key):
     return "kg" if key in ("cemento","arena","grava") else "L"
 
 
-def claim_page(token,selected):
+def claim_page(token,selected,reference=""):
     with connect(SAMPLES_DB) as db:
         rows=db.execute("""SELECT id,sample_date,remision,elemento,json_extract(metadata,'$.mezcla'),
             json_extract(metadata,'$.codigo_muestra') FROM samples WHERE deleted_at IS NULL
             ORDER BY sample_date DESC,id DESC""").fetchall()
+        designs=db.execute("SELECT name,resistance,doses FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
     options=[(str(i)," · ".join(filter(None,(day,rem,code,element,design)))) for i,day,rem,element,design,code in rows]
+    linked=next((r[4] for r in rows if str(r[0])==selected),"") or ""
+    chosen=reference or linked
+    choices=[(name,name+(" · "+strength if strength else "")) for name,strength,_ in designs]
+    preview="".join(f'<div data-ref="{escape(name,quote=True)}" hidden><b>{escape(name)}</b>{dose_summary(doses) or " · Sin cantidades registradas"}</div>' for name,_,doses in designs)
+    mapping=escape(json.dumps({str(r[0]):r[4] or "" for r in rows}),quote=True)
     top=f"""<a class="back" href="/concreto">Volver a Concreto</a>
     <form class="module sample-form" method="get" action="{CLAIM_ROUTE}">
     <label class="wide">01 · Seleccionar la muestra o remisión
     {select_options("id",options,selected,"Selecciona fecha, remisión y diseño")}</label>
-    <button>Cargar información</button></form>"""
+    <label class="wide">Diseño guardado para la reclamación
+    {select_options("referencia",choices,chosen,"Usar el diseño asociado a la remisión")}</label>
+    <div class="sample-tip wide" id="ref-preview" data-links="{mapping}" hidden>{preview}</div>
+    <button>Cargar información</button></form>
+    <script>
+    (()=>{{
+      const box=document.getElementById('ref-preview'), form=box.closest('form');
+      const id=form.elements.namedItem('id'), ref=form.elements.referencia, linked=JSON.parse(box.dataset.links);
+      let manual={str(bool(reference)).lower()};
+      function show(){{
+        const key=ref.value || linked[id.value];
+        box.hidden=true;
+        for(const item of box.children){{
+          item.hidden=item.dataset.ref!==key;
+          if(!item.hidden)box.hidden=false;
+        }}
+      }}
+      id.onchange=()=>{{if(!manual)ref.value=linked[id.value]||'';show()}};
+      ref.onchange=()=>{{manual=!!ref.value;show()}};
+      show();
+    }})();
+    </script>"""
     if not selected:
         return top+('' if options else '<p>Primero registra una muestra en Concreto.</p>')
     try:
-        row,m,doses,resistance=claim_case(int(selected))
+        row,m,doses,resistance=claim_case(int(selected),chosen)
     except ValueError as err:
         return top+f'<p class="error">{escape(str(err))}</p>'
     def attr(key):
@@ -3483,9 +3511,12 @@ def claim_page(token,selected):
     </style>
     <form id="claim" method="post" action="{CLAIM_ROUTE}">
     <input type="hidden" name="sesion" value="{escape(token,quote=True)}">
+    <input type="hidden" name="referencia" value="{escape(chosen,quote=True)}">
     <input type="hidden" name="id" value="{selected}"><input type="hidden" name="revision" value="{row[8]}">
     <section class="module"><div style="float:right;width:76px;color:#ea6800">{shape}</div>
-    <h2>{attr('mezcla')} · {escape(row[2])}</h2><p>{attr('cliente_muestra')} · {attr('obra')} · {row[0]} · {row[1]}</p>
+    <h2>{escape(chosen)} · {escape(row[2])}</h2>
+    <p>Diseño de comparación · {escape(chosen)} · {escape(resistance or "Sin resistencia registrada")}</p>
+    {('<p class="sample-tip">El diseño original de la muestra es '+(attr('mezcla') or 'sin asignar')+'. La comparación no modifica la muestra ni sus resultados.</p>') if chosen!=linked else ''}<p>{attr('cliente_muestra')} · {attr('obra')} · {row[0]} · {row[1]}</p>
     <p>{escape(element_identification(row[3],m))}</p>
     <h2>02 · Registro de cargue</h2>
     <p>Fotografía el comprobante completo, de frente y con las unidades visibles. Verifica las cantidades reales de la planta antes de generar el PDF.</p>
@@ -3508,7 +3539,7 @@ def claim_page(token,selected):
 
 
 def claim_curve(m,rem,scope):
-    design=m["mezcla"]
+    design=m.get("mezcla") or "Sin diseño asignado"
     ages=STRENGTH_AGES
     series=[]
     traces=[]
@@ -3559,7 +3590,8 @@ def claim_report(form,user):
         return form.get(k,[""])[0].strip()
     if not fullmatch("[0-9]{1,18}",get("id")) or get("confirm")!="si" or get("scope") not in CLAIM_CURVES:
         raise ValueError("Selecciona la muestra y la curva, y confirma los datos del cargue.")
-    row,m,doses,resistance=claim_case(int(get("id")))
+    row,m,doses,resistance=claim_case(int(get("id")),get("referencia"))
+    reference=get("referencia") or m.get("mezcla","")
     date_,hour,rem,element,reading,notes,author,_,revision,photo=row
     if get("revision")!=str(revision):
         raise ValueError("El registro cambió. Vuelve a cargar la muestra.")
@@ -3574,13 +3606,16 @@ def claim_report(form,user):
     vol=num("volume")
     if not vol or get("basis") not in ("unit","batch"):
         raise ValueError("Indica el volumen positivo del cargue y su base.")
+    if not m.get("mezcla") and get("scope")!="sample":
+        raise ValueError("La muestra no tiene diseño asociado. Selecciona la curva individual de la muestra.")
     points,curve=claim_curve(m,rem,get("scope"))
     target=Decimal(m["fc_mpa"]) if m.get("fc_mpa") else None
     trace=[("Cliente / obra",""," · ".join(filter(None,(m.get("cliente_muestra"),m.get("obra")))) or "Sin consignar"),
            ("Remisión / muestra","",rem+" · "+(m.get("codigo_muestra") or "Sin código")),
            ("Fundida","",f"{date_} · {hour} · Registró {author}"),
            ("Elemento y ejes","",element_identification(element,m)),
-           ("Diseño","",m["mezcla"]+" · "+(f"{target} MPa" if target else resistance or "Sin resistencia registrada")),
+           ("Diseño de la muestra","",(m.get("mezcla") or "Sin asignar")+" · "+(f"{target} MPa" if target else m.get("resistencia") or "Sin resistencia registrada")),
+           ("Diseño de comparación","",reference+" · "+(resistance or "Sin resistencia registrada")),
            ("Cargue evaluado","",f"{vol} m³ · "+("Valores por m³" if get("basis")=="unit" else "Totales de planta")),
            ("Motivo","",get("reason"))]
     items=[];outside=[];missing=[];unrated=[];done=0
@@ -3609,7 +3644,7 @@ def claim_report(form,user):
                 text+=f" · ±{tol} % · "+("Fuera de tolerancia" if failed else "Dentro de tolerancia")
         items.append((label,"",text))
     if not done:raise ValueError("Ingresa al menos una cantidad real que tenga dosificación en el diseño.")
-    finding=f"Para {vol} m³ se compararon {done} de 6 materiales con el diseño {m['mezcla']}."
+    finding=f"Para {vol} m³ se compararon {done} de 6 materiales con el diseño {reference}."
     if outside:finding+=" Superan las tolerancias consignadas: "+", ".join(outside)+". Verificar pesajes, calibración y ajustes de humedad documentados."
     elif done>len(unrated):finding+=" Los componentes evaluados con tolerancia están dentro de los límites consignados."
     if missing:finding+=" Faltan datos para "+", ".join(missing)+"."
@@ -3636,6 +3671,8 @@ def claim_report(form,user):
         if any(m.get(k) for k in keys):
             results.append((f"Cilindros a {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"))
     concept=[("Dosificación","",finding)]
+    if reference!=m.get("mezcla"):
+        concept.append(("Diseño de referencia","","La fórmula de comparación difiere de la asignación original de la muestra. Verificar su aplicabilidad antes de atribuir diferencias al cargue. La curva conserva la fuente original."))
     if doses.get("cemento") and m.get("cementante_kg_m3") and Decimal(doses["cemento"])!=Decimal(m["cementante_kg_m3"].replace(",",".")):
         concept.append(("Verificar trazabilidad","","La cantidad de cementante declarada en la muestra difiere del cemento del diseño. Revisar composición y versión de la fórmula antes de atribuir una desviación al cargue."))
     if not get("ticket"):
@@ -3670,6 +3707,11 @@ def claim_report(form,user):
 
 CLAIM_JS = r"""<script>
 (()=>{
+ const picker=document.getElementById('ref-preview').closest('form');
+ picker.addEventListener('change',()=>{
+   document.querySelector('#claim button[type=submit]').disabled=true;picker.dataset.changed='1';
+   document.getElementById('claim-error').textContent='Pulsa Cargar información para aplicar la nueva selección.';
+ });
  const f=document.getElementById('claim'), el=k=>f.elements.namedItem(k), status=document.getElementById('ocr-status');
  const button=f.querySelector('button'), error=document.getElementById('claim-error'), img=document.getElementById('ticket-img');
  const rows=[...f.querySelectorAll('[data-dose]')];
@@ -3746,7 +3788,7 @@ CLAIM_JS = r"""<script>
     status.textContent=count+' de 6 cantidades sugeridas. Revisa especialmente decimales, unidades y columnas. Completa los valores faltantes.';
     compare();
   }catch(e){if(current===version)status.textContent=el('ticket').value?'Lectura automática no disponible. Transcribe las cantidades de la foto.':'No se pudo adjuntar la fotografía. Selecciona otra.'}
-  finally{if(current===version)button.disabled=false;if(worker)worker.terminate()}
+  finally{if(current===version)button.disabled=!!picker.dataset.changed;if(worker)worker.terminate()}
  };
  f.onsubmit=async e=>{
   e.preventDefault();error.textContent='Generando informe…';button.disabled=true;
@@ -6707,7 +6749,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             selected=parse_qs(urlsplit(self.path).query).get("id",[""])[0]
-            title,content=CLAIM_TITLE,claim_page(token,selected if fullmatch("[0-9]{1,18}",selected) else "")
+            reference=parse_qs(urlsplit(self.path).query).get("referencia",[""])[0]
+            title,content=CLAIM_TITLE,claim_page(token,selected if fullmatch("[0-9]{1,18}",selected) else "",reference)
         elif path == "/concreto/disenos" and "/concreto" in allowed:
             title = "Diseños de mezcla"
             if username == ADMIN_USERNAME:
