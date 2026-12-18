@@ -896,11 +896,26 @@ AXES_NUMBER = (
     *(f"Eje {start}-{end}" for start in range(1, 99) for end in range(start + 1, 100)),
     "Eje 99-99",
 )
-COLUMN_CODES = {
-    letter: tuple(f"{letter}{number}" for number in range(1, 100))
-    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-}
-COLUMN_ORDER = {code: (letter, int(code[1:])) for letter, codes in COLUMN_CODES.items() for code in codes}
+COLUMN_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+COLUMN_CODES = {n: tuple(f"{n}{letter}" for letter in COLUMN_LETTERS) for n in range(1,100)}
+COLUMN_ORDER = {code: (n,code[-1]) for n,codes in COLUMN_CODES.items() for code in codes}
+
+
+def column_codes(raw, strict=False):
+    codes=set()
+    for token in raw.split(","):
+        code=token.strip().upper()
+        if not code:
+            continue
+        if fullmatch(r"[A-Z][1-9][0-9]?",code):
+            code=code[1:]+code[0]
+        if code in COLUMN_ORDER:
+            codes.add(code)
+        elif strict:
+            raise ValueError("Selecciona columnas válidas de la lista.")
+    return sorted(codes,key=COLUMN_ORDER.get)
+
+
 SAMPLE_LOCATION_FIELDS = ("eje_alfabetico", "eje_numerico", "columna")
 COMMON_SAMPLE = {*SAMPLE_LOCATION_FIELDS, "mezcla", "objetivo", "tolerancia"}
 
@@ -1135,7 +1150,7 @@ CONCRETE_ELEMENTS = {
 
 def element_identification(element, metadata):
     kind=metadata.get("tipo_elemento")
-    codes=[c.strip() for c in metadata.get("columna","").split(",") if c.strip()]
+    codes=column_codes(metadata.get("columna",""))
     axes=[metadata[k].removeprefix("Eje ") for k in ("eje_alfabetico","eje_numerico") if metadata.get(k)]
     if codes:
         axes.append("-".join(codes))
@@ -1667,10 +1682,7 @@ def save_sample(form, user, identifier=None):
     if sample_hour and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", sample_hour):
         raise ValueError("Selecciona una hora de muestreo válida.")
     metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key != "columna"})
-    codes = {code.strip() for code in form.get("columna", [""])[0].split(",") if code.strip()}
-    if not codes.issubset(COLUMN_ORDER):
-        raise ValueError("Selecciona columnas válidas de la lista.")
-    metadata["columna"] = ", ".join(sorted(codes, key=COLUMN_ORDER.get))
+    metadata["columna"] = ", ".join(column_codes(form.get("columna", [""])[0],strict=True))
     for key, options in (
         ("eje_alfabetico", AXES_ALPHA),
         ("eje_numerico", AXES_NUMBER),
@@ -3493,7 +3505,13 @@ def claim_unit(key):
 
 def claim_page(token,selected,reference=""):
     with connect(SAMPLES_DB) as db:
-        rows=db.execute("""SELECT id,sample_date,remision,COALESCE(json_extract(metadata,'$.nombre_muestra'),elemento),json_extract(metadata,'$.mezcla'),
+        def claim_element(element,kind,columns,alpha,numeric,wall,level):
+            return element_identification(element,dict(tipo_elemento=kind,columna=columns or "",
+                eje_alfabetico=alpha,eje_numerico=numeric,pantalla_codigo=wall,nivel_muestra=level))
+        db.create_function("claim_element",7,claim_element)
+        rows=db.execute("""SELECT id,sample_date,remision,claim_element(elemento,json_extract(metadata,'$.tipo_elemento'),
+            json_extract(metadata,'$.columna'),json_extract(metadata,'$.eje_alfabetico'),json_extract(metadata,'$.eje_numerico'),
+            json_extract(metadata,'$.pantalla_codigo'),json_extract(metadata,'$.nivel_muestra')),json_extract(metadata,'$.mezcla'),
             json_extract(metadata,'$.codigo_muestra') FROM samples WHERE deleted_at IS NULL
             ORDER BY sample_date DESC,id DESC""").fetchall()
         designs=db.execute("SELECT name,resistance,doses FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
@@ -4091,12 +4109,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
         return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
 
     column_groups = []
-    for letter, codes in COLUMN_CODES.items():
+    for number, codes in COLUMN_CODES.items():
         options = "".join(
             f'<option value="{code}">{code}</option>'
             for code in codes
         )
-        column_groups.append(f'<optgroup label="Eje {letter}">{options}</optgroup>')
+        column_groups.append(f'<optgroup label="Eje {number}">{options}</optgroup>')
 
     names = mix_names()
     old_mix = values.get("mezcla", [""])[0]
@@ -4166,7 +4184,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
 <fieldset class="wide column-picker"><legend>Columnas</legend>
-<input type="hidden" name="columna" value="{attr('columna')}">
+<input type="hidden" name="columna" value="{', '.join(column_codes(values.get('columna',[''])[0]))}">
 <div><select id="column-code" aria-label="Seleccionar columna"><option value="">Seleccionar columna</option>{"".join(column_groups)}</select>
 <button type="button" id="add-column">+ Agregar columna</button></div>
 <div id="selected-columns" aria-live="polite"></div></fieldset>
@@ -4265,7 +4283,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   const addColumn = document.getElementById('add-column');
   function renderColumns() {{
     columnList.replaceChildren();
-    for (const code of codes) {{
+    for (const code of [...codes].sort((a,b)=>a.localeCompare(b, "es", {{numeric:true}}))) {{
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.textContent = code + ' ×';
@@ -4908,10 +4926,9 @@ def location_panels(meta):
     kind = meta.get("tipo_elemento") or "otro"
     letters = meta.get("eje_alfabetico", "").removeprefix("Eje ").split("-")
     numbers = meta.get("eje_numerico", "").removeprefix("Eje ").split("-")
-    rows = {ord(a) for a in letters if a in COLUMN_CODES}
+    rows = {ord(a) for a in letters if len(a)==1 and a in COLUMN_LETTERS}
     cols = {int(n) for n in numbers if n.isascii() and n.isdecimal()}
-    points = {(ord(code[0]), int(code[1:])) for code in map(str.strip, meta.get("columna", "").split(","))
-              if code in COLUMN_ORDER}
+    points = {(ord(code[-1]), int(code[:-1])) for code in column_codes(meta.get("columna",""))}
     all_rows = rows | {a for a, n in points}
     all_cols = cols | {n for a, n in points}
     if len(all_rows) <= 5 and len(all_cols) <= 11:
