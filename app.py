@@ -2123,9 +2123,7 @@ MARK_SCRIPT = """
 """
 
 
-PHOTO_SCRIPT = """
-<script>
-(() => {
+COMPACT_SCRIPT = """
   async function compactEvidence(file, limit) {
     let source;
     let objectUrl;
@@ -2173,6 +2171,11 @@ PHOTO_SCRIPT = """
       if (source && typeof source.close === 'function') source.close();
     }
   }
+"""
+PHOTO_SCRIPT = """
+<script>
+(() => {
+""" + COMPACT_SCRIPT + """
   const submit = document.getElementById('guardar');
   const pending = new Set();
   for (const card of document.querySelectorAll('[data-photo]')) {
@@ -2915,6 +2918,7 @@ def asc_samples_workbook(day):
 
 
 CONCRETE_ART = {
+    "reclamo": """<rect x="71" y="14" width="96" height="120" rx="10" fill="#24384b"/><rect x="77" y="20" width="84" height="108" rx="6" fill="#fff"/><path d="M90 42h55M90 55h38M90 68h29" stroke="#b6bdc4" stroke-width="5"/><g class="service-detail"><circle cx="153" cy="84" r="33" fill="#fff1de" stroke="#ee6800" stroke-width="8"/><path d="M178 109l23 22" stroke="#26384a" stroke-width="12" stroke-linecap="round"/><path d="M135 96l12-16 10 6 13-19" fill="none" stroke="#d64900" stroke-width="5"/></g>""",
     "registros": """
     <path fill="#53616d" d="M22 106l101-27 118 26-103 31-116-24z"/>
     <path fill="#a8b3bb" d="M22 106l101-29 118 28-103 27z"/>
@@ -2988,6 +2992,8 @@ def concrete_hub(username):
         ("/concreto/resistencias", "Resistencias",
          "Registra resultados de cilindros y consulta las curvas por testigo y diseño.", "resistencias", "Abrir resistencias"),
     )
+    if can_build_concrete_report(username):
+        destinations+=((CLAIM_ROUTE,CLAIM_TITLE,"Contrasta el registro de cargue con el diseño y analiza las resistencias.","reclamo","Preparar reclamación"),)
     cards = "".join(
         f'<a class="card interactive-card" href="{route}">'
         f'<span class="card-art" aria-hidden="true">{concrete_art(service)}</span>'
@@ -3251,6 +3257,19 @@ def sector_control_rows(group):
     return rows
 
 
+LOAD_OCR = """
+  function loadOCR() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (!library) library = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+      script.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error('OCR no disponible'));
+      script.onerror = reject;
+      document.head.append(script);
+    }).catch(error => { library = null; throw error; });
+    return library;
+  }
+"""
 MIX_PHOTO_SCRIPT = r"""
 <script>
 
@@ -3269,17 +3288,7 @@ MIX_PHOTO_SCRIPT = r"""
     field.value = candidates[0];
     autoFilled.set(field, field.value);
   }
-  function loadOCR() {
-    if (window.Tesseract) return Promise.resolve(window.Tesseract);
-    if (!library) library = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
-      script.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error('OCR no disponible'));
-      script.onerror = reject;
-      document.head.append(script);
-    }).catch(error => { library = null; throw error; });
-    return library;
-  }
+""" + LOAD_OCR + r"""
   function extract(text) {
     const lines = text.normalize('NFC').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     const names = new Map();
@@ -3410,6 +3419,350 @@ def concrete_design_page(token, saved=False, error="", values=None):
 {MIX_PHOTO_SCRIPT}
 """
 
+
+CLAIM_TITLE = "Informe Técnico de Reclamación en Calidad"
+CLAIM_ROUTE = "/concreto/reclamacion"
+CLAIM_CURVES = {"sample":"Muestra seleccionada", "group":"Muestras del mismo diseño",
+                "lab":"Resistencias · registro asociado a la remisión", "labs":"Resistencias · grupo del mismo diseño"}
+
+
+def claim_case(identifier):
+    with connect(SAMPLES_DB) as db:
+        row=db.execute("""SELECT sample_date,sample_time,remision,elemento,slump,observaciones,username,metadata,revision,photo
+            FROM samples WHERE id=? AND deleted_at IS NULL""",(identifier,)).fetchone()
+        if not row:
+            raise ValueError("Selecciona un registro disponible.")
+        meta=json.loads(row[7])
+        design=db.execute("SELECT doses,resistance FROM concrete_designs WHERE name=?",(meta.get("mezcla",""),)).fetchone()
+    if not design:
+        raise ValueError("La muestra no tiene un diseño registrado. Vincúlalo desde Editar en el historial.")
+    return row,meta,json.loads(design[0]),design[1]
+
+
+def claim_unit(key):
+    return "kg" if key in ("cemento","arena","grava") else "L"
+
+
+def claim_page(token,selected):
+    with connect(SAMPLES_DB) as db:
+        rows=db.execute("""SELECT id,sample_date,remision,elemento,json_extract(metadata,'$.mezcla'),
+            json_extract(metadata,'$.codigo_muestra') FROM samples WHERE deleted_at IS NULL
+            ORDER BY sample_date DESC,id DESC""").fetchall()
+    options=[(str(i)," · ".join(filter(None,(day,rem,code,element,design)))) for i,day,rem,element,design,code in rows]
+    top=f"""<a class="back" href="/concreto">Volver a Concreto</a>
+    <form class="module sample-form" method="get" action="{CLAIM_ROUTE}">
+    <label class="wide">01 · Seleccionar la muestra o remisión
+    {select_options("id",options,selected,"Selecciona fecha, remisión y diseño")}</label>
+    <button>Cargar información</button></form>"""
+    if not selected:
+        return top+('' if options else '<p>Primero registra una muestra en Concreto.</p>')
+    try:
+        row,m,doses,resistance=claim_case(int(selected))
+    except ValueError as err:
+        return top+f'<p class="error">{escape(str(err))}</p>'
+    def attr(key):
+        return escape(m.get(key,"") or "",quote=True)
+    items=[]
+    for key,label in DOSIS.items():
+        unit=claim_unit(key)
+        dose=escape(doses.get(key,""),quote=True)
+        items.append(f"""<section class="claim-material" data-dose="{dose}" data-key="{key}" data-unit="{unit}">
+        <div><b>{label}</b><br>{dose or 'Sin dato'} {unit}/m³</div>
+        <label>Cargado ({unit})<input inputmode="decimal" name="real_{key}" maxlength="16" placeholder="Sin lectura"></label>
+        <label>Tolerancia ± (%)<input inputmode="decimal" name="tol_{key}" maxlength="8" placeholder="Opcional"></label>
+        <output></output></section>""")
+    shape=element_silhouette(m["tipo_elemento"]) if m.get("tipo_elemento") in CONCRETE_ELEMENTS else ""
+    return top+f"""
+    <style>
+    .claim-material{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:.75rem;align-items:center;border-bottom:1px solid #edc8a5;padding:1rem 0}}
+    .claim-material output{{grid-column:1/-1;color:#773500;font-weight:600}}
+    .claim-material input{{width:100%;min-width:0}}
+    .claim-material label{{min-width:0;font-size:.88rem}}
+    #ticket-img{{max-width:100%;max-height:65vh;object-fit:contain}}
+    @media(max-width:650px){{.claim-material{{grid-template-columns:1fr 1fr}}.claim-material div{{grid-column:1/-1}}}}
+    </style>
+    <form id="claim" method="post" action="{CLAIM_ROUTE}">
+    <input type="hidden" name="sesion" value="{escape(token,quote=True)}">
+    <input type="hidden" name="id" value="{selected}"><input type="hidden" name="revision" value="{row[8]}">
+    <section class="module"><div style="float:right;width:76px;color:#ea6800">{shape}</div>
+    <h2>{attr('mezcla')} · {escape(row[2])}</h2><p>{attr('cliente_muestra')} · {attr('obra')} · {row[0]} · {row[1]}</p>
+    <p>{escape(element_identification(row[3],m))}</p>
+    <h2>02 · Registro de cargue</h2>
+    <p>Fotografía el comprobante completo, de frente y con las unidades visibles. Verifica las cantidades reales de la planta antes de generar el PDF.</p>
+    <div class="mix-photo-controls"><label class="mix-photo-button">Tomar foto<input type="file" accept="image/*" capture="environment"></label>
+    <label class="mix-photo-button secondary">Elegir foto<input type="file" accept="image/*"></label></div>
+    <input type="hidden" name="ticket"><p id="ocr-status" role="status">Sin fotografía. También puedes transcribir el cargue.</p>
+    <img id="ticket-img" hidden alt="Registro de cargue"><details hidden id="ocr-lines"><summary>Texto leído del comprobante</summary><pre style="white-space:pre-wrap"></pre></details>
+    <div class="sample-form"><label>Volumen de este cargue (m³)<input name="volume" value="{attr('volumen')}" inputmode="decimal" required maxlength="16"></label>
+    <label>Base de las cantidades del comprobante{select_options("basis",[("batch","Total del cargue"),("unit","Por m³")],"batch")}</label></div>
+    </section><section class="module"><h2>03 · Diseño y cantidades reales</h2>
+    <p>El valor bajo cada material corresponde al diseño por m³. Usa las tolerancias de la especificación del proyecto. Si las dejas en blanco se informa solo la diferencia.</p>
+    {''.join(items)}</section>
+    <section class="module sample-form"><h2 class="wide">04 · Evolución y concepto técnico</h2>
+    <label class="wide">Fuente de la curva{select_options("scope",CLAIM_CURVES.items(),"sample")}</label>
+    <label class="wide">Motivo de la reclamación<textarea name="reason" rows="2" maxlength="800" required></textarea></label>
+    <label class="wide">Observaciones del responsable<textarea name="review" maxlength="1200" rows="3"></textarea></label>
+    <label class="wide"><input type="checkbox" name="confirm" value="si" required style="width:auto;min-height:1rem"> Verifiqué la remisión, el volumen, las unidades y las cantidades contra el comprobante.</label>
+    <p class="wide" id="claim-error" role="alert" style="color:#ad2800"></p>
+    <button class="wide" type="submit">Generar informe técnico PDF</button></section></form>"""+CLAIM_JS
+
+
+def claim_curve(m,rem,scope):
+    design=m["mezcla"]
+    ages=STRENGTH_AGES
+    series=[]
+    traces=[]
+    if scope in ("lab","labs"):
+        for rec in strength_records(design):
+            if scope=="lab" and (not rem or rec[3]!=rem):
+                continue
+            series.append({age:visible_strength_result(rec[5],rec[7],age) for age in ages})
+            traces.append(f"{rec[2]} / {rec[3]} / {rec[4]}")
+        if scope=="lab" and len(series)!=1:
+            raise ValueError("No hay un único registro de Resistencias para esta remisión y diseño. Revisa la asociación o elige otra fuente.")
+    else:
+        samples=[m]
+        if scope=="group":
+            with connect(SAMPLES_DB) as db:
+                samples=[json.loads(raw) for raw, in db.execute("""SELECT metadata FROM samples WHERE deleted_at IS NULL
+                    AND json_extract(metadata,'$.mezcla')=? ORDER BY sample_date,id""",(design,))]
+        for sample in samples:
+            values={}
+            for age in (*SAMPLE_AGES,56):
+                keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+                if age==56 and not needs_witnesses(sample):
+                    continue
+                if all(sample.get(k) for k in keys):
+                    values[age]=sum(Decimal(sample[k]) for k in keys)/len(keys)
+            if values:
+                series.append(values)
+                traces.append(sample.get("codigo_muestra") or "Sin código")
+    points=[]
+    rows=[("Fuente", "", CLAIM_CURVES[scope]+" · "+design)]
+    for age in ages:
+        values=[v[age] for v in series if v.get(age) is not None]
+        if values:
+            mean=sum(values)/len(values)
+            points.append((age,mean))
+            rows.append((f"{age} días","",f"{mean:.3f} MPa · {len(values)} registro(s)"))
+    if not points and scope!="sample":
+        raise ValueError("No hay ensayos completos para esta curva. Revisa la fuente seleccionada.")
+    if traces:
+        rows.append(("Series incluidas",""," · ".join(traces)))
+    if scope in ("group","labs"):
+        rows.append(("Alcance","","Promedios por edad de todas las series disponibles del diseño. La composición del grupo puede variar entre edades."))
+    return points,rows
+
+
+def claim_report(form,user):
+    def get(k):
+        return form.get(k,[""])[0].strip()
+    if not fullmatch("[0-9]{1,18}",get("id")) or get("confirm")!="si" or get("scope") not in CLAIM_CURVES:
+        raise ValueError("Selecciona la muestra y la curva, y confirma los datos del cargue.")
+    row,m,doses,resistance=claim_case(int(get("id")))
+    date_,hour,rem,element,reading,notes,author,_,revision,photo=row
+    if get("revision")!=str(revision):
+        raise ValueError("El registro cambió. Vuelve a cargar la muestra.")
+    if not get("reason") or len(get("reason"))>800 or len(get("review"))>1200:
+        raise ValueError("Revisa el motivo y las observaciones de la reclamación.")
+    def num(k):
+        raw=get(k).replace(",",".")
+        if not raw:return None
+        if not fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,6})?",raw):
+            raise ValueError("Revisa las cantidades y tolerancias. Usa números positivos o cero, sin separador de miles.")
+        return Decimal(raw)
+    vol=num("volume")
+    if not vol or get("basis") not in ("unit","batch"):
+        raise ValueError("Indica el volumen positivo del cargue y su base.")
+    points,curve=claim_curve(m,rem,get("scope"))
+    target=Decimal(m["fc_mpa"]) if m.get("fc_mpa") else None
+    trace=[("Cliente / obra",""," · ".join(filter(None,(m.get("cliente_muestra"),m.get("obra")))) or "Sin consignar"),
+           ("Remisión / muestra","",rem+" · "+(m.get("codigo_muestra") or "Sin código")),
+           ("Fundida","",f"{date_} · {hour} · Registró {author}"),
+           ("Elemento y ejes","",element_identification(element,m)),
+           ("Diseño","",m["mezcla"]+" · "+(f"{target} MPa" if target else resistance or "Sin resistencia registrada")),
+           ("Cargue evaluado","",f"{vol} m³ · "+("Valores por m³" if get("basis")=="unit" else "Totales de planta")),
+           ("Motivo","",get("reason"))]
+    items=[];outside=[];missing=[];unrated=[];done=0
+    for k,label in DOSIS.items():
+        unit=claim_unit(k)
+        dose=Decimal(doses[k]) if doses.get(k) else None
+        actual=num("real_"+k);tol=num("tol_"+k)
+        if actual is not None and get("basis")=="unit":actual*=vol
+        text=f"{dose} {unit}/m³" if dose is not None else "Sin dosificación teórica"
+        if dose is not None:text+=f" · Previsto {dose*vol:f} {unit}"
+        if actual is not None:text+=f" · Real {actual:f} {unit}"
+        if dose is None or actual is None:
+            missing.append(label);text+=" · Comparación pendiente"
+        else:
+            done+=1
+            expected=dose*vol;diff=actual-expected
+            text+=f" · Diferencia {diff:+f} {unit}"
+            if expected:
+                text+=f" ({diff*100/expected:+.2f} %)"
+            if tol is None or not expected:
+                unrated.append(label)
+                text+=" · Sin evaluación porcentual de tolerancia"
+            else:
+                failed=abs(diff)*100>tol*expected
+                if failed:outside.append(label)
+                text+=f" · ±{tol} % · "+("Fuera de tolerancia" if failed else "Dentro de tolerancia")
+        items.append((label,"",text))
+    if not done:raise ValueError("Ingresa al menos una cantidad real que tenga dosificación en el diseño.")
+    finding=f"Para {vol} m³ se compararon {done} de 6 materiales con el diseño {m['mezcla']}."
+    if outside:finding+=" Superan las tolerancias consignadas: "+", ".join(outside)+". Verificar pesajes, calibración y ajustes de humedad documentados."
+    elif done>len(unrated):finding+=" Los componentes evaluados con tolerancia están dentro de los límites consignados."
+    if missing:finding+=" Faltan datos para "+", ".join(missing)+"."
+    if unrated:finding+=" Sin dictamen de tolerancia para "+", ".join(unrated)+"."
+    results=[("Concreto fresco","",engineering_criterion(reading,m))]
+    results.extend((label,"",v) for label,v in additional_test_results(m))
+    for key,label in (("lote","Lote"),("vehiculo_descarga","Descarga"),("hora_muestreo","Hora de muestreo"),("fluidez_observada","Fluidez"),("aspecto_observado","Aspecto"),("volumen","Volumen registrado (m³)"),("cementante_kg_m3","Cemento registrado (kg/m³)"),("especimenes","Especímenes")):
+        if m.get(key):results.append((label,"",m[key]))
+    if notes:results.append(("Novedades","",notes))
+    if m.get("correcciones_realizadas"):
+        results.append(("Correcciones registradas",""," ".join(CORRECTION_ACTIONS[k] for k in m["correcciones_realizadas"] if k in CORRECTION_ACTIONS)))
+        results.append(("Soporte",""," · ".join(filter(None,(m.get("soporte_correccion"),m.get("correcciones_usuario"),m.get("correcciones_fecha"))))))
+    if m.get("diametro_1") and m.get("diametro_2"):
+        results.append(("Diámetros","",extension_calculation(reading,m)))
+    for key,label in (("punto_muestreo","Muestreo"),("proveedor","Planta"),("clima","Clima"),("cantidad_muestras","Cantidad"),("otros_resultados","Otros ensayos"),("concepto_nota","Concepto registrado")):
+        if m.get(key):results.append((label,"",m[key]))
+    for age in SAMPLE_AGES:
+        rate=sample_percent(m,age)
+        if rate is not None:results.append((f"Resistencia a {age} días","",f"{rate} % de la resistencia de diseño"))
+    if sample_total(m) is not None:
+        results.append(("Indicador de seguimiento","",f"Promedio de los tres porcentajes: {sample_total(m)} %. No sustituye la evaluación por edad."))
+    for age in (*SAMPLE_AGES,56):
+        keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+        if any(m.get(k) for k in keys):
+            results.append((f"Cilindros a {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"))
+    concept=[("Dosificación","",finding)]
+    if doses.get("cemento") and m.get("cementante_kg_m3") and Decimal(doses["cemento"])!=Decimal(m["cementante_kg_m3"].replace(",",".")):
+        concept.append(("Verificar trazabilidad","","La cantidad de cementante declarada en la muestra difiere del cemento del diseño. Revisar composición y versión de la fórmula antes de atribuir una desviación al cargue."))
+    if not get("ticket"):
+        concept.append(("Soporte documental","","Cantidades transcritas sin fotografía adjunta. Verificar contra el registro original de la planta."))
+    if points:
+        age,val=points[-1]
+        last=f"{CLAIM_CURVES[get('scope')]} · Último promedio a {age} días: {val:.3f} MPa."
+        if target and get("scope") in ("sample","lab"):last+=f" Equivale al {val*100/target:.1f} % de la resistencia de diseño de la muestra."
+        for (a,x),(b,y) in zip(points,points[1:]):
+            if y<x:last+=f" Descenso de {x-y:.3f} MPa entre {a} y {b} días."
+        concept.append(("Evolución","",last))
+    else:concept.append(("Evolución","","Pendiente de resultados completos de resistencia."))
+    concept.extend(("Seguimiento de muestra","",msg) for msg in sample_alerts(m))
+    concept.append(("Alcance","","Contraste documental con las cantidades confirmadas por el responsable. Una diferencia de cargue por sí sola no establece causa, responsabilidad ni aceptación estructural. Contrastar con el comprobante original y las condiciones de muestreo, curado y ensayo."))
+    if get("review"):concept.append(("Revisión técnica","",get("review")))
+    sections=[("01 · Identificación de la reclamación",trace),("02 · Diseño y conciliación del cargue",items),
+              ("03 · Resultados de la muestra",results),("04 · Curva de resistencia",curve),("05 · Concepto técnico",concept)]
+    cards={}
+    if get("ticket"):
+        ticket=checked_evidence_photo("foto",get("ticket"))
+        cards["Registro de cargue"]=[("Comprobante de planta",pdf_jpeg(ticket),None)]
+        sections.append(("Registro de cargue",[]))
+    evidence=[(label,pdf_jpeg(src),None) for _,label,src in sample_photos(photo,m) if src and pdf_jpeg(src)]
+    if evidence:
+        cards["Evidencias de la muestra"]=evidence
+        sections.append(("Evidencias de la muestra",[]))
+    sig=admin_report_signature(user)
+    return checklist_pdf(f"{rem} · {date_}",None,sections,cards=cards,executive=True,claim=True,
+                         signature_image=pdf_jpeg(sig) if sig else None,diagrams={sections[0][0]:m},
+                         resistance_chart=(points,max([28]+[a for a,v in points]),target))
+
+
+CLAIM_JS = r"""<script>
+(()=>{
+ const f=document.getElementById('claim'), el=k=>f.elements.namedItem(k), status=document.getElementById('ocr-status');
+ const button=f.querySelector('button'), error=document.getElementById('claim-error'), img=document.getElementById('ticket-img');
+ const rows=[...f.querySelectorAll('[data-dose]')];
+ let library,version=0;
+""" + COMPACT_SCRIPT + LOAD_OCR + r"""
+ function parseTicket(text){
+  const names={cemento:/\bcemento\b/,arena:/\barena\b/,grava:/\b(grava|gravilla|triturado)\b/,agua:/\bagua\b/,adiflow:/\badiflow\s*h?\s*264\b/,adicontrol:/\badicontrol\s*142\b/};
+  const found={};
+  let realIndex=-1;
+  for(const line of text.toLowerCase().split(/\r?\n/)){
+    const header=line.match(/te[oó]ric[oa]|objetivo|programad[oa]|real|cargad[oa]|pesad[oa]|diferencia|error/g)||[];
+    if(header.length>=2 && !/\d/.test(line)){
+      realIndex=header.findIndex(t=>/real|cargad|pesad/.test(t));
+      continue;
+    }
+    const keys=Object.keys(names).filter(k=>names[k].test(line));
+    if(keys.length!==1 || /te[oó]ric|objetivo|programad|humedad|correcci|%/.test(line) && !/real|cargad|pesad/.test(line))continue;
+    const k=keys[0],tail=line.split(names[k]).pop().split(/real|cargad[oa]|pesad[oa]/).pop();
+    if(/\bt\b|\bton|\bml\b|\bg\b|[+-]\s*\d/.test(tail))continue;
+    if(['cemento','arena','grava'].includes(k)?/\blitros?|\bl\b/.test(tail):/kg/.test(tail))continue;
+    const values=tail.replace(/m[³3]/g,'').match(/\d+(?:[.,]\d+)?/g)||[];
+    if(values.length>1 && realIndex>=0 && realIndex<values.length)values.splice(0,values.length,values[realIndex]);
+    if(values.length!==1 || /^\d{1,3}[.,]\d{3}$/.test(values[0]) && !values[0].startsWith('0'))continue;
+    found[k]=k in found?'':values[0].replace(',','.');
+  }
+  return found;
+ }
+ function compare(){
+  const num=input=>input.value.trim()?Number(input.value.replace(',','.')):NaN;
+  const vol=num(el('volume')), unit=el('basis').value==='unit';
+  for(const row of rows){
+    const {key,dose,unit:u}=row.dataset, output=row.querySelector('output'), real=el('real_'+key);
+    real.parentElement.firstChild.textContent='Cargado ('+u+(unit?'/m³':'')+')';
+    const target=Number(dose)*vol, actual=num(real)*(unit?vol:1), delta=actual-target, tol=num(el('tol_'+key));
+    output.style.color='';
+    if(!dose || !(vol>0)){output.textContent=dose?'Indica el volumen del cargue.':'Sin valor teórico en el diseño.';continue}
+    const fmt=x=>x.toLocaleString('es-CO',{maximumFractionDigits:6});
+    output.textContent='Previsto '+fmt(target)+' '+u;
+    if(!(actual>=0))continue;
+    output.textContent+=' · Real '+fmt(actual)+' '+u+' · Diferencia '+(delta>0?'+':'')+fmt(delta)+' '+u;
+    if(target>0){
+      output.textContent+=' ('+fmt(100*delta/target)+' %)';
+      if(tol>=0){
+        const bad=Math.abs(delta)*100>tol*target+1e-9;
+        output.textContent+=bad?' · Fuera de tolerancia':' · Dentro de tolerancia';
+        output.style.color=bad?'#ad2100':'#006739';
+      }
+    }
+  }
+ }
+ f.addEventListener('input',e=>{if(e.target!==el('confirm'))el('confirm').checked=false;compare()});
+ compare();
+ for(const input of f.querySelectorAll('[type=file]'))input.onchange=async()=>{
+  const file=input.files[0];if(!file)return;
+  const current=++version;let worker;
+  el('confirm').checked=false;button.disabled=true;img.hidden=true;el('ticket').value='';
+  const details=document.getElementById('ocr-lines');details.hidden=true;
+  for(const row of rows)el('real_'+row.dataset.key).value='';
+  compare();status.textContent='Preparando comprobante…';
+  try{
+    const photo=await compactEvidence(file,245760);
+    if(current!==version)return;
+    el('ticket').value=photo.data;img.src=photo.data;img.hidden=false;status.textContent='Leyendo los materiales…';
+    const api=await loadOCR();
+    worker=await api.createWorker('spa',1);
+    const {data}=await worker.recognize(file);
+    if(current!==version)return;
+    details.hidden=false;details.querySelector('pre').textContent=data.text;
+    const detected=parseTicket(data.text);let count=0;
+    for(const [k,v] of Object.entries(detected)){
+      if(v&&!el('real_'+k).value){el('real_'+k).value=v;count++}
+    }
+    el('confirm').checked=false;
+    status.textContent=count+' de 6 cantidades sugeridas. Revisa especialmente decimales, unidades y columnas. Completa los valores faltantes.';
+    compare();
+  }catch(e){if(current===version)status.textContent=el('ticket').value?'Lectura automática no disponible. Transcribe las cantidades de la foto.':'No se pudo adjuntar la fotografía. Selecciona otra.'}
+  finally{if(current===version)button.disabled=false;if(worker)worker.terminate()}
+ };
+ f.onsubmit=async e=>{
+  e.preventDefault();error.textContent='Generando informe…';button.disabled=true;
+  try{
+    const res=await fetch(f.action,{method:'POST',body:new URLSearchParams(new FormData(f))});
+    if(!res.ok || !res.headers.get('Content-Type')?.includes('application/pdf')){
+      error.textContent=res.status===400&&res.headers.get('Content-Type')?.startsWith('text/plain')?await res.text():'No se pudo generar el informe. Verifica la sesión.';return;
+    }
+    const url=URL.createObjectURL(await res.blob()), a=document.createElement('a');
+    a.href=url;a.download='Reclamacion-'+el('id').value+'.pdf';a.textContent='Descargar informe PDF';
+    error.replaceChildren(a);a.click();
+  }catch{error.textContent='No se pudo descargar el PDF. Revisa la conexión.'}finally{button.disabled=false}
+ };
+})();
+</script>
+"""
 
 def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     with connect(SAMPLES_DB) as db:
@@ -4637,7 +4990,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False):
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
@@ -4645,6 +4998,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     company_logo = bool(inspection_signature) or (fundida and not executive) or resistance_report
     report_title = ("Informe de resistencias" if resistance_report else "Informe ejecutivo de obra" if executive else
                     "Informe diario de fundida" if fundida else INSPECTION_TITLE)
+    if claim: report_title=CLAIM_TITLE
     border = "0.79 0.58 0.37"
     heading = "1 0.89 0.74"
     alternate = "1 0.97 0.92"
@@ -4673,7 +5027,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
-            pdf_text(40, 783, report_title, 23, "F2", "0.27 0.13 0.03"),
+            pdf_text(40, 783, report_title, 16 if claim else 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
             *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03")] if fundida and not executive else []),
             pdf_text(359, 810, "CONCRETO" if resistance_report else "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
@@ -4737,9 +5091,10 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             image_height = min(cell_height - 27, (column_width - 16) * photo[2] / photo[1])
             base = top - cell_height + 7 + (cell_height - 27 - image_height) / 2
             left, bottom, w, h = add_page_image(photo, x + 8, base, column_width - 16, cell_height - 27)
-            photo_links.setdefault(len(pages), []).append((left, bottom, left+w, bottom+h, href))
-            commands.append(pdf_text(x + column_width - 46, top - 14, "Ampliar", 8, "F2", PLAN_ORANGE))
-            photo_links[len(pages)].append((x+column_width-49, top-18, x+column_width-4, top-3, href))
+            if href:
+                photo_links.setdefault(len(pages), []).append((left, bottom, left+w, bottom+h, href))
+                commands.append(pdf_text(x + column_width - 46, top - 14, "Ampliar", 8, "F2", PLAN_ORANGE))
+                photo_links[len(pages)].append((x+column_width-49, top-18, x+column_width-4, top-3, href))
             if line:
                 a, b, c, d = [int(n)/10000 for n in line.split(",")]
                 x1, x2 = left + a*w, left + c*w
@@ -4837,6 +5192,9 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         bottom, page_top = 62, 783
         title_height, leading, row_padding = 19, 11, 5
         for index, (title, rows) in enumerate(sections):
+            if claim and title.startswith("04 ·"):
+                if y<395:start_page()
+                draw_resistance_chart()
             photos = cards.get(title, [])
             photo_height = evidence_height(photos)
             status, metric, measured, mark = card_statuses.get(title, ("", "", "", None))
@@ -4983,7 +5341,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     start_page()
     header_length = len(commands)
     if resistance_report:
-        draw_resistance_chart()
+        if not claim:draw_resistance_chart()
         draw_fundida_sections()
     elif fundida and not executive:
         draw_overview()
@@ -5977,7 +6335,7 @@ class AppHandler(BaseHTTPRequestHandler):
         strength = path == "/concreto/resistencias"
         work_action = fullmatch(r"/obra/(actividad|corte|novedad)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar)", path)
-        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos") and not recording and not equipment_action and not work_action and not strength:
+        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE) and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -5990,19 +6348,39 @@ class AppHandler(BaseHTTPRequestHandler):
         if not length.isascii() or not length.isdecimal() or len(length) > 8:
             self.send_error(400)
             return
-        if int(length) > (12_000_000 if recording else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 16384):
+        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 16384):
             self.send_error(413)
             return
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
             self.send_error(415)
             return
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 160 if recording else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=180 if equipment_action else 160 if recording or path==CLAIM_ROUTE else 40 if strength else 16 if work_action else 8 if path == "/usuarios" else 4)
         except ValueError:
             self.send_error(400)
             return
         previous_token = self.session_token()
         accounts = self.server.accounts
+        if path==CLAIM_ROUTE:
+            username=accounts.current_user(previous_token)
+            if not can_build_concrete_report(username) or not compare_digest(previous_token.encode(),form.get("sesion",[""])[0].encode()):
+                self.send_error(403)
+                return
+            try:
+                data=claim_report(form,username)
+            except ValueError as exc:
+                data=str(exc).encode()
+                self.send_response(400)
+                self.send_header("Content-Type","text/plain; charset=utf-8")
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Disposition",'attachment; filename="Reclamacion.pdf"')
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if strength:
             username = accounts.current_user(previous_token)
             submitted = form.get("sesion", [""])[0]
@@ -6319,6 +6697,12 @@ class AppHandler(BaseHTTPRequestHandler):
             editing = query.get("editar", [""])[0]
             editing = int(editing) if fullmatch(r"[0-9]{1,18}", editing) else None
             title, content = "Obra", work_dashboard(token, start, end, query.get("guardado"), editing=editing, report_choices=concepts, report_note=note)
+        elif path==CLAIM_ROUTE and "/concreto" in allowed:
+            if not can_build_concrete_report(username):
+                self.send_error(403)
+                return
+            selected=parse_qs(urlsplit(self.path).query).get("id",[""])[0]
+            title,content=CLAIM_TITLE,claim_page(token,selected if fullmatch("[0-9]{1,18}",selected) else "")
         elif path == "/concreto/disenos" and "/concreto" in allowed:
             title = "Diseños de mezcla"
             if username == ADMIN_USERNAME:
