@@ -477,6 +477,15 @@ summary { cursor:pointer; font-weight:650; }
 .concept-preview { background:#fff2e3; border-left:4px solid #763400; padding:.75rem 1rem; border-radius:.4rem; }
 .concept-preview p { margin:.3rem 0 0; }
 .concrete-row-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.55rem; }
+.sample-tip {padding:1rem; margin:.7rem 0; background:#fff4e8; border-left:4px solid #ee7200; border-radius:8px; color:#753406}
+.qty-buttons {display:flex;gap:.45rem;flex-wrap:wrap}
+.qty-buttons button {background:white;color:#994000;border:1px solid #edac75;min-width:44px;min-height:44px;padding:.6rem}
+.qty-buttons button[aria-pressed=true] {color:white;background:#ae4500}
+.sample-entry:not([hidden]) {display:grid;grid-template-columns:2fr 1fr 1.5fr;gap:1rem;align-items:center;padding:1rem;margin:.75rem 0;border:1px solid #eed5bf;border-radius:16px;overflow-wrap:anywhere;background:white}
+.sample-entry h3 {margin:.3rem 0}
+.sample-entry small {color:#964200;font-weight:700}
+.sample-entry .concrete-row-actions {grid-column:1/-1;border-top:1px solid #f4e5d8;padding-top:.7rem}
+@media(max-width:650px){.sample-entry:not([hidden]) {grid-template-columns:1fr 1fr}.sample-entry>div:first-child {grid-column:1/-1}}
 .concrete-row-actions form { margin:0; }
 button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9b6af; }
 .concrete-edit { padding:.4rem .65rem; background:#fff2e3; border-radius:.5rem; }
@@ -1412,19 +1421,24 @@ def sample_extra_fields(values):
             value = escape(raw, quote=True)
             if key == "especimenes":
                 count = values.get("cantidad_muestras", [""])[0]
-                if not count and raw.isdecimal() and 1 <= int(raw) <= 30:
-                    count, raw = raw, ""
+                if not count and raw.isascii() and raw.isdecimal() and len(raw) <= 2 and 1 <= int(raw) <= 30:
+                    count = raw
                 quantity = select_options("cantidad_muestras", ((str(i), str(i)) for i in range(1, 31)), count)
-                items.append(f'<label>Cantidad de muestras{quantity}</label>')
+                shortcuts = "".join(f'<button type="button" data-qty="{n}" aria-pressed="false">{n}</button>' for n in (3,6,9,12,15,18))
+                items.append(f'<label>Cantidad de muestras{quantity}</label><div class="wide qty-buttons" role="group" aria-label="Cantidad rápida">{shortcuts}</div>')
                 items.append(f'<label>Códigos de las muestras (opcional)<input name="especimenes" maxlength="1000" value="{escape(raw, quote=True)}" placeholder="Ej. C-01, C-02"></label>')
                 continue
-            if key in FIELD_CHOICES:
+            if key == "codigo_muestra":
+                control = f'<input name="{key}" maxlength="160" value="{value}" placeholder="Automático al guardar">'
+            elif key in FIELD_CHOICES:
                 control = preserved_select(key, FIELD_CHOICES[key], raw)
             elif key == "hora_muestreo":
                 control = f'<input type="time" name="{key}" value="{value}">'
             else:
                 control = f'<input name="{key}" maxlength="160" value="{value}">'
             items.append(f'<label>{label}{control}</label>')
+            if key == "hora_muestreo":
+                items.append('<button type="button" id="copy-hour">Usar hora del ensayo</button>')
         groups.append(f'<fieldset class="wide sample-form sample-group"><legend>{title}</legend>{"".join(items)}</fieldset>')
     return "".join(groups)
 
@@ -1830,8 +1844,15 @@ def save_sample(form, user, identifier=None):
             if reading != estimate or field("lectura_verificada", 2, False) != "si":
                 raise ValueError("Confirma la lectura con la medida de campo o selecciona la medida manual.")
             metadata.update(marca_escala=reference, escala_mm=scale_mm, lectura_verificada="si")
+    def assign_sample_code(remission):
+        if metadata["tipo_registro"] == "muestra" and not metadata.get("codigo_muestra") and fullmatch(r"RE-[0-9]{4}-[0-9]{5,12}", remission):
+            metadata["codigo_muestra"] = "M-" + remission[3:]
+
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
+            row = db.execute("SELECT remision FROM samples WHERE id=?", (identifier,)).fetchone()
+            if row:
+                assign_sample_code(row[0] or "")
             changed = db.execute("""
                 UPDATE samples SET sample_date=?, sample_time=?, elemento=?, slump=?,
                     observaciones=?, photo=?, metadata=?, revision=revision+1 WHERE id=? AND revision=? AND deleted_at IS NULL
@@ -1843,6 +1864,7 @@ def save_sample(form, user, identifier=None):
     with connect(SAMPLES_DB) as db:
         db.execute("BEGIN IMMEDIATE")
         remision = next_concrete_remission(db, day[:4])
+        assign_sample_code(remision)
         result = db.execute("""
             INSERT INTO samples
             (sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata)
@@ -3097,18 +3119,50 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
             SELECT id, sample_time, remision, elemento, slump, metadata, revision
             FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time DESC, id DESC
         """, (day,)).fetchall()
-    rows = "".join(
-        f'<tr><td>{escape(hour)}</td><td>{escape(remision) or "—"}</td>'
-        f'<td>{escape(element_identification(element, json.loads(metadata)))}</td><td class="measured-value">{result_html(reading, json.loads(metadata))}</td>'
-        f'<td>{concrete_record_type(json.loads(metadata))}</td>'
-        f'<td>{actions(sample_id, revision)}</td></tr>'
-        for sample_id, hour, remision, element, reading, metadata, revision in recent
-    )
-    history = (
-        '<div class="table-wrap"><table><thead><tr><th>Hora</th><th>Remisión</th>'
-        '<th>Elemento</th><th>Medición</th><th>Tipo de registro</th><th>Registro</th></tr></thead>'
-        f'<tbody>{rows}</tbody></table></div>' if rows else '<p>No hay pruebas ni muestras registradas para esta fecha.</p>'
-    )
+    rows = []
+    samples = 0
+    for sample_id, hour, remision, element, reading, raw, revision in recent:
+        meta = json.loads(raw)
+        sampled = concrete_record_type(meta) == "Asentamiento y muestra"
+        samples += int(sampled)
+        metric = measurement_settings(meta)[0]
+        code = meta.get("codigo_muestra") or (f"{sample_id:05d}" if sampled else "")
+        count = meta.get("cantidad_muestras")
+        details = " · ".join(filter(None, (code, f"Cantidad {count}" if count else "", meta.get("especimenes"))))
+        location = element_identification(element,meta)
+        mix = meta.get("mezcla","")
+        rows.append(f"""
+        <article class="sample-entry" data-kind="{'si' if sampled else 'no'}">
+        <div><small>{escape(hour)} · {escape(remision or 'Sin remisión')}</small>
+        <h3>{escape(location)}</h3>{escape(mix)}</div>
+        <div>{escape(metric)}<br>{result_html(reading,meta)}</div>
+        <div><b>{"Con muestra" if sampled else "Sin muestra"}</b><br>{escape(details)}</div>
+        {actions(sample_id,revision)}</article>""")
+    history = f"""
+    <div class="sample-tip">{len(rows)} registros del día · {samples} con muestra · {len(rows)-samples} sin muestra</div>
+    <div class="sample-form">
+    <label>Buscar en esta fecha<input type="search" id="sample-search" placeholder="Remisión, código, diseño o elemento"></label>
+    <label>Tipo de registro<select id="sample-filter"><option value="">Todos</option><option value="si">Con muestra</option><option value="no">Sin muestra</option></select></label></div>
+    <p id="sample-total" role="status"></p>
+    <div id="sample-results">{"".join(rows)}</div>
+    <script>
+    (()=>{{
+      const search=document.getElementById('sample-search'), filter=document.getElementById('sample-filter');
+      const entries=Array.from(document.querySelectorAll('#sample-results article'));
+      const norm=s=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+      function refresh(){{
+        const term=norm(search.value.trim());
+        let n=0;
+        for(const item of entries){{
+          item.hidden=!!((filter.value && item.dataset.kind!==filter.value)|| !norm(item.textContent).includes(term));
+          if(!item.hidden)n++;
+        }}
+        document.getElementById('sample-total').textContent=n? n+' de '+entries.length+' registros visibles':'Sin coincidencias para esta fecha';
+      }}
+      search.oninput=filter.onchange=refresh;
+      refresh();
+    }})();
+    </script>""" if rows else '<p>No hay pruebas ni muestras registradas para esta fecha.</p>'
     status = '<p role="status">Registro guardado.</p>' if saved else '<p role="status">Registro eliminado.</p>' if deleted else ""
     return f"""
 <a class="back" href="/concreto">Volver a Concreto</a>
@@ -3785,7 +3839,8 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div><button type="button" id="reset-mark">Volver a marcar</button></div>
 </div>
 {choices("hacer_muestra", "campos-muestra", "¿Se va a hacer una muestra de concreto?")}
-<div class="wide sample-form" id="campos-muestra">{sample_extra_fields(values)}{asc_sample_fields(values)}</div>
+<div class="wide sample-form" id="campos-muestra">
+<p class="wide sample-tip">Si dejas el código de muestra vacío, se generará con el año y el consecutivo de la remisión. Selecciona la cantidad o registra los códigos individuales.</p>{sample_extra_fields(values)}{asc_sample_fields(values)}</div>
 {choices("hacer_otros_ensayos", "campos-otros-ensayos", "¿Se van a hacer otros ensayos?")}
 <div class="wide sample-form sample-group" id="campos-otros-ensayos">
 {test_fields}
@@ -3810,11 +3865,26 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const fields = document.getElementById(choice.dataset.target);
     const controls = fields.querySelectorAll('input, select, textarea');
     const specimens = fields.querySelector('[name="especimenes"]');
+    const qty = fields.querySelector('[name="cantidad_muestras"]');
+    if(qty) {{
+      fields.querySelectorAll('[data-qty]').forEach(btn=>btn.onclick=()=>{{
+        qty.value=btn.dataset.qty;
+        qty.dispatchEvent(new Event('change',{{bubbles:true}}));
+      }});
+      fields.querySelector('#copy-hour').onclick=()=>{{
+        fields.querySelector('[name="hora_muestreo"]').value=fields.closest('form').elements.hora.value;
+      }};
+      fields.addEventListener('input',update);
+      fields.addEventListener('change',update);
+    }}
     function update() {{
       const enabled = choice.querySelector('input:checked')?.value === 'si';
       fields.hidden = !enabled;
       for (const control of controls) control.disabled = !enabled;
-      if (specimens) specimens.required = enabled;
+      if (qty) {{
+        qty.required=enabled && !specimens.value.trim();
+        fields.querySelectorAll('[data-qty]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.qty===qty.value)));
+      }}
     }}
     choice.addEventListener('change', update);
     update();
