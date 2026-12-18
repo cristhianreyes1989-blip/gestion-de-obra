@@ -882,6 +882,10 @@ NORMS = {
     "NTC 3357": "Determinación de la temperatura del concreto fresco.",
     "NTC 1032": "Contenido de aire del concreto fresco por el método de presión.",
 }
+METHOD_NORMS = {"slump":"NTC 396", "expansion":"NTC 5222"}
+TEST_NORMS = {"contenido_aire":"NTC 1032", "temperatura_concreto":"NTC 3357"}
+TEST_PHOTOS = {"contenido_aire":"foto_aire", "temperatura_concreto":"foto_temperatura"}
+SPECIMEN_NORM = "NTC 550"
 AXES_ALPHA = tuple(f"Eje {letter}" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ") + tuple(
     f"Eje {chr(start)}-{chr(end)}"
     for start in range(ord("A"), ord("Z"))
@@ -1681,9 +1685,9 @@ def save_sample(form, user, identifier=None):
         metadata["foto_extension"] = checked_evidence_photo(
             "foto_extension", field("foto_extension", 1_200_000, False), prior.get("foto_extension", "")
         )
-    norms = list(dict.fromkeys(form.get("normas", [])))
-    if any(code not in NORMS for code in norms) or len(norms) > len(NORMS):
-        raise ValueError("Selecciona las normas del listado.")
+    norms = [METHOD_NORMS[method]]
+    if choice == "si":
+        norms.append(SPECIMEN_NORM)
     metadata["tipo_elemento"] = element_type
     metadata["resistencia"] = (
         prior.get("resistencia", "") if identifier is not None and metadata["mezcla"] == prior.get("mezcla", "")
@@ -1713,11 +1717,23 @@ def save_sample(form, user, identifier=None):
     extra = field("hacer_otros_ensayos", 2, False)
     if extra not in ("", "si", "no"):
         raise ValueError("Indica si se realizaron otros ensayos.")
+    selected_tests=set()
     if extra == "si":
         tests = {
             key: field(key, 2000 if key == "otros_resultados" else 12, False)
             for key, _ in OTHER_TEST_FIELDS
         }
+        if "ensayos_guiados" in form:
+            selected_tests=set(form.get("ensayo_activo",[]))
+            if not selected_tests or not selected_tests.issubset(tests):
+                raise ValueError("Selecciona al menos un ensayo adicional.")
+            for key in tests:
+                if key not in selected_tests:
+                    tests[key]=""
+                elif not tests[key] and not form.get(TEST_PHOTOS.get(key,""),[""])[0]:
+                    raise ValueError("Falta el resultado de " + dict(OTHER_TEST_FIELDS)[key] + ".")
+        else:
+            selected_tests={key for key,v in tests.items() if v or form.get(TEST_PHOTOS.get(key,""),[""])[0]}
         if not any(tests.values()) and not any(form.get(key, [""])[0] for key in ("foto_aire", "foto_temperatura")):
             raise ValueError("Registra al menos un resultado en otros ensayos.")
         for key, label in OTHER_TEST_FIELDS[:3]:
@@ -1735,9 +1751,10 @@ def save_sample(form, user, identifier=None):
         if choice and choice not in options:
             raise ValueError("Selecciona una opción válida de fluidez o aspecto.")
         metadata[key] = choice
-    for key in ("foto_aire", "foto_temperatura"):
+    for test,key in TEST_PHOTOS.items():
         metadata[key] = (checked_evidence_photo(key, field(key, 1_200_000, False), prior.get(key, ""))
-                         if extra == "si" else "")
+                         if test in selected_tests else "")
+    metadata["normas"]=list(dict.fromkeys([*norms,*(code for key,code in TEST_NORMS.items() if key in selected_tests)]))
     for key, (_, choices) in FIELD_CONTROL.items():
         selected = field(key, 30, False) if key in form else prior.get(key, "")
         if selected and selected not in choices:
@@ -4056,15 +4073,19 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     old_mix = values.get("mezcla", [""])[0]
     if identifier is not None and old_mix and old_mix not in names:
         names.append(old_mix)
-    selected_norms = values.get("normas", [])
-    norm_fields = "".join(
-        f'<label>Norma {i + 1}{select_options("normas", ((code, f"{code} · {label}") for code, label in NORMS.items()), selected_norms[i] if i < len(selected_norms) else "", "Sin seleccionar")}</label>'
-        for i in range(len(NORMS))
-    )
-    test_fields = "".join(
-        f'<label>{label}<input name="{key}" inputmode="decimal" maxlength="12" value="{attr(key)}"></label>'
-        for key, label in OTHER_TEST_FIELDS[:3]
-    )
+    test_choices=[]
+    test_panels=[]
+    for key,label in OTHER_TEST_FIELDS:
+        photo_key=TEST_PHOTOS.get(key)
+        checked=key in values.get("ensayo_activo",[]) or attr(key) or (photo_key and attr(photo_key))
+        title="Aire · método de presión" if key=="contenido_aire" else label.split(" (")[0]
+        test_choices.append(f'<label style="display:flex;align-items:center;gap:.6rem"><input type="checkbox" style="width:1.25rem;min-height:1.25rem" name="ensayo_activo" value="{key}" {"checked" if checked else ""}>{title}</label>')
+        if key=="otros_resultados":
+            control=f'<textarea name="{key}" maxlength="2000" rows="3" placeholder="Nombre, resultado y unidad">{attr(key)}</textarea>'
+        else:
+            control=f'<input name="{key}" inputmode="decimal" maxlength="12" value="{attr(key)}">'
+        picture=photo_control(photo_key,"Foto de "+title.lower(),values.get(photo_key,[""])[0]) if photo_key else ""
+        test_panels.append(f'<div class="wide" data-test-panel="{key}"><label>{label}{control}</label>{picture}</div>')
     type_key = values.get("tipo_concreto", ["convencional" if identifier is None else ""])[0]
     method = CONCRETE_TYPES[type_key][1] if type_key in CONCRETE_TYPES else values.get("metodo_medicion", ["slump"])[0]
     metric, unit, default_tolerance, presets = MEASUREMENT_SETTINGS[method]
@@ -4138,7 +4159,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <input id="tolerancia-visible" value="{escape(('±' + shown_tolerance + ' ' + unit) if shown_tolerance else 'Sin consignar', quote=True)}" readonly>
 <input type="hidden" name="tolerancia" value="{escape(shown_tolerance, quote=True)}"></label>
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
-<fieldset class="wide sample-form sample-group"><legend>Normas consignadas</legend>{norm_fields}</fieldset>
+
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
 {diameter_editor(1,values)}
 <div class="wide" id="foto-segunda" hidden>
@@ -4162,12 +4183,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {sample_inputs(values)}</div>
 {choices("hacer_otros_ensayos", "campos-otros-ensayos", "¿Se van a hacer otros ensayos?")}
 <div class="wide sample-form sample-group" id="campos-otros-ensayos">
-{test_fields}
-{photo_control("foto_aire", "Foto de contenido de aire", values.get("foto_aire", [""])[0])}
-{photo_control("foto_temperatura", "Foto de la temperatura", values.get("foto_temperatura", [""])[0])}
-<label class="wide">Otros ensayos y resultados
-<textarea name="otros_resultados" maxlength="2000" rows="3" placeholder="Nombre del ensayo, resultado y unidad">{attr('otros_resultados')}</textarea></label>
+<input type="hidden" name="ensayos_guiados" value="1">
+{''.join(test_choices)}
+{''.join(test_panels)}
 </div>
+<fieldset class="wide sample-group"><legend>Normas seleccionadas automáticamente</legend>
+<div id="norm-list" aria-live="polite"></div></fieldset>
 <label>Fluidez observada{fluidity}</label>
 <label>Aspecto observado{aspect}</label>
 {concept_builder(values)}
@@ -4292,20 +4313,30 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     input.addEventListener('input', updateAverage);
     input.addEventListener('change', updateAverage);
   }}
-  function syncFlowNorm() {{
-    const selects = Array.from(concreteForm.querySelectorAll('select[name="normas"]'));
-    const flow = type.value === 'autonivelante' || type.value.includes('autocompactante');
-    const slump = config.types[type.value] === 'slump';
-    if (!flow && !slump) return;
-    const wanted = flow ? 'NTC 5222' : 'NTC 396';
-    const opposite = flow ? 'NTC 396' : 'NTC 5222';
-    const previous = selects.find(s=>s.value===opposite);
-    if (!flow && !previous) return;
-    const slot = previous || selects.find(s=>!s.value);
-    if (slot && !selects.some(s=>s.value===wanted)) slot.value=wanted;
-    for(const s of selects) if(s.value===opposite) s.value='';
+  const methodNorms={json.dumps(METHOD_NORMS)}, testNorms={json.dumps(TEST_NORMS)}, normText={json.dumps(NORMS)};
+  const checks=Array.from(concreteForm.querySelectorAll('[name="ensayo_activo"]'));
+  function syncNorms() {{
+    const codes=[methodNorms[config.types[type.value] || config.initialMethod]];
+    if(concreteForm.elements.hacer_muestra.value==='si') codes.push('{SPECIMEN_NORM}');
+    const extra=concreteForm.elements.hacer_otros_ensayos.value==='si';
+    for(const box of checks) {{
+      const active=extra && box.checked;
+      const panel=concreteForm.querySelector('[data-test-panel="'+box.value+'"]');
+      panel.hidden=!active;
+      for(const input of panel.querySelectorAll('input,textarea,button'))input.disabled=!active;
+      if(active && testNorms[box.value])codes.push(testNorms[box.value]);
+    }}
+    document.getElementById('norm-list').replaceChildren(...codes.map(code=>{{
+      const line=document.createElement('p');
+      line.className='sample-tip';
+      line.textContent=code+' · '+normText[code];
+      return line;
+    }}));
   }}
-  type.addEventListener('change', syncFlowNorm);
+  concreteForm.addEventListener('change',e=>{{
+    if(['tipo_concreto','hacer_muestra','hacer_otros_ensayos','ensayo_activo'].includes(e.target.name))syncNorms();
+  }});
+  syncNorms();
   function updateMeasurement() {{
     const method = config.types[type.value] || config.initialMethod;
     const [label, unit, tolerance, targets] = config.settings[method];
