@@ -877,6 +877,7 @@ def additional_test_results(metadata):
 DESIGNATIONS = ("Jefe del Área", "Laboratorista", "Responsable del laboratorio", "Jefe de planta")
 NORMS = {
     "NTC 396": "Determinación del asentamiento del concreto.",
+    "NTC 5222": "Flujo libre por extensión del concreto autocompactante.",
     "NTC 550": "Elaboración y curado de especímenes de concreto en obra.",
     "NTC 3357": "Determinación de la temperatura del concreto fresco.",
     "NTC 1032": "Contenido de aire del concreto fresco por el método de presión.",
@@ -3650,6 +3651,7 @@ def claim_report(form,user):
     if missing:finding+=" Faltan datos para "+", ".join(missing)+"."
     if unrated:finding+=" Sin dictamen de tolerancia para "+", ".join(unrated)+"."
     results=[("Concreto fresco","",engineering_criterion(reading,m))]
+    if norm_summary(m):results.append(("Normas consignadas","",norm_summary(m)))
     results.extend((label,"",v) for label,v in additional_test_results(m))
     for key,label in (("lote","Lote"),("vehiculo_descarga","Descarga"),("hora_muestreo","Hora de muestreo"),("fluidez_observada","Fluidez"),("aspecto_observado","Aspecto"),("volumen","Volumen registrado (m³)"),("cementante_kg_m3","Cemento registrado (kg/m³)"),("especimenes","Especímenes")):
         if m.get(key):results.append((label,"",m[key]))
@@ -4290,6 +4292,20 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     input.addEventListener('input', updateAverage);
     input.addEventListener('change', updateAverage);
   }}
+  function syncFlowNorm() {{
+    const selects = Array.from(concreteForm.querySelectorAll('select[name="normas"]'));
+    const flow = type.value === 'autonivelante' || type.value.includes('autocompactante');
+    const slump = config.types[type.value] === 'slump';
+    if (!flow && !slump) return;
+    const wanted = flow ? 'NTC 5222' : 'NTC 396';
+    const opposite = flow ? 'NTC 396' : 'NTC 5222';
+    const previous = selects.find(s=>s.value===opposite);
+    if (!flow && !previous) return;
+    const slot = previous || selects.find(s=>!s.value);
+    if (slot && !selects.some(s=>s.value===wanted)) slot.value=wanted;
+    for(const s of selects) if(s.value===opposite) s.value='';
+  }}
+  type.addEventListener('change', syncFlowNorm);
   function updateMeasurement() {{
     const method = config.types[type.value] || config.initialMethod;
     const [label, unit, tolerance, targets] = config.settings[method];
