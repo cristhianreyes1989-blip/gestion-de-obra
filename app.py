@@ -2265,7 +2265,7 @@ MARK_SCRIPT = """
 
 
 COMPACT_SCRIPT = """
-  async function compactEvidence(file, limit) {
+  async function compactEvidence(file, limit, stamp=null) {
     let source;
     let objectUrl;
     try {
@@ -2287,11 +2287,13 @@ COMPACT_SCRIPT = """
       for (const quality of [.88, .82, .78, .74, .70, .66, .62]) {
         const scale = Math.min(1, side / Math.max(width, height));
         canvas.width = Math.max(1, Math.round(width * scale));
-        canvas.height = Math.max(1, Math.round(height * scale));
+        const imageHeight = Math.max(1, Math.round(height * scale));
+        canvas.height = imageHeight + (stamp ? Math.ceil(canvas.width*.22) : 0);
         context.fillStyle = '#fff';
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.imageSmoothingQuality = 'high';
-        context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        context.drawImage(source, 0, 0, canvas.width, imageHeight);
+        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp);
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
         if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
         if (blob.size > limit) {
@@ -2317,6 +2319,29 @@ PHOTO_SCRIPT = """
 <script>
 (() => {
 """ + COMPACT_SCRIPT + """
+  function drawEvidenceStamp(ctx,w,y,lines){
+    ctx.save();
+    ctx.translate(0,y);
+    ctx.scale(w/1000,w/1000);
+    ctx.fillStyle='#253543';ctx.fillRect(0,0,1000,225);
+    ctx.fillStyle='#ff861e';ctx.fillRect(0,0,12,225);
+    ctx.fillStyle='#ffb05e';ctx.font='bold 30px sans-serif';
+    ctx.fillText(lines[0],34,40,936);
+    ctx.fillStyle='#fff';ctx.font='bold 35px sans-serif';
+    ctx.fillText(lines[1],34,85,936);
+    ctx.font='bold 32px sans-serif';
+    const parts=[''];
+    for(const ch of lines[2]){
+      if(ctx.measureText(parts[parts.length-1]+ch).width>930)parts.push('');
+      parts[parts.length-1]+=ch;
+    }
+    const step=84/Math.max(2,parts.length);
+    ctx.save();ctx.translate(34,96);ctx.scale(1,step/42);
+    parts.forEach((part,i)=>ctx.fillText(part,0,31+i*42,936));
+    ctx.restore();
+    ctx.fillStyle='#d5e2e8';ctx.font='27px sans-serif';ctx.fillText(lines[3],34,207,936);
+    ctx.restore();
+  }
   const submit = document.getElementById('guardar');
   const pending = new Set();
   for (const card of document.querySelectorAll('[data-photo]')) {
@@ -2326,9 +2351,25 @@ PHOTO_SCRIPT = """
     const placeholder = card.querySelector('[data-photo-placeholder]');
     const status = card.querySelector('.photo-status');
     const remove = card.querySelector('[data-remove]');
-    let version = 0;
+    let version = 0, original=null, instant='', previous='', timer;
+    const form=submit.form;
+    function details(){
+      const f=form.elements;
+      const type=f.tipo_concreto.selectedOptions[0]?.textContent || 'Concreto';
+      const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
+      const location=document.getElementById('identificacion-elemento').value.trim();
+      return [instant, type+' · '+(f.mezcla.value || 'Diseño sin seleccionar'),
+              location || 'Elemento y ejes pendientes',site+' · '+card.querySelector('legend').textContent.trim()];
+    }
+    function refresh(){
+      if(!original || JSON.stringify(details())===previous)return;
+      clearTimeout(timer);
+      pending.add(card);submit.disabled=true;
+      timer=setTimeout(()=>render(original,false),300);
+    }
+    form.addEventListener('identificationchange',refresh);
     remove.addEventListener('click', () => {
-      version++;
+      version++;clearTimeout(timer);original=null;previous='';
       pending.delete(card);
       submit.disabled = pending.size > 0;
       encoded.value = '';
@@ -2342,29 +2383,43 @@ PHOTO_SCRIPT = """
     for (const input of inputs) input.addEventListener('change', async () => {
       const file = input.files[0];
       if (!file) return;
+      clearTimeout(timer);
+      original=file;
+      instant=(input.hasAttribute('capture')?'Cámara':'Galería · carga')+'  |  '+new Date(Date.now()+Number(form.dataset.clockOffset)).toLocaleString('es-CO',{timeZone:'America/Bogota',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})+' · COL';
+      input.value='';
+      render(file,true);
+    });
+    async function render(file, fresh){
+      clearTimeout(timer);
       const attempt = ++version;
+      const lines=details();
       pending.add(card);
       submit.disabled = true;
       status.textContent = 'Preparando fotografía…';
       try {
-        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit));
+        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines);
         if (attempt !== version) return;
         encoded.value = data;
-        card.dispatchEvent(new Event('photochange'));
+        previous=JSON.stringify(lines);
+        card.dispatchEvent(new Event(fresh?'photochange':'stampchange'));
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
         status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB';
       } catch {
-        if (attempt === version) status.textContent = 'No se pudo preparar la foto. Intenta otra toma o selecciona otra imagen.';
+        if (attempt === version) {
+          remove.click();
+          status.textContent='No se pudo preparar la foto. Intenta otra toma o selecciona otra imagen.';
+        }
       } finally {
         if (attempt === version) {
-          input.value = '';
+          clearTimeout(timer);
           pending.delete(card);
           submit.disabled = pending.size > 0;
+          refresh();
         }
       }
-    });
+    }
   }
 })();
 </script>
@@ -4500,7 +4555,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     return f"""
 <a class="back" href="/concreto/registros?fecha={day or concrete_today()}">Volver al historial</a>
 <section class="module"><h2>{heading}</h2>
-<form method="post" action="{action_url}" class="sample-form">
+<form method="post" action="{action_url}" data-site="{escape(WORK_SITE)}" data-clock-offset="0" class="sample-form">
 {revision_input}
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 {feedback}
@@ -4509,6 +4564,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <p class="wide sample-tip">{"Se conserva la fecha y hora del registro original." if identifier is not None else "La fecha y la hora del asentamiento y de la muestra se asignan automáticamente al guardar."}</p>
 <script>
 (() => {{
+ document.currentScript.closest('form').dataset.clockOffset=Date.parse('{local_timestamp().replace(" ","T")}-05:00')-Date.now();
  if ({json.dumps(identifier is not None)}) return;
  const fields=document.currentScript.form?.elements || document.currentScript.closest('form').elements;
  const start=performance.now(), base=Date.parse('{stamp.replace(" ","T")}Z');
@@ -4670,6 +4726,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const level=Number(raw);
     if(raw && Number.isFinite(level))parts.push('N'+(level>=0?'+':'')+level.toFixed(Number(level.toFixed(2))===level?2:3));
     identification.value=name?parts.join(' '):'';
+    queueMicrotask(()=>concreteForm.dispatchEvent(new Event('identificationchange')));
   }}
   concreteForm.addEventListener('input', updateIdentification);
   concreteForm.addEventListener('change', updateIdentification);
@@ -4785,6 +4842,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
   {DIAMETER_SCRIPT}
   const corrections = form.querySelector('.correction-fields');
   const nextStep = document.getElementById('follow-up');
+  concreteForm.addEventListener('stampchange',()=>updateConcept(),true);
   function updateConcept() {{
     const measured = form.elements.asentamiento.value.trim();
     const values = [measured, form.elements.objetivo.value, form.elements.tolerancia.value];
@@ -5497,37 +5555,27 @@ INSPECTION_STATES = {
 }
 
 
-SILHOUETTES = {
-    "domat": '<path d="M8 70h144v5H8zM12 30h47l-8 18H20zm10 19h4v21h-4zm23 0h5v21h-5zM49 65l57-28 3 6-58 28zm55-47h28v25l-7 11h-14l-7-11zm5 36h4v16h-4zm14 0h4v16h-4zm13 2h12v14h-12z"/>',
-    "minicargador": '<path d="M24 54h10l9-28h39l14 27h16l12 11h16l9-10v18h-30l-15-10H26zm25-23-6 19h35l-9-19zm39 21 31 9-3 6-29-7z" fill-rule="evenodd"/><circle cx="46" cy="68" r="13"/><circle cx="83" cy="68" r="13"/>',
-    "torre-grua": '<path d="M43 75h38v5H43zM56 22h5v53h-5zm12 0h5v53h-5zM16 21h132v5H16zm3 5h17v7H19zm101 1h3v30h-3z"/><path d="M58 25l12 11-12 11 12 11-12 11m-40-46L63 5l80 18m-21 32v8q0 8 7 6l2-4" fill="none" stroke="currentColor" stroke-width="3"/>',
-    "bomba": '<path d="M16 61h101l22 9v4H16zm10-31h59v31H26zm65 9h28l-7 23H94zM34 24h44v6H34zm13 16v3h25v-3zm0 9v3h25v-3z" fill-rule="evenodd"/><circle cx="56" cy="73" r="10"/><circle cx="93" cy="73" r="10"/><path d="M112 48h20q10 0 10-9V19" fill="none" stroke="currentColor" stroke-width="6"/>',
-}
-
-
-EQUIPMENT_ART_COLORS = {
-    "domat": ("#a94700", "#542900"),
-    "minicargador": ("#cb7117", "#542900"),
-    "torre-grua": ("#b65c06", "#542900"),
-    "bomba": ("#d47824", "#542900"),
-}
-
-
-EQUIPMENT_ART_COLORS.update(dict(telehandler=("#eb851e","#493729"), retroexcavadora=("#f08b17","#453529")))
-SILHOUETTES.update(
-    telehandler='<path d="M14 46h66l18 16H12zM38 19h27l10 28H34zM70 38l64-29 4 8-64 31z"/><path fill="#fff" d="M42 23h20l6 18H39z"/><path fill="#493729" d="M133 10h5v32h20v3h-25z"/><circle cx="30" cy="62" r="14"/><circle cx="82" cy="62" r="14"/>',
-    retroexcavadora='<rect x="10" y="60" width="90" height="17" rx="8" fill="#453529"/><path d="M9 56V37h32V19h25l10 25L102 5l36 41-6 4-30-31-25 37zM130 43l19 17-6 14h-30z"/><path fill="white" d="M46 24h16l7 17H46z"/><circle cx="21" cy="68" r="5"/>'
-)
-
-
 def equipment_icon(key):
-    color, details = EQUIPMENT_ART_COLORS[key]
-    silhouette = SILHOUETTES[key].replace("<circle ", f'<circle fill="{details}" ')
-    silhouette = silhouette.replace('stroke="currentColor"', f'stroke="{details}"')
-    return (
-        f'<svg class="equipment-icon" data-art="{key}" viewBox="0 0 160 88" aria-hidden="true" '
-        f'focusable="false" fill="{color}">{silhouette}</svg>'
-    )
+    def wheel(x,y=68,r=14):
+        return f'<g transform="translate({x} {y}) scale({r/14})"><circle r="14" fill="#344451"/><circle r="11" fill="none" stroke="#61717d" stroke-width="3" stroke-dasharray="3 3"/><circle r="7" fill="#ff9a30"/><circle r="3" fill="#fff0d8"/></g>'
+    cab='<path fill="#354653" d="M43 49l5-29h30l10 29z"/><path fill="#a7d2db" d="M49 44l4-20h11v20zm19-20h7l7 20H68z"/><path fill="#e9f7f7" d="M53 24h9L50 37z"/><rect x="46" y="17" width="34" height="5" rx="2"/>'
+    vents='<path d="M0 0h15M0 4h15M0 8h15" stroke="#713e27" stroke-width="2"/>'
+    if key=='minicargador':
+        art=cab+f'<path d="M18 37h25l9 16h36l13 14H22z"/><g transform="translate(23 43)">{vents}</g><path d="M35 28L94 53l18 16" stroke="#ad4f19" stroke-width="11" fill="none"/><path d="M35 25L94 50l18 16" stroke="#ffab3d" stroke-width="7" fill="none"/><path fill="#475864" d="M106 48l12 16 30 12h-39z"/><circle cx="35" cy="26" r="4" fill="#425663"/>'+wheel(38)+wheel(82)
+    elif key=='telehandler':
+        art='<path d="M16 47L104 10l4 10-86 37z"/><path fill="#475864" d="M103 12l30-10 3 7-30 10zM132 5h5v36h20v3h-25z"/>'+cab+'<path d="M12 43h29l8 6h45l17 12-7 8H12z"/><path fill="#ffbe54" d="M14 44h25l6 7H14z"/>'+wheel(30,66,16)+wheel(93,66,16)
+    elif key=='retroexcavadora':
+        art='<rect x="10" y="60" width="91" height="21" rx="10" fill="#374650"/><rect x="14" y="64" width="83" height="13" rx="7" fill="#7c909c"/>'+''.join(wheel(x,70,6) for x in range(22,99,14))+'<path d="M68 51L100 6l12 2 27 47-7 3-28-39-23 38z"/><path stroke="#465662" stroke-width="3" d="M77 34L98 9m17 1 17 30"/><circle cx="105" cy="12" r="4" fill="#455560"/><path fill="#485963" d="M132 48l14 9-6 19-31-3 19-10z"/><g transform="translate(-7 3) scale(.94)">'+cab+'</g><rect x="9" y="41" width="40" height="16" rx="5"/><path d="M10 52h73v7H10z" fill="#bd581a"/><g transform="translate(17 45)">'+vents+'</g>'
+    elif key=='torre-grua':
+        truss=''.join(f'M{x} 28l7-9 7 9' for x in range(10,149,14))+''.join(f'M55 {y}l12 6-12 6' for y in range(29,76,12))
+        art=f'<path d="M14 19L61 3l78 16M115 29v26m8-26v26" stroke="#52636e" fill="none" stroke-width="1.6"/><path d="M54 20l7-17 7 17M10 19h140v10H10zM55 29h12v49H55z{truss}" fill="none" stroke="#ea711b" stroke-width="2.4"/><path fill="#435461" d="M39 76h44v6H39zM12 29h24v11H12zm55 1h15v15H67z"/><path fill="#a0d6dc" d="M70 32h9v9h-9z"/><path d="M112 53h14l-4 8h-6z"/><path d="M119 61v5a4 4 0 1 0 5 4" stroke="#374552" fill="none" stroke-width="3"/>'
+    elif key=='bomba':
+        art='<path d="M6 69l32-11h92v7H40L6 73z" fill="#495b68"/><path d="M23 57V34l10-10h60l8 10v23z"/><path fill="#ffb749" d="M24 34l10-10h59l7 10z"/><rect x="29" y="38" width="29" height="15" rx="2" fill="#354957"/><g transform="translate(33 42)" stroke="#fff">'+vents+'</g><path fill="#617580" d="M103 33h48l-13 22h-24zM128 55h6v12h19v6h-26zM48 24v-9h-6v-4h11v13z"/><path d="M101 32h51v5h-51zM15 76h15v4H15z"/><path stroke="#465767" stroke-width="4" d="M22 64v12M114 63v15"/>'+wheel(77,68,14)
+    else:
+        art='<path d="M12 78h136M19 42v35m37-35v35m36-39v39m19-39v39m19-30v30m14-30v30M24 65l66-33" stroke="#526572" stroke-width="4"/><path d="M8 24h26l-5 19H14zm28 0h27l-6 19H42zM84 24h34v19H84zM123 12q14-11 28 0v29l-14 16-14-16z"/><path d="M10 24l9-8 12 8m6 0 12-12 12 12m63-9h26v6h-26zm0 17h26v6h-26zM87 43h28l-12 13h-6z" fill="#657987"/><path stroke="#ffaf3b" stroke-width="4" d="M22 60l64-32M137 56L110 20"/><rect x="82" y="20" width="38" height="6" rx="2" fill="#344957"/>'
+    return f'''<svg class="equipment-icon" data-art="{key}" viewBox="0 0 160 88" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <circle cx="80" cy="44" r="42" fill="#ffe4bc"/><ellipse cx="80" cy="81" rx="74" ry="4" fill="#dfc6ab" opacity=".66"/>
+    <g fill="#f78722" stroke-linejoin="round" stroke-linecap="round">{art}</g></svg>'''
 
 
 def check_answers(data):
