@@ -5030,6 +5030,300 @@ EQUIPMENT = {
     )),
 }
 
+LEGACY_EQUIPMENT = EQUIPMENT.copy()
+
+# Formatos de obra v01. Los puntos con ! generan alerta inmediata ante un No.
+EQUIPMENT.update({'minicargador': ('Minicargador',
+                  [('ESTRUCTURA', ['CHASIS', 'TREN DELANTERO', 'TREN TRASERO']),
+                   ('EXTINTOR', ['LATA', 'PINTURA', 'LIMPIEZA']),
+                   ('FRENO', ['!MANGUERA DE FRENO', '!FUGA DE LIQUIDO DE FRENO', '!POTENCIA AL FRENADO']),
+                   ('MARCHA', ['HACIA ATRÁS', 'LLANTAS']),
+                   ('LUCES', ['FRONTALES', 'TRASERA', 'STOP']),
+                   ('CABINA',
+                    ['INDICADORES DE MOTOR',
+                     'HOROMETRO',
+                     '!PITO',
+                     '!PITO DE REVERSA',
+                     '!CINTURON DE SEGURIDAD',
+                     '!PEDALES',
+                     'MANOS MANUALES',
+                     'EXTINTOR',
+                     'ASIENTO',
+                     'ESPEJO CENTRAL',
+                     'ESPEJOS LATERALES',
+                     'BOTIQUIN']),
+                   ('SISTEMA ELECTRICO',
+                    ['BATERIA',
+                     'CABLES DE BATERIA',
+                     'GABINETE O PORTA FUSIBLES',
+                     'CABLES INSTALACIONES',
+                     'LLAVE',
+                     'ARRANQUE',
+                     'ALTERNADOR']),
+                   ('TANQUE DE COMBUSTIBLE', ['SOPORTE', 'MEDIDOR', 'TAPA', 'FUGAS DE COMBUSTIBLE']),
+                   ('MOTOR',
+                    ['APAGADOR',
+                     'MECANISMO DE ACELRADOR',
+                     'REJILLA DE VENTILADOR',
+                     'CORREA DE VENTILADOR',
+                     'SOPORTES DE MOTOR',
+                     'EXHOSTO',
+                     'FUGAS DE ACEITE O COMBUST.']),
+                   ('SISTEMA HIDRAULICO',
+                    ['RESERVORIO Y NIVEL DE ACEITE',
+                     'ESTADO DE ACEITE',
+                     'BOMBA HIDRAULICA',
+                     '!CILINDRO HIDRAULICO, PASADORES Y BUJES',
+                     '!MANGUERAS DE PRESION',
+                     '!FUGAS HIDRAULICAS'])]),
+ 'telehandler': ('Telehandler',
+                 [('ESTRUCTURA',
+                   ['Chasis, carrocería y estructura ROPS/FOPS',
+                    'Soportes de motor y transmisión',
+                    'Pintura, aseo y limpieza general',
+                    'Extintor de incendios (presión, carga y fecha)']),
+                  ('SISTEMA DE ELEVACIÓN Y BRAZO TELESCÓPICO (ESPECÍFICO TELEHANDLER)',
+                   ['!Estado del brazo telescópico / pluma (sin fisuras, deformaciones o desalineación)',
+                    '!Almohadillas / Patines de desgaste (Wear pads - alineación y fijación)',
+                    '!Mangueras y cadenas de guiado interno del brazo',
+                    '!Pasadores de bloqueo y bujes del brazo telescópico',
+                    '!Porta-herramientas / Acople rápido y pasador de seguridad de horquillas',
+                    '!Estado de horquillas / uñas (ausencia de grietas, desgastes o torceduras)']),
+                  ('SISTEMA DE ESTABILIDAD Y MOMENTO DE CARGA',
+                   ['!Estabilizadores / Patas hidráulicas de apoyo (cilindros, platos y fugas)',
+                    '!Indicador / Sistema de Momento de Carga (LMI) y alarmas de sobrecarga',
+                    '!Tabla de capacidades de carga (visible y legible en la cabina)',
+                    '!Nivelador de chasis / Inclinómetro (Frame leveling)']),
+                  ('SISTEMA DE DIRECCIÓN Y RODAMIENTO',
+                   ['Llantas (presión, pernos ajustados, desgaste o cortaduras)',
+                    'Ejes delantero y trasero / Mandos finales (fugas de aceite)',
+                    'Conmutador de modos de dirección (2 ruedas, 4 ruedas, tipo cangrejo)']),
+                  ('SISTEMA DE FRENO Y TRANSMISIÓN',
+                   ['!Freno de servicio / Potencia de frenado',
+                    '!Freno de parqueo / Freno de emergencia',
+                    'Mangueras y nivel de líquido de frenos (sin fugas)']),
+                  ('CABINA Y MANDOS DE CONTROL',
+                   ['!Cinturón de seguridad (anclajes y retractor en buen estado)',
+                    'Asiento ergonómico (ajustes y suspensión)',
+                    'Joysticks / Palancas de control de mando (regreso a neutro)',
+                    'Tablero de instrumentos, horómetro y medidores de nivel',
+                    'Espejos retrovisores (central y laterales) y vidrios/parabrisas',
+                    'Pito / Bocina y alarma sonora de reversa',
+                    'Pedales y acelerador (limpios y funcionales)']),
+                  ('SISTEMA ELÉCTRICO Y LUCES',
+                   ['Batería, bornes, cables y portafusibles',
+                    'Luces frontales de trabajo, traseras y direccionales',
+                    'Luz de stop, licuadora / circulina estroboscópica',
+                    'Sistema de arranque y alternador']),
+                  ('MOTOR Y SISTEMA DE COMBUSTIBLE',
+                   ['Nivel de aceite de motor y refrigerante',
+                    'Correas, ventilador y rejillas de protección',
+                    'Tanque de combustible, tapa, medidor y ausencia de fugas',
+                    'Mecanismo acelerador y apagador de motor',
+                    'Exhosto / Sistema de escape (silenciador y humo)']),
+                  ('SISTEMA HIDRÁULICO',
+                   ['Reservorio y nivel de aceite hidráulico',
+                    '!Bomba hidráulica (ausencia de ruidos o fugas)',
+                    '!Cilindros hidráulicos (elevación, extensión, inclinación, estabilizadores)',
+                    '!Mangueras de alta presión y acoples (sin desgaste ni rozamiento)'])]),
+ 'retroexcavadora': ('Retroexcavadora de oruga',
+                     [('LUCES', ['De trabajo delanteras (Nocturno)', 'De trabajo traseras (Nocturno)']),
+                      ('CABINA',
+                       ['Espejos laterales',
+                        '!Cinturón de seguridad',
+                        '!Extintor de incendio',
+                        'Asiento en buen estado',
+                        'Vidrio panorámico en buen estado',
+                        'Indicadores (hidráulicos-refrigerantes-horómetro-corriente-aceite motor)',
+                        '!Control ingreso humo (tubo de escape)',
+                        'Alarma de retroceso-pito',
+                        'Escalera y apoyos de acceso',
+                        'Baterías y cables']),
+                      ('ESTADO MECÁNICO',
+                       ['Control de fugas hidráulicas',
+                        '!Estado de pasadores',
+                        'Orugas tensionadas/Vena 1/2"',
+                        'Mecanismo de giro (Tornamesa)',
+                        'Corona de tornamesa en buen estado',
+                        '!Mandos de avance',
+                        'Mando de estacionamiento',
+                        '!Estado general desgarrador (balde)',
+                        'Mandos del levante del brazo',
+                        'Mando Final',
+                        'Cilindros en buen estado',
+                        '!Compartimiento del motor aseado',
+                        'Manguera de agua y de alta presión',
+                        'Zapatas',
+                        'Rodillos Inferiores - Superiores',
+                        '!Kit para derrames',
+                        '!Certificación de Operador y Equipo'])]),
+ 'bomba': ('Bomba de concreto',
+           [('BOMBEO', ['HORÓMETRO']),
+            ('MOTOR DIÉSEL',
+             ['Verificación y apriete tuercas y tornillos',
+              'Verificación nivel y complete de aceite',
+              'Verificación de fugas de aceite',
+              'Verificación estado del tanque de combustible y limpieza',
+              'Verificación filtros de aire, aceite y combustible',
+              'Verificación estado del sistema de inyección',
+              'Verificación sistema de admisión y escape',
+              'Verificación estado de la batería']),
+            ('TABLERO DE CONTROL ELÉCTRICO E HIDRÁULICO',
+             ['Revisión estado estructura externa del tablero (chapa, anclaje, puerta), reparar y pintar si lo '
+              'amerita',
+              'Verificación de Lectura en: manómetros, potencia y control',
+              '!Verificar ajuste de conexiones eléctricas en todos los elementos',
+              'Revisión de correcto funcionamiento de luces piloto.',
+              '!Revisión de switchs de tablero eléctrico y mandos a distancia',
+              'Limpieza general interna y externa del tablero']),
+            ('BOMBA HIDRÁULICA',
+             ['Revisión estado estructural de la bomba y el banco de válvulas',
+              'Verificación de presión de aceite hidráulico y manómetros',
+              '!Verificar ajuste de conexiones hidráulicas y mangueras',
+              '!Verificación de cilindros hidráulicos de corte y fuerza',
+              'Verificación de nivel de hidráulico y temperatura del mismo',
+              'Verificación de mandos hidráulicos y solenoides de control.',
+              'Limpieza general de depósitos, sistema y conexión hidráulica']),
+            ('ESTRUCTURA',
+             ['!Revisión unidad de tolva con mezclador y anillo de corte',
+              '!Verifique que el equipo este nivelado y anclado correctamente',
+              '!Verificación de sistema de vibración y rejilla de vaciado',
+              '!Verificación de cilindros de concreto y empaques',
+              '!Sistema de suspensión y tiro de arrastre',
+              '!Verificación de sensores y actuadores',
+              '!Verificación del sistema de engrase y lubricación',
+              'Limpieza general de depósitos, sistema y conexión hidráulica'])]),
+ 'torre-grua': ('Torre grúa',
+                [('DOCUMENTOS',
+                  ['Seguridad social al día (ARL, EPS, AFP)',
+                   'Póliza o seguro contractual (cuando aplique)',
+                   'EPP (casco con barbuquejo, botas, gafas, guantes, prot. auditiva, camisa manga larga)',
+                   'Tabla de carga en cabina (legible y acorde a la pluma instalada)',
+                   'Inspección ONAC torre grúa. Vence: __________',
+                   'Certificación eslingas y grilletes. Vence: ________',
+                   'Certificación operador. Vence: __________',
+                   'Certificación aparejador / señalero. Vence: ______',
+                   'Próximo mantenimiento preventivo: __________']),
+                 ('ÁREA DE TRABAJO Y BASE',
+                  ['Cerramiento perimetral y señalización de la base de la torre',
+                   'Base y pernos de anclaje (concreto sin fisuras, tuercas completas y ajustadas)',
+                   'Polo a tierra conectado y en buen estado',
+                   'Base libre de apozamiento de agua, escombros y materiales',
+                   'Área de giro libre de redes eléctricas y obstáculos',
+                   'Zona de cargue delimitada, sin personal bajo la carga',
+                   'Vientos dentro del límite del fabricante (anemómetro).']),
+                 ('LUCES',
+                  ['Luz de balizaje punta de torre', 'Contrapluma', 'Extremo de la pluma', 'Luces de cabina']),
+                 ('CABINA',
+                  ['Acceso a la cabina (escaleras, barandas, plataformas, puntos de anclaje)',
+                   'Limpiavidrios',
+                   'Estado vidrios cabina',
+                   'Puerta de acceso',
+                   'Extintor de incendio (carga y vencimiento)',
+                   'Botón de parada de emergencia',
+                   'Indicadores de tablero (carga, radio, viento)',
+                   'Sistema eléctrico (cableado, acoples, iluminación)',
+                   'Mandos operativos (retornan a cero al soltarlos)',
+                   'Pito o alarma de advertencia',
+                   'Silla de operación',
+                   'Radio de comunicación con el aparejador (carga y funcionamiento)',
+                   'Estado general de la cabina (asiento, aseo, piso antideslizante)']),
+                 ('ESTADO MECÁNICO',
+                  ['Fugas de aceite en reductores (elevación, giro y carro)',
+                   'Tablero eléctrico y transformador (tapas, cables recogidos, ubicación segura)',
+                   'Mástil (tramos, pernos de unión y pasadores completos y ajustados)',
+                   'Escaleras, plataformas y línea de vida del mástil',
+                   'Carro / trolley (poleas, carcasas, guardas, rodillos guía)',
+                   'Pluma (perfiles, pernos, soldaduras, alineación)',
+                   'Contrapluma (perfiles, pernos, soldaduras, pasarelas, barandas)',
+                   'Contrapesos (cantidad según tabla, fijación, sin piezas sueltas ni fisuras)',
+                   'Tensores y pasadores de pluma y contrapluma',
+                   'Punta de torre']),
+                 ('SISTEMA DE FRENOS',
+                  ['!Freno de elevación (malacate)',
+                   '!Freno del carro / trolley',
+                   '!Freno de giro',
+                   '!Topes mecánicos de fin de recorrido del carro']),
+                 ('SISTEMA DE IZAJE',
+                  ['Prueba de mandos en vacío (elevación, giro, carro)',
+                   '!Limitadores de fin de carrera (altura de gancho, giro, recorrido del carro)',
+                   '!Limitadores de carga máxima y de momento de carga',
+                   '!Dispositivos de seguridad (topes, bumpers, anemómetro)',
+                   '!Gancho (desgaste, deformación, pestillo de seguridad)',
+                   '!Bloque de gancho (pasadores y poleas)',
+                   '!Cable de elevación (hilos rotos, aplastamiento, corrosión, enrollado en tambor)',
+                   '!Cable del carro (tensión, desgaste, terminales)',
+                   '!Eslingas y estrobos (etiqueta legible, sin cortes, nudos ni deformaciones)',
+                   '!Grilletes y accesorios (pasador original, sin deformación)',
+                   '!Equipos contra caídas no usados como aparejos']),
+                 ('ACCESORIOS',
+                  ['Botiquín de primeros auxilios',
+                   'Conos y cinta de señalización',
+                   'Cuerdas guía (vientos) para control de la carga',
+                   'Caja de herramientas']),
+                 ('OTROS',
+                  ['Análisis de trabajo seguro (ATS) diligenciado',
+                   'Permiso de trabajo en alturas',
+                   'Plan de izaje para cargas críticas o maniobras especiales',
+                   'Aparejador / señalero asignado y presente durante la maniobra'])])})
+PRE_FORMATS = {'minicargador': ('LOC-FM-53', ['Proyecto / obra', 'Marca', 'Modelo', 'Horómetro']),
+ 'telehandler': ('LOC-FM-42', ['Proyecto / obra', 'Marca', 'Referencia', 'Horómetro']),
+ 'retroexcavadora': ('LOC-FM-52', ['Proyecto / obra', 'Marca', 'Modelo', 'Supervisor']),
+ 'bomba': ('LO-FM-114', ['Proyecto / obra', 'Marca', 'Horómetro']),
+ 'torre-grua': ('LOC-FM-51',
+                ['Proyecto / obra',
+                 'Marca',
+                 'Serie',
+                 'Altura (m)',
+                 'Pluma (m)',
+                 'Contrapluma (m)',
+                 'Peso contrapesas',
+                 'Acción preventiva o correctiva',
+                 'Grado de acción',
+                 'Responsable',
+                 'Seguimiento'])}
+PRE_NOTES = {'minicargador': ['1. Compruebe el estado del cinturón de seguridad y sustitúyalo si estuviera dañado',
+                  '2. Ajuste el asiento de manera que pueda llegar fácilmente a los mandos.',
+                  '3. Compruebe el Sistema Bobcat de bloqueo interfuncional (BICSTM).',
+                  '4. Repare las piezas rotas o sueltas.',
+                  '5. Limpie el área de los pedales/reposapiés.',
+                  '6. Compruebe el nivel de aceite del motor.',
+                  '7. Compruebe el nivel de fluido hidráulico.',
+                  '8. Compruebe el estado y la presión de los neumáticos.',
+                  '9. Controle el nivel decarburante, el nivel de refrigerante y el estado del depurador de aire '
+                  'en el tablero de instrumentos.',
+                  '10.Compruebe la barra de seguridad y los enclavamientos. Cuando la barra está levantada, ambos '
+                  'pedales (si están instalados) debe estar bloqueados.'],
+ 'telehandler': ['1. Compruebe el estado del cinturón de seguridad y sustitúyalo si estuviera dañado',
+                 '2. Ajuste el asiento de manera que pueda llegar fácilmente a los mandos.',
+                 '3. Compruebe el Sistema Bobcat de bloqueo interfuncional (BICSTM).',
+                 '4. Repare las piezas rotas o sueltas.',
+                 '5. Limpie el área de los pedales/reposapiés.',
+                 '6. Compruebe el nivel de aceite del motor.',
+                 '7. Compruebe el nivel de fluido hidráulico.',
+                 '8. Compruebe el estado y la presión de los neumáticos.',
+                 '9. Controle el nivel decarburante, el nivel de refrigerante y el estado del depurador de aire '
+                 'en el tablero de instrumentos.',
+                 '10.Compruebe la barra de seguridad y los enclavamientos. Cuando la barra está levantada, ambos '
+                 'pedales (si están instalados) debe estar bloqueados.',
+                 '11. Usar los EPP y la DOTACION adecuada.'],
+ 'retroexcavadora': ['Nota: *El incumplimiento de cualquiera de los ítems 4, 5, 9, 14, 18, 20, 24, 28 y/o 29 '
+                     'invalida la aprobación de la retroexcavadora por parte del supervisor.',
+                     'Para el resto de los ítems que se encuentren en observación (malo) se deberá gestionar en '
+                     'campo de acuerdo al requerimiento del supervisor.',
+                     'NOTA: EL PLAN DE TRABAJO DEBE CONSIDERAR LOS PELIGROS EN ALTURA, ESPECIFICAMENTE LA '
+                     'EXISTENCIA DE CABLES ENERGIZADOS Y LAS DISTANCIAS QUE SE DEBEN GUARDAR EN RELACION A '
+                     'ESTOS.'],
+ 'bomba': ['Verifique que el equipo no presenta objetos extraños dentro de la estructura interna',
+           'Verifique que la tubería y los accesorios estén conectados antes de bombear',
+           'Verifique que el concreto / hormigón este adecuado para su bombeo'],
+ 'torre-grua': ['OBSERVACION GENERAL: Manifiesto  haber entendido y comprendido las instrucciones de seguridad y '
+                'manejo del equipo brindadas por el supervisor de SST antes de iniciar la labor. Me encuentro en '
+                'condiciones optimas de salud y libre del efecto del alcohol y/o sustancias psicoactivas. si un '
+                'ítem de frenos, limitadores, gancho, cables o aparejos se califica M, la torre grúa no se opera '
+                'hasta su corrección y liberación por el responsable.']}
+
+
 def equipment_points(groups):
     for system, components in groups:
         for component in components:
@@ -5069,6 +5363,13 @@ EQUIPMENT_ART_COLORS = {
 }
 
 
+EQUIPMENT_ART_COLORS.update(dict(telehandler=("#eb851e","#493729"), retroexcavadora=("#f08b17","#453529")))
+SILHOUETTES.update(
+    telehandler='<path d="M14 46h66l18 16H12zM38 19h27l10 28H34zM70 38l64-29 4 8-64 31z"/><path fill="#fff" d="M42 23h20l6 18H39z"/><path fill="#493729" d="M133 10h5v32h20v3h-25z"/><circle cx="30" cy="62" r="14"/><circle cx="82" cy="62" r="14"/>',
+    retroexcavadora='<rect x="10" y="60" width="90" height="17" rx="8" fill="#453529"/><path d="M9 56V37h32V19h25l10 25L102 5l36 41-6 4-30-31-25 37zM130 43l19 17-6 14h-30z"/><path fill="white" d="M46 24h16l7 17H46z"/><circle cx="21" cy="68" r="5"/>'
+)
+
+
 def equipment_icon(key):
     color, details = EQUIPMENT_ART_COLORS[key]
     silhouette = SILHOUETTES[key].replace("<circle ", f'<circle fill="{details}" ')
@@ -5089,29 +5390,38 @@ def inspection_pdf(key, identifier):
     with connect(EQUIPMENT_DB) as db:
         row = db.execute("""
             SELECT reviewed_at, username, answers, notes, severity, action, closed_by,
-                   closed_at, operator_name, operator_id, operator_job, signed_at, signature_photo
+                   closed_at, operator_name, operator_id, operator_job, signed_at, signature_photo, pre_data
             FROM inspections WHERE equipment = ? AND id = ?
         """, (key, identifier)).fetchone()
     if row is None:
         return None
-    when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, signature_photo = row
+    when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, signature_photo, raw_pre = row
+    pre = json.loads(raw_pre or "{}")
     rows = list(check_answers(answers))
-    system_by_label = {label: system for system, label, _, _ in equipment_points(EQUIPMENT[key][1])}
+    machine, original = LEGACY_EQUIPMENT.get(key, EQUIPMENT[key]) if not pre else EQUIPMENT[key]
+    system_by_label = {label: system for system, label, _, _ in equipment_points(original)}
     grouped = {}
     for number, (label, state, observation) in enumerate(rows, 1):
-        system = system_by_label.get(label, "Verificación por componente")
+        system = pre["groups"][number-1] if pre else "Verificación por componente"
+        if not pre:
+            system = system_by_label.get(label, system)
         grouped.setdefault(system, []).append(
             (f"{number}. {label}", CHECK_STATES[state], observation)
         )
     sections = [
         ("Datos de la inspección", [
-            ("Máquina", "", EQUIPMENT[key][0]),
+            ("Máquina", "", machine),
             ("Fecha y hora", "", when),
+            *[(k, "", v) for k, v in pre.get("fields", {}).items() if v],
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
         ]),
         *grouped.items(),
         ("Novedades generales", [("Observaciones del turno", "", notes or "Sin novedades registradas.")]),
     ]
+    if pre and severity == 3 and key in ("retroexcavadora", "torre-grua"):
+        warning = ("No procede la aprobación por el supervisor." if key == "retroexcavadora"
+                   else "No operar hasta corrección y liberación por el responsable.")
+        sections[0][1].append(("Al registrar", "Alerta", warning))
     if severity == 3:
         sections.append(("Seguimiento de alerta crítica", [
             ("Estado de la alerta", "Cerrada" if closed_at else "Activa",
@@ -5125,7 +5435,7 @@ def inspection_pdf(key, identifier):
         ("Cargo", job or "Sin consignar"),
     )
     compact = True
-    return checklist_pdf(EQUIPMENT[key][0], identifier, sections, matrix_sections=grouped.keys(),
+    return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
                          single_page=key == "domat")
@@ -5898,7 +6208,7 @@ def init_equipment():
             )
         """)
         columns = {column[1] for column in db.execute("PRAGMA table_info(inspections)")}
-        for column in ("operator_name", "operator_id", "operator_job", "signed_at", "signature_photo"):
+        for column in ("operator_name", "operator_id", "operator_job", "signed_at", "signature_photo", "pre_data"):
             if column not in columns:
                 db.execute(f"ALTER TABLE inspections ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS equipment_history ON inspections(equipment, id)")
@@ -5910,6 +6220,20 @@ def local_timestamp():
 
 def save_inspection(key, form, username):
     _, items = EQUIPMENT[key]
+    metadata = ""
+    if key in PRE_FORMATS:
+        code, fields = PRE_FORMATS[key]
+        fields_data = {"Formato": code + " · V01"}
+        for idx, field in enumerate(fields):
+            value = form.get(f"pre{idx}", [""])[0].strip()
+            if len(value) > 120 or (idx == 0 and not value):
+                raise ValueError(f"Revisa el campo {field}. Máximo 120 caracteres.")
+            fields_data[field] = value
+        if key == "torre-grua":
+            if form.get("declaracion") != ["si"]:
+                raise ValueError("Confirma la declaración de seguridad antes de firmar.")
+            fields_data["Declaración SST"] = PRE_NOTES[key][0]
+        metadata = json.dumps(dict(fields=fields_data, groups=[g for g,*_ in equipment_points(items)]))
     name, document, job = (form.get(field, [""])[0].strip() for field in ("operador", "identificacion", "cargo"))
     signature_photo = ""
     if username == ADMIN_USERNAME:
@@ -5949,9 +6273,9 @@ def save_inspection(key, form, username):
     with connect(EQUIPMENT_DB) as db:
         db.execute("""
             INSERT INTO inspections(equipment, reviewed_at, username, answers, notes, severity,
-                                    operator_name, operator_id, operator_job, signed_at, signature_photo)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp(), signature_photo))
+                                    operator_name, operator_id, operator_job, signed_at, signature_photo, pre_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp(), signature_photo, metadata))
 
 
 def close_alert(key, form, username):
@@ -6032,7 +6356,8 @@ def equipment_overview():
 def equipment_checklist_table(items, values):
     rows = []
     previous_group = None
-    for i, (group, label, _, _) in enumerate(equipment_points(items)):
+    for i, (group, label, critical, _) in enumerate(equipment_points(items)):
+        badge = '<small style="color:#ab3900"> · Crítico</small>' if critical and items is not EQUIPMENT["domat"][1] else ""
         selected = values.get(f"item{i}", [""])[0]
         observation = escape(values.get(f"obs{i}", [""])[0])
         if group != previous_group:
@@ -6044,7 +6369,7 @@ def equipment_checklist_table(items, values):
                     f'aria-label="{escape(caption + ": " + label, quote=True)}"{checked}'
                     f'{" required" if value == "ok" else ""}>')
         rows.append(
-            f'<tr><td>{i + 1}</td><th scope="row">{escape(label)}</th>'
+            f'<tr><td>{i + 1}</td><th scope="row">{escape(label)}{badge}</th>'
             f'<td>{choice("ok", "Sí")}</td><td>{choice("issue", "No")}</td>'
             f'<td>{choice("na", "No aplica")}</td>'
             f'<td><textarea name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
@@ -6099,6 +6424,18 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                       '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
                       f'{close_form}</section>')
     grouped_checklist = equipment_checklist_table(items, values)
+    extras = instructions = declaration = ""
+    if key in PRE_FORMATS:
+        code, fields = PRE_FORMATS[key]
+        extras = "".join(f'<label>{field}<input name="pre{i}" maxlength="120" value="{attr(f"pre{i}")}" {"required" if i==0 else ""}></label>' for i,field in enumerate(fields))
+        instructions = f'<strong>{code} · Versión 01 · Registro diario</strong>'
+        notes_html = "".join(f"<p>{escape(note)}</p>" for note in PRE_NOTES[key])
+        if key == "torre-grua":
+            declaration = f'<label><input type="checkbox" name="declaracion" value="si" required> {escape(PRE_NOTES[key][0])}</label>'
+        elif key == "retroexcavadora":
+            instructions += notes_html
+        else:
+            instructions += f"<details><summary>Indicaciones del formato</summary>{notes_html}</details>"
     job_field = (f'<input value="{escape(ADMIN_INSPECTION_JOB, quote=True)}" readonly>'
                  if username == ADMIN_USERNAME else
                  f'<input name="cargo" maxlength="100" value="{attr("cargo")}" required>')
@@ -6171,18 +6508,18 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 <h2>{INSPECTION_TITLE} · {escape(name)}</h2>
 {loconstruimos_logo("checklist-logo")}
 </div>
-<p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
+{instructions}<p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
 <form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
 {token_input}
 <div class="sample-form inspection-meta">
 <label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
 <label>Fecha<input type="date" name="fecha" value="{attr('fecha', now[:10])}" required></label>
 <label>Hora<input type="time" name="hora" value="{attr('hora', now[11:16])}" required></label>
-</div>
+{extras}</div>
 {grouped_checklist}
 <label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
 <fieldset class="check-point signature-block">
-<legend>Datos de quien diligencia</legend>
+<legend>Datos de quien diligencia</legend>{declaration}
 <label>Firma con contraseña
 <input name="firma" type="password" autocomplete="current-password" maxlength="128" required></label>
 {operator_fields}
