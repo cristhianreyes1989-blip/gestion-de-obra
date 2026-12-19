@@ -121,6 +121,13 @@ class Accounts:
         if password and (not 8 <= len(password) <= 128 or not password.strip()):
             raise ValueError("La contraseña debe tener de 8 a 128 caracteres.")
         with connect(self.database) as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT area FROM users WHERE username=?", (username,)).fetchone()
+            if not password and db.execute("SELECT 1 FROM users WHERE username=? AND password_hash=?", (username,bytes(32))).fetchone():
+                raise ValueError("Asigna una contraseña inicial para activar la cuenta.")
+            if old and old[0] != area:
+                with connect(SAMPLES_DB) as samples:
+                    samples.execute("DELETE FROM concrete_assignments WHERE username=?", (username,))
             if db.execute("UPDATE users SET area=?,machine=? WHERE username=?", (area,machine,username)).rowcount != 1:
                 raise ValueError("Cuenta desconocida.")
             if password:
@@ -142,6 +149,8 @@ class Accounts:
             raise ValueError("Este nombre de usuario está reservado.")
         if not 8 <= len(password) <= 128 or not password.strip():
             raise ValueError("Usa una contraseña de entre 8 y 128 caracteres.")
+        if area != "concreto":
+            signature = ""
         if signature:
             if len(signature) > 80_000:
                 raise ValueError("La firma es demasiado grande. Borra el recuadro y dibújala nuevamente.")
@@ -758,6 +767,26 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 @media print {
   #informe.sample-report { break-inside:avoid; }
 }
+.inspection-table .answer span {display:none}
+.inspection-table .answer {display:flex;align-items:center;justify-content:center;cursor:pointer}
+.inspection-table textarea:required {border:2px solid #a94700}
+@media screen and (max-width:42rem) {
+ #equipment-inspection .inspection-meta,#equipment-inspection .signature-block {grid-template-columns:minmax(0,1fr)}
+ .check-form,.inspection-table,.inspection-table table,.inspection-table tbody {min-width:0;width:100%;max-width:100%}
+ .inspection-table table,.inspection-table tbody {display:block}
+ .inspection-table thead,.inspection-table colgroup {display:none}
+ .inspection-table tr {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #edc9a8;border-radius:12px;margin:0 0 .65rem;overflow:hidden}
+ .inspection-table tr>td,.inspection-table tr>th {border:0;padding:.28rem;min-width:0}
+ .inspection-table tbody tr th[scope=row],.inspection-table .inspection-group th,.inspection-table tr td:last-child {grid-column:1/-1;white-space:normal;overflow-wrap:anywhere;width:auto;min-width:0;padding:.6rem;text-align:left}
+ .inspection-table tr td:first-child {grid-column:1/-1;text-align:left;background:#fff2e3;font-weight:bold;color:#843700}
+ .inspection-table tr td:first-child:before {content:"Punto "}
+ .inspection-table .answer span {display:inline}
+ .inspection-table tr td .answer {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:.25rem;min-height:3.8rem;font-size:.82rem;border:1px solid #edc9a8;border-radius:.55rem}
+ .inspection-table .answer:has(:checked) {background:#fff0de;outline:2px solid #b75300}
+ .inspection-table textarea {width:100%;font-size:16px}
+ .inspection-table .inspection-pending {min-height:2.5rem}
+}
+
 """
 
 
@@ -774,9 +803,10 @@ def module_art(key):
 
 def app_navigation(username, token, path):
     destinations = [("/", "Inicio")]
+    allowed = MODULE_ACCESS[role_of(username)]
     destinations.extend(
         (route, label) for route, (label, _) in MODULES.items()
-        if route in MODULE_ACCESS[role_of(username)]
+        if route in allowed
     )
     if username == ADMIN_USERNAME:
         destinations.append(("/usuarios", "Usuarios"))
@@ -1029,7 +1059,7 @@ def concrete_admin_update(accounts, form):
             raise ValueError("Ya existe un diseño con ese nombre.") from None
     elif action == "cargo":
         username, designation = value("usuario_cargo"), value("cargo_registro")
-        if username not in accounts.usernames() or designation not in DESIGNATIONS:
+        if username not in accounts.usernames() or role_of(username) not in ("administrativo","concreto") or designation not in DESIGNATIONS:
             raise ValueError("Selecciona una cuenta y un cargo del listado.")
         with connect(SAMPLES_DB) as db:
             db.execute("INSERT OR REPLACE INTO concrete_assignments VALUES (?, ?)", (username, designation))
@@ -2998,7 +3028,7 @@ def sample_alerts(meta):
 
 def sample_inputs(values,results_only=False):
     def control(key,label):
-        v=escape(values.get(key,[""])[0],quote=True)
+        v=escape(values.get(key,[WORK_SITE if key=="obra" else ""])[0],quote=True)
         attrs='inputmode="decimal" maxlength="14"' if key in (*SAMPLE_NUMBERS,*WITNESSES) else 'maxlength="160"'
         return f'<label>{label}<input {attrs} name="{key}" value="{v}"></label>'
     tests="".join(f'<fieldset class="wide sample-group sample-form"><legend>Fallo a {age} días</legend>'
@@ -4781,9 +4811,11 @@ def users_page(accounts, token, saved=False, error="", updated=False):
         '<p role="status">Usuario creado correctamente.</p>' if saved else '<p role="status">Cambios guardados.</p>' if updated else ""
     )
     signed_users = accounts.signed_usernames()
+    with connect(accounts.database) as db:
+        inactive = {x[0] for x in db.execute("SELECT username FROM users WHERE password_hash=?",(bytes(32),))}
     machines = {u: accounts.assigned_machine(u) for u in accounts.usernames()}
     rows = "".join(
-        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(EQUIPMENT[machines[username]][0]) if machines[username] else "Equipo pendiente" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
+        f'<tr><td>{escape(username)}{" · Pendiente de contraseña" if username in inactive else ""}</td><td>{ROLES[role_of(username)]}</td><td>{escape(EQUIPMENT[machines[username]][0]) if machines[username] else "Equipo pendiente" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users and role_of(username)=="concreto" else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
@@ -4810,6 +4842,11 @@ document.addEventListener('DOMContentLoaded',()=>{{
  for(const form of document.querySelectorAll('#areas,#create-lab-user')){{
   const f=form.elements;
   function sync(){{
+   const pad=form.querySelector('.lab-signature');
+   if(pad){{
+    pad.disabled=f.area.value!=='concreto';
+    pad.style.display=pad.disabled?'none':'';
+   }}
    const active=f.area.value==='equipos';
    f.equipo.disabled=!active;
    f.equipo.required=active;
@@ -4899,7 +4936,7 @@ document.addEventListener('DOMContentLoaded',()=>{{
 </script>
 
 <section class="module"><h2>Usuarios registrados</h2>
-<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Perfil</th><th>Cargo en Concreto</th><th>Firma dibujada</th></tr></thead>
+<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Perfil</th><th>Cargo o equipo asignado</th><th>Firma de laboratorio</th></tr></thead>
 <tbody>{rows}</tbody></table></div></section>
 <section class="module"><h2>Cargo en Concreto</h2>
 <form class="sample-form" action="/usuarios" method="post">
@@ -5506,7 +5543,7 @@ def inspection_pdf(key, identifier):
         ("Datos de la inspección", [
             ("Máquina", "", machine),
             ("Fecha y hora", "", when),
-            *[(k, "", v) for k, v in pre.get("fields", {}).items() if v and k != "Formato"],
+            *[(k, "", v) for k, v in pre.get("fields", {}).items() if v and k != "Formato" and (k != "Proyecto / obra" or len(v)>57)],
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
         ]),
         *grouped.items(),
@@ -5821,7 +5858,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
             *([pdf_text(463, 824, "CONTROL DE CALIDAD", 8, "F2", "0.48 0.22 0.03"), pdf_text(462, 810, inspection_header["Formato"], 11, "F2")] if inspection_header and "Formato" in inspection_header else []),
-            *([pdf_text(40, 742, inspection_header["Proyecto / obra"][:64], 9, "F2")] if inspection_header and "Proyecto / obra" in inspection_header else []),
+            *([pdf_text(40, 742, ("Obra · " + inspection_header["Proyecto / obra"])[:64], 9, "F2")] if inspection_header and "Proyecto / obra" in inspection_header else []),
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
             pdf_text(40, 783, report_title, 16 if claim else 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
@@ -6310,6 +6347,7 @@ def init_equipment():
         db.execute("""CREATE TABLE IF NOT EXISTS inspection_audit (
             id INTEGER PRIMARY KEY, original_id INTEGER, event TEXT, actor TEXT,
             at_time TEXT, reason TEXT, snapshot TEXT)""")
+        db.execute("CREATE TABLE IF NOT EXISTS inspection_requests (username TEXT, request_id TEXT, PRIMARY KEY(username,request_id))")
         db.execute("CREATE INDEX IF NOT EXISTS equipment_history ON inspections(equipment, id)")
 
 
@@ -6371,6 +6409,12 @@ def save_inspection(key, form, username):
     timestamp = local_timestamp()
     answers, severity, notes = inspection_answers(form, items)
     with connect(EQUIPMENT_DB) as db:
+        request = form.get("solicitud", [""])[0]
+        if request:
+            if not fullmatch(r"[a-zA-Z0-9_-]{20,48}",request):
+                raise ValueError("Abre de nuevo el formulario de inspección.")
+            if not db.execute("INSERT OR IGNORE INTO inspection_requests VALUES(?,?)",(username,request)).rowcount:
+                raise ValueError("Esta inspección ya fue guardada. Consulta el historial.")
         db.execute("""
             INSERT INTO inspections(id,equipment, reviewed_at, username, answers, notes, severity,
                                     operator_name, operator_id, operator_job, signed_at, signature_photo, pre_data)
@@ -6509,9 +6553,9 @@ def equipment_checklist_table(items, values):
                     f'{" required" if value == "ok" else ""}>')
         rows.append(
             f'<tr><td>{i + 1}</td><th scope="row">{escape(label)}{badge}</th>'
-            f'<td>{choice("ok", "Sí")}</td><td>{choice("issue", "No")}</td>'
-            f'<td>{choice("na", "No aplica")}</td>'
-            f'<td><textarea name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
+            f'<td><label class="answer">{choice("ok", "Sí")}<span>Sí</span></label></td><td><label class="answer">{choice("issue", "No")}<span>No</span></label></td>'
+            f'<td><label class="answer">{choice("na", "No aplica")}<span>No aplica</span></label></td>'
+            f'<td><textarea placeholder="Observaciones" name="obs{i}" rows="1" maxlength="600" aria-label="Observaciones del punto {i + 1}">{observation}</textarea>'
             f'<label class="inspection-pending">{choice("pending", "Sin verificar")} Sin verificar</label></td></tr>'
         )
     return ('<div class="table-wrap inspection-table"><table aria-label="Checklist preoperacional">'
@@ -6570,7 +6614,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
         instructions = ''
         notes_html = "".join(f"<p>{escape(note)}</p>" for note in PRE_NOTES[key])
         if key == "torre-grua":
-            declaration = f'<label><input type="checkbox" name="declaracion" value="si" required> {escape(PRE_NOTES[key][0])}</label>'
+            declaration = f'<label><input type="checkbox" name="declaracion" value="si" {"checked" if attr("declaracion")=="si" else ""} required> {escape(PRE_NOTES[key][0])}</label>'
         elif key == "retroexcavadora":
             instructions += notes_html
         else:
@@ -6617,44 +6661,62 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                 previous = {f"{field}{i}":[val] for i,(_,st,obs) in enumerate(check_answers(answers)) for field,val in (("item",st if st!="critical" else "issue"),("obs",obs))}
                 controls += f'''<section id="corregir"><h3>Corregir inspección de {escape(when)}</h3>
                 <p>El original firmado queda en auditoría. La corrección se atribuye al administrador.</p>
-                <form method="post" action="/equipos/{key}/editar">{equipment_checklist_table(original,previous)}
+                <form class="check-form" method="post" action="/equipos/{key}/editar">{equipment_checklist_table(original,previous)}
                 <label>Novedades<textarea name="novedades" maxlength="2000">{escape(notes)}</textarea></label>{common}<button>Guardar corrección</button></form></section>'''
         records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(when)} · {escape(reviewer)} · {label}</summary>'
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
                        f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}{controls}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
-    recovery = (f"""
-<p><a href="/ingresar" target="_blank" rel="noopener">Iniciar sesión en otra pestaña</a>.
-Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
-<p id="inspection-session-status" role="status"></p>
+    recovery = f"""
+<div id="firma-aviso" role="alert" hidden><p></p>
+<a href="/ingresar" target="_blank" rel="noopener">Abrir el ingreso en otra pestaña</a></div>
 <script>
 (() => {{
-  const form = document.getElementById('equipment-inspection');
-  const status = document.getElementById('inspection-session-status');
-  const button = form.querySelector('button[type=submit]');
-  form.addEventListener('submit', async event => {{
-    if (form.elements.sesion.value) return;
-    event.preventDefault();
-    button.disabled = true;
-    try {{
-      const response = await fetch('/equipos/{key}', {{cache: 'no-store'}});
-      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-      const token = page.querySelector('#equipment-inspection input[name=sesion]')?.value;
-      if (!response.ok || !token) {{
-        status.textContent = 'Inicia sesión en la otra pestaña y vuelve a intentarlo.';
-        return;
-      }}
-      form.elements.sesion.value = token;
-    }} catch {{
-      status.textContent = 'No se pudo comprobar la sesión. Revisa la conexión y vuelve a intentarlo.';
-    }} finally {{
-      button.disabled = false;
-    }}
-    if (form.elements.sesion.value) form.requestSubmit(button);
-  }});
+ const form=document.querySelector('#equipment-inspection');
+ for(const row of document.querySelectorAll('.inspection-table tr')){{ 
+  const note=row.querySelector('textarea');
+  if(!note) continue;
+  const update=()=>{{
+   const state=row.querySelector('input:checked')?.value;
+   note.required=state==='na'||state==='issue';
+   note.placeholder=state==='na'?'Explica por qué no aplica':state==='issue'?'Describe el hallazgo':'Observaciones';
+   note.setCustomValidity(note.required&&!note.value.trim()?note.placeholder:'');
+  }};
+  row.addEventListener('input',update);
+  update();
+ }}
+ const box=document.querySelector('#firma-aviso');
+ form.before(box);
+ let busy=false;
+ form.addEventListener('submit',async e=>{{
+  e.preventDefault();
+  if(busy)return;
+  busy=true;
+  const button=form.querySelector('button[type=submit]');
+  button.disabled=true;
+  box.hidden=true;
+  try{{
+   const res=await fetch('/sesion-activa',{{cache:'no-store'}});
+   if(!res.ok || res.redirected)throw Error('Sesión vencida. Ingresa de nuevo en otra pestaña y regresa aquí para firmar.');
+   const data=await res.json();
+   if(data.usuario!==form.dataset.cuenta || (data.usuario!=='admin' && data.equipo!=='{key}'))
+    throw Error('Cambió la cuenta o el equipo asignado. Verifica el acceso antes de firmar.');
+   if(form.elements.sesion.value!==data.sesion){{
+    form.elements.sesion.value=data.sesion;
+    throw Error('Sesión renovada. Escribe nuevamente la contraseña para confirmar la firma.');
+   }}
+   HTMLFormElement.prototype.submit.call(form);
+  }}catch(err){{
+   busy=false;
+   button.disabled=false;
+   form.elements.firma.value='';
+   box.hidden=false;
+   box.querySelector('p').textContent='No se guardó la inspección. '+err.message;
+   box.scrollIntoView({{block:'center'}});
+  }}
+ }});
 }})();
-</script>
-""" if not username else "")
+</script>"""
     return f"""
 <a class="back" href="/equipos">Volver a Equipos</a>
 {message}{''.join(alerts)}
@@ -6665,8 +6727,9 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 {loconstruimos_logo("checklist-logo")}
 </div>
 {instructions}<p>{guidance} Registra solo las verificaciones autorizadas para el operador.</p>
-<form id="equipment-inspection" class="check-form" method="post" action="/equipos/{key}/inspecciones">
+<form id="equipment-inspection" data-cuenta="{escape(username or '',quote=True)}" class="check-form" method="post" action="/equipos/{key}/inspecciones">
 {token_input}
+<input type="hidden" name="solicitud" value="{attr('solicitud',token_urlsafe(18))}">
 <div class="sample-form inspection-meta">
 <label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
 <div>Hora de Colombia · <strong id="clock">{now}</strong><br>Al firmar se registra la hora del servidor. Solo el administrador puede corregir o eliminar el registro.</div>
@@ -7168,6 +7231,17 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
 
 
 class AppHandler(BaseHTTPRequestHandler):
+    def send_error(self, code, message=None, explain=None):
+        if code == 403 and hasattr(self, "headers"):
+            logged_in = self.server.accounts.current_user(self.session_token())
+            text = ("Tu cuenta no tiene acceso a esta sección o cambió la sesión. Vuelve a abrir el módulo desde Inicio."
+                    if logged_in else "Tu sesión terminó. Inicia sesión para continuar.")
+            self.send_page(403, "Acceso restringido",
+                           f'<section class="module"><p role="alert">{text}</p><a class="back" href="/">{"Ir al inicio" if logged_in else "Iniciar sesión"}</a></section>',
+                           include_body=self.command!="HEAD")
+            return
+        super().send_error(code,message,explain)
+
     def do_GET(self):
         self.respond(include_body=True)
 
@@ -7418,7 +7492,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 content = equipment_detail(key, previous_token, username, str(error), error=True, values=form if action=="inspecciones" else None)
                 self.send_page(400, EQUIPMENT[key][0], content)
                 return
-            self.redirect(f"/equipos/{key}?guardado=1")
+            self.redirect(f"/equipos/{key}?guardado={action}")
             return
         if path == "/concreto/disenos":
             submitted = form.get("sesion", [""])[0]
@@ -7546,7 +7620,11 @@ class AppHandler(BaseHTTPRequestHandler):
         if token is None:
             self.login_page(failed=True, photo_path=target)
             return
-        self.redirect(target or "/", token)
+        user = accounts.current_user(token)
+        if target and not can_build_concrete_report(user):
+            target = ""
+        landing = {"concreto":"/concreto","obra":"/obra","equipos":"/equipos"}.get(role_of(user),"/")
+        self.redirect(target or landing, token)
 
     def respond(self, include_body):
         path = urlsplit(self.path).path.rstrip("/") or "/"
@@ -7577,6 +7655,16 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.login_page(include_body)
             else:
                 self.redirect("/ingresar")
+            return
+        if path == "/sesion-activa":
+            payload=json.dumps(dict(usuario=username,sesion=token,equipo=self.server.accounts.assigned_machine(username))).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Cache-Control","private, no-store")
+            self.send_header("Content-Length",str(len(payload)))
+            self.end_headers()
+            if include_body:
+                self.wfile.write(payload)
             return
         if path == "/ingresar":
             self.redirect("/")
@@ -7665,7 +7753,7 @@ class AppHandler(BaseHTTPRequestHandler):
             key = path[len("/equipos/"):]
             if key in EQUIPMENT:
                 title = EQUIPMENT[key][0]
-                feedback = "Registro guardado." if urlsplit(self.path).query == "guardado=1" else ""
+                feedback = {"inspecciones":"Inspección firmada y guardada.", "cerrar":"Alerta cerrada.", "editar":"Corrección guardada en auditoría.", "eliminar":"Inspección retirada del historial."}.get(parse_qs(urlsplit(self.path).query).get("guardado",[""])[0],"")
                 day = parse_qs(urlsplit(self.path).query).get("dia", [""])[0]
                 if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
                     day = ""
