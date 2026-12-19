@@ -5459,7 +5459,7 @@ def inspection_pdf(key, identifier):
         ("Datos de la inspección", [
             ("Máquina", "", machine),
             ("Fecha y hora", "", when),
-            *[(k, "", v) for k, v in pre.get("fields", {}).items() if v],
+            *[(k, "", v) for k, v in pre.get("fields", {}).items() if v and k != "Formato"],
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
         ]),
         *grouped.items(),
@@ -5773,13 +5773,13 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 1 1 rg 0 0 595 842 re f",
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
-            *([pdf_text(180, 812, inspection_header["Formato"], 10, "F2")] if inspection_header and "Formato" in inspection_header else []),
+            *([pdf_text(463, 824, "CONTROL DE CALIDAD", 8, "F2", "0.48 0.22 0.03"), pdf_text(462, 810, inspection_header["Formato"], 11, "F2")] if inspection_header and "Formato" in inspection_header else []),
             *([pdf_text(40, 742, inspection_header["Proyecto / obra"][:64], 9, "F2")] if inspection_header and "Proyecto / obra" in inspection_header else []),
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
             pdf_text(40, 783, report_title, 16 if claim else 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
             *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03")] if fundida and not executive else []),
-            pdf_text(359, 810, "CONCRETO" if resistance_report else "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
+            pdf_text(250 if inspection_header and "Formato" in inspection_header else 359, 810, "CONCRETO" if resistance_report else "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
             (f"q 120 0 0 {120 * LOCONSTRUIMOS_LOGO_SIZE[1] / LOCONSTRUIMOS_LOGO_SIZE[0]:.2f} 435 761 cm /CRLogo Do Q".encode()
              if company_logo else pdf_logo_command()),
         ]
@@ -6516,7 +6516,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
     if key in PRE_FORMATS:
         code, fields = PRE_FORMATS[key]
         extras = "".join(f'<label>{field}<input name="pre{i}" maxlength="120" value="{attr(f"pre{i}")}" {"required" if i==0 else ""}></label>' for i,field in enumerate(fields) if i)
-        instructions = f'<strong>{code} · V01 · Registro diario</strong>'
+        instructions = ''
         notes_html = "".join(f"<p>{escape(note)}</p>" for note in PRE_NOTES[key])
         if key == "torre-grua":
             declaration = f'<label><input type="checkbox" name="declaracion" value="si" required> {escape(PRE_NOTES[key][0])}</label>'
@@ -6608,6 +6608,7 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 <a class="back" href="/equipos">Volver a Equipos</a>
 {message}{''.join(alerts)}
 <section class="module equipment-checklist">
+{f'<div style="text-align:right;color:#984000"><small>CONTROL DE CALIDAD</small><br><strong>{PRE_FORMATS[key][0]} · V01</strong></div>' if key in PRE_FORMATS else ''}
 <div class="checklist-brand">
 <h2>{INSPECTION_TITLE} · {escape(name)}</h2>
 {loconstruimos_logo("checklist-logo")}
