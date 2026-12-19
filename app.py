@@ -1691,7 +1691,7 @@ def save_sample(form, user, identifier=None):
         if not revision.isascii() or not revision.isdecimal():
             raise ValueError("Versión de registro inválida.")
         with connect(SAMPLES_DB) as db:
-            row = db.execute("SELECT metadata, revision, elemento, slump, observaciones, photo FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
+            row = db.execute("SELECT metadata, revision, elemento, slump, observaciones, photo, sample_date, sample_time FROM samples WHERE id = ? AND deleted_at IS NULL", (identifier,)).fetchone()
         if row is None or row[1] != int(revision):
             raise ValueError("El registro cambió o fue eliminado. Regresa al historial y ábrelo de nuevo.")
         prior = json.loads(row[0])
@@ -1699,10 +1699,10 @@ def save_sample(form, user, identifier=None):
         prior_reading = measurement_label(row[3], prior)
         prior_notes = row[4]
         prior_photo = row[5]
-    day, hour = field("fecha", 10), field("hora", 5)
-    if not valid_fundida_day(day):
-        raise ValueError("Ingresa una fecha válida para la fundida.")
-    time.fromisoformat(hour)
+        day, hour = row[6:8]
+    else:
+        day, hour = local_timestamp().split()
+    form["fecha"], form["hora"] = [day], [hour]
     type_key = field("tipo_concreto", 24, False)
     if type_key and type_key not in CONCRETE_TYPES:
         raise ValueError("Selecciona un tipo de concreto válido.")
@@ -1763,9 +1763,8 @@ def save_sample(form, user, identifier=None):
             if raw and (not fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,4})?",raw) or Decimal(raw)<=0):
                 raise ValueError("Revisa el registro de muestras. Usa valores positivos con hasta cuatro decimales y deja vacíos los fallos pendientes.")
             metadata[key]=raw
-    sample_hour = metadata.get("hora_muestreo")
-    if sample_hour and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", sample_hour):
-        raise ValueError("Selecciona una hora de muestreo válida.")
+    if choice == "si":
+        metadata["hora_muestreo"] = prior.get("hora_muestreo") or hour
     metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key != "columna"})
     metadata["columna"] = ", ".join(column_codes(form.get("columna", [""])[0],strict=True))
     for key, options in (
@@ -3077,7 +3076,7 @@ SAVE_SCRIPT = """  const saveBtn=document.getElementById('guardar'), record=save
   record.addEventListener('submit',async e=>{
     e.preventDefault();
     if(sending || saveBtn.disabled)return;
-    const body=new URLSearchParams(), date=record.elements.fecha.value;
+    const body=new URLSearchParams();
     for(const [k,v] of new FormData(record))if(typeof v==='string')body.append(k,v);
     dirty=sending=true;
     record.inert=true;saveBtn.disabled=true;
@@ -3088,7 +3087,7 @@ SAVE_SCRIPT = """  const saveBtn=document.getElementById('guardar'), record=save
       if(res.status===204 && res.headers.get('X-Registro')==='guardado'){
         dirty=false;
         warn('Registro guardado.');
-        location.replace('/concreto/registros?fecha='+encodeURIComponent(date)+'&guardado=1');
+        location.replace('/concreto/registros?fecha='+encodeURIComponent(res.headers.get('X-Fecha-Registro') || record.elements.fecha.value)+'&guardado=1');
         return;
       }
       if(res.status===400 && res.headers.get('Content-Type')?.startsWith('text/plain'))warn('No se guardó. '+await res.text());
@@ -4415,7 +4414,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     fluidity = select_options("fluidez_observada", ((v, v) for v in FLUIDITY_OPTIONS), values.get("fluidez_observada", [""])[0])
     aspect = select_options("aspecto_observado", ((v, v) for v in ASPECT_OPTIONS), values.get("aspecto_observado", [""])[0])
 
-    now = datetime.now(timezone(timedelta(hours=-5)))
+    stamp = local_timestamp()
+    if identifier is not None:
+        with connect(SAMPLES_DB) as db:
+            stored = db.execute("SELECT sample_date, sample_time FROM samples WHERE id=?", (identifier,)).fetchone()
+        if stored:
+            stamp = " ".join(stored)
     def choices(name, target, legend):
         selected = values.get(name, ["no"])[0]
         options = "".join(
@@ -4500,8 +4504,23 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {revision_input}
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 {feedback}
-<label>Fecha del ensayo<input type="date" name="fecha" value="{attr('fecha', day or now.strftime('%Y-%m-%d'))}" required></label>
-<label>Hora del ensayo<input type="time" name="hora" value="{attr('hora', now.strftime('%H:%M'))}" required></label>
+<label>Fecha del ensayo<input readonly name="fecha" value="{escape(stamp[:10])}"></label>
+<label>Hora del ensayo · Colombia<input readonly name="hora" value="{escape(stamp[11:])}"></label>
+<p class="wide sample-tip">{"Se conserva la fecha y hora del registro original." if identifier is not None else "La fecha y la hora del asentamiento y de la muestra se asignan automáticamente al guardar."}</p>
+<script>
+(() => {{
+ if ({json.dumps(identifier is not None)}) return;
+ const fields=document.currentScript.form?.elements || document.currentScript.closest('form').elements;
+ const start=performance.now(), base=Date.parse('{stamp.replace(" ","T")}Z');
+ function tick(){{
+   const local=new Date(base+performance.now()-start).toISOString();
+   fields.fecha.value=local.slice(0,10);
+   fields.hora.value=local.slice(11,19);
+ }}
+ tick();
+ setInterval(tick,1000);
+}})();
+</script>
 <label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'Se asigna al guardar, según el año de la fundida'}"></label>
 {concrete_element_picker(values)}
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
@@ -7589,6 +7608,7 @@ class AppHandler(BaseHTTPRequestHandler):
             if asynchronous:
                 self.send_response(204)
                 self.send_header("X-Registro","guardado")
+                self.send_header("X-Fecha-Registro",form["fecha"][0])
                 self.end_headers()
                 return
             self.redirect(f"/concreto/registros?fecha={form['fecha'][0].strip()}&guardado=1")
