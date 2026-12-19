@@ -23,7 +23,7 @@ from textwrap import wrap
 from gzip import compress as gzip_compress
 from zlib import compress
 
-ROLES = {"administrativo": "Administrativo", "operativo": "Operativo"}
+ROLES = {"administrativo": "Administrativo", "concreto": "Concreto", "equipos": "Equipos"}
 SESSION_SECONDS = 8 * 60 * 60
 DATA_DIR = Path(environ.get("OBRA_DATA_DIR") or Path(__file__).parent)
 DATABASE = DATA_DIR / "usuarios.sqlite3"
@@ -34,7 +34,11 @@ LEGACY_ADMIN = "administrativo"
 
 
 def role_of(username):
-    return "administrativo" if username == ADMIN_USERNAME else "operativo"
+    if username == ADMIN_USERNAME:
+        return "administrativo"
+    with connect(DATABASE) as db:
+        row = db.execute("SELECT area FROM users WHERE username=?", (username,)).fetchone()
+    return "equipos" if row and row[0] == "equipos" else "concreto"
 
 
 def password_hash(password, salt):
@@ -61,6 +65,9 @@ class Accounts:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
             if "signature" not in columns:
                 connection.execute("ALTER TABLE users ADD COLUMN signature TEXT NOT NULL DEFAULT ''")
+            if "area" not in columns:
+                connection.execute("ALTER TABLE users ADD COLUMN area TEXT NOT NULL DEFAULT 'concreto'")
+                connection.execute("UPDATE users SET area='equipos' WHERE username='equipos'")
             existing_admin = connection.execute("SELECT salt, password_hash FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
             if not 12 <= len(admin_password or "") <= 128:
                 raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
@@ -82,7 +89,32 @@ class Accounts:
                 )
                 self.new_credentials["operativo"] = password
 
-    def create_operator(self, username, password, signature=""):
+            for area in ("concreto", "equipos"):
+                connection.execute("INSERT OR IGNORE INTO users(username,salt,password_hash,area) VALUES(?,?,?,?)",
+                                   (area, token_bytes(16), bytes(32), area))
+
+    def configure_area(self, username, area, password):
+        if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos"):
+            raise ValueError("Selecciona una cuenta operativa y su área.")
+        if username in ("concreto","equipos") and username != area:
+            raise ValueError("Las cuentas de área tienen un módulo fijo.")
+        if password and (not 8 <= len(password) <= 128 or not password.strip()):
+            raise ValueError("La contraseña debe tener de 8 a 128 caracteres.")
+        with connect(self.database) as db:
+            if db.execute("UPDATE users SET area=? WHERE username=?", (area,username)).rowcount != 1:
+                raise ValueError("Cuenta desconocida.")
+            if password:
+                salt = token_bytes(16)
+                db.execute("UPDATE users SET salt=?,password_hash=? WHERE username=?",
+                           (salt,password_hash(password,salt),username))
+        with self.lock:
+            for key, session in list(self.sessions.items()):
+                if session[0] == username:
+                    del self.sessions[key]
+
+    def create_operator(self, username, password, signature="", area="concreto"):
+        if area not in ("concreto","equipos"):
+            raise ValueError("Selecciona el área de trabajo.")
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
             raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
         if username in (ADMIN_USERNAME, LEGACY_ADMIN):
@@ -100,8 +132,8 @@ class Accounts:
         try:
             with connect(self.database) as connection:
                 connection.execute(
-                    "INSERT INTO users (username, salt, password_hash, signature) VALUES (?, ?, ?, ?)",
-                    (username, salt, password_hash(password, salt), signature),
+                    "INSERT INTO users (username, salt, password_hash, signature, area) VALUES (?, ?, ?, ?, ?)",
+                    (username, salt, password_hash(password, salt), signature, area),
                 )
         except IntegrityError:
             raise ValueError("Ya existe un usuario con ese nombre.") from None
@@ -179,7 +211,8 @@ MODULE_DESCRIPTIONS = {
 
 MODULE_ACCESS = {
     "administrativo": MODULES.keys(),
-    "operativo": frozenset({"/concreto", "/equipos"}),
+    "concreto": frozenset({"/concreto"}),
+    "equipos": frozenset({"/equipos"}),
 }
 
 STYLE = """
@@ -1491,7 +1524,7 @@ def init_samples():
 
 
 def can_build_concrete_report(username):
-    return bool(username) and (username == ADMIN_USERNAME or assignment(username) == "Jefe de planta")
+    return bool(username) and (username == ADMIN_USERNAME or (role_of(username) == "concreto" and assignment(username) == "Jefe de planta"))
 
 
 def load_concrete_edit(identifier):
@@ -4727,20 +4760,31 @@ def users_page(accounts, token, saved=False, error="", updated=False):
     )
     signed_users = accounts.signed_usernames()
     rows = "".join(
-        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
+        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{"Operador de equipos" if role_of(username)=="equipos" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
+    access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
+    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option></select></label>'
+    names = [u for u in names if role_of(u) != "equipos"]
     users = select_options("usuario_cargo", ((name, name) for name in names))
     jobs = select_options("cargo_registro", ((job, job) for job in DESIGNATIONS))
     designs = "".join(f"<li>{escape(name)}</li>" for name in mix_names()) or "<li>Sin diseños registrados.</li>"
     return f"""
 <a class="back" href="/">Volver al inicio</a>
-<section class="module"><h2>Crear usuario operativo</h2>
+<section class="module"><h2>Accesos por área</h2>
 {feedback}
+<p>Para activar las cuentas concreto y equipos, asigna una contraseña a cada una. Para reasignar personal, selecciona la cuenta y cambia el área. Deja la contraseña vacía para conservarla.</p>
+<form action="/usuarios" method="post" class="sample-form" id="areas">
+<input type="hidden" name="sesion" value="{escape(token,quote=True)}"><input type="hidden" name="accion" value="area">
+<label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
+<label>Nueva contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password"></label>
+<button>Guardar acceso</button></form>
+<script>(()=>{{const f=document.querySelector('#areas').elements; f.usuario.onchange=()=>f.area.value=f.usuario.selectedOptions[0].dataset.area; f.usuario.onchange()}})()</script>
+</section><section class="module"><h2>Crear usuario operativo</h2>
 <form id="create-lab-user" class="sample-form" action="/usuarios" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
-<label>Usuario<input name="usuario" minlength="3" maxlength="40" autocomplete="off" required></label>
+{areas}<label>Usuario<input name="usuario" minlength="3" maxlength="40" autocomplete="off" required></label>
 <label>Contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password" required></label>
 <fieldset class="wide lab-signature">
 <legend>Firma del laboratorista (opcional)</legend>
@@ -5398,7 +5442,7 @@ def inspection_pdf(key, identifier):
     when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, signature_photo, raw_pre = row
     pre = json.loads(raw_pre or "{}")
     rows = list(check_answers(answers))
-    machine, original = LEGACY_EQUIPMENT.get(key, EQUIPMENT[key]) if not pre else EQUIPMENT[key]
+    machine, original = LEGACY_EQUIPMENT.get(key, EQUIPMENT[key]) if not pre or pre.get("legacy") else EQUIPMENT[key]
     system_by_label = {label: system for system, label, _, _ in equipment_points(original)}
     grouped = {}
     for number, (label, state, observation) in enumerate(rows, 1):
@@ -5418,7 +5462,7 @@ def inspection_pdf(key, identifier):
         *grouped.items(),
         ("Novedades generales", [("Observaciones del turno", "", notes or "Sin novedades registradas.")]),
     ]
-    if pre and severity == 3 and key in ("retroexcavadora", "torre-grua"):
+    if pre and not pre.get("legacy") and severity == 3 and key in ("retroexcavadora", "torre-grua"):
         warning = ("No procede la aprobación por el supervisor." if key == "retroexcavadora"
                    else "No operar hasta corrección y liberación por el responsable.")
         sections[0][1].append(("Al registrar", "Alerta", warning))
@@ -6211,11 +6255,39 @@ def init_equipment():
         for column in ("operator_name", "operator_id", "operator_job", "signed_at", "signature_photo", "pre_data"):
             if column not in columns:
                 db.execute(f"ALTER TABLE inspections ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        db.execute("""CREATE TABLE IF NOT EXISTS inspection_audit (
+            id INTEGER PRIMARY KEY, original_id INTEGER, event TEXT, actor TEXT,
+            at_time TEXT, reason TEXT, snapshot TEXT)""")
         db.execute("CREATE INDEX IF NOT EXISTS equipment_history ON inspections(equipment, id)")
 
 
 def local_timestamp():
     return datetime.now(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def inspection_answers(form, items):
+    answers = []
+    severity = 0
+    for i, (_, label, safety_related, optional) in enumerate(equipment_points(items)):
+        state = form.get(f"item{i}", [""])[0]
+        if state not in CHECK_STATES:
+            raise ValueError("Selecciona un estado para cada punto del checklist.")
+        if state == "issue" and safety_related:
+            state = "critical"
+        level = {"ok": 0, "na": 0, "pending": 1, "issue": 2, "critical": 3}[state]
+        severity = max(severity, 1 if state == "na" and not optional else level)
+        observation = form.get(f"obs{i}", [""])[0].strip()
+        if len(observation) > 600:
+            raise ValueError("Cada observación admite hasta 600 caracteres.")
+        if state == "na" and not observation:
+            raise ValueError(f"Indica por qué no aplica: {label}.")
+        if state in ("issue", "critical") and not observation:
+            raise ValueError(f"Describe el hallazgo en {label}.")
+        answers.append((label, state, observation))
+    notes = form.get("novedades", [""])[0].strip()
+    if len(notes) > 2000:
+        raise ValueError("Las novedades admiten hasta 2.000 caracteres.")
+    return answers, severity, notes
 
 
 def save_inspection(key, form, username):
@@ -6244,38 +6316,48 @@ def save_inspection(key, form, username):
     operator = name, document, job
     if any(not value or len(value) > limit for value, limit in zip(operator, (120, 40, 100))):
         raise ValueError("Completa el nombre, la identificación y el cargo del operador.")
-    day = form.get("fecha", [""])[0]
-    hour = form.get("hora", [""])[0]
-    if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) or not fullmatch(r"[0-9]{2}:[0-9]{2}", hour):
-        raise ValueError("Registra la fecha y la hora de la inspección.")
-    timestamp = f"{date.fromisoformat(day)} {time.fromisoformat(hour):%H:%M}:00"
-    answers = []
-    severity = 0
-    for i, (_, label, safety_related, optional) in enumerate(equipment_points(items)):
-        state = form.get(f"item{i}", [""])[0]
-        if state not in CHECK_STATES:
-            raise ValueError("Selecciona un estado para cada punto del checklist.")
-        if state == "issue" and safety_related:
-            state = "critical"
-        level = {"ok": 0, "na": 0, "pending": 1, "issue": 2, "critical": 3}[state]
-        severity = max(severity, 1 if state == "na" and not optional else level)
-        observation = form.get(f"obs{i}", [""])[0].strip()
-        if len(observation) > 600:
-            raise ValueError("Cada observación admite hasta 600 caracteres.")
-        if state == "na" and not observation:
-            raise ValueError(f"Indica por qué no aplica: {label}.")
-        if state in ("issue", "critical") and not observation:
-            raise ValueError(f"Describe el hallazgo en {label}.")
-        answers.append((label, state, observation))
-    notes = form.get("novedades", [""])[0].strip()
-    if len(notes) > 2000:
-        raise ValueError("Las novedades admiten hasta 2.000 caracteres.")
+    timestamp = local_timestamp()
+    answers, severity, notes = inspection_answers(form, items)
     with connect(EQUIPMENT_DB) as db:
         db.execute("""
-            INSERT INTO inspections(equipment, reviewed_at, username, answers, notes, severity,
+            INSERT INTO inspections(id,equipment, reviewed_at, username, answers, notes, severity,
                                     operator_name, operator_id, operator_job, signed_at, signature_photo, pre_data)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, local_timestamp(), signature_photo, metadata))
+            VALUES (max(coalesce((SELECT max(id) FROM inspections),0),coalesce((SELECT max(original_id) FROM inspection_audit),0))+1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, timestamp, username, json.dumps(answers, ensure_ascii=False), notes, severity, *operator, timestamp, signature_photo, metadata))
+
+
+def revise_inspection(key, form, username, action):
+    if username != ADMIN_USERNAME or action not in ("editar","eliminar"):
+        raise ValueError("Acción restringida.")
+    reason = form.get("motivo", [""])[0].strip()
+    if not 1 <= len(reason) <= 300:
+        raise ValueError("Indica el motivo del cambio.")
+    with connect(EQUIPMENT_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        cur = db.execute("SELECT * FROM inspections WHERE id=? AND equipment=?", (form.get("registro",[""])[0],key))
+        row = dict(zip([c[0] for c in cur.description],cur.fetchone() or ()))
+        if not row or form.get("version") != [json.loads(row["pre_data"] or "{}").get("revision_id","original")]:
+            raise ValueError("Actualiza el historial antes de continuar.")
+        now = local_timestamp()
+        db.execute("INSERT INTO inspection_audit(original_id,event,actor,at_time,reason,snapshot) VALUES(?,?,?,?,?,?)",
+                   (row["id"],action,username,now,reason,json.dumps(row)))
+        if action == "eliminar":
+            db.execute("DELETE FROM inspections WHERE id=?", (row["id"],))
+            return
+        items = EQUIPMENT[key][1] if row["pre_data"] and not json.loads(row["pre_data"]).get("legacy") else LEGACY_EQUIPMENT[key][1]
+        answers, severity, notes = inspection_answers(form,items)
+        if [x[0] for x in answers] != [x[0] for x in check_answers(row["answers"])]:
+            raise ValueError("El registro usa una plantilla anterior incompatible.")
+        data = json.loads(row["pre_data"] or "{}")
+        data["revision_id"] = token_urlsafe(16)
+        data["revision"] = f"Corrección de admin · {now} · {reason}"
+        if "groups" not in data:
+            data["legacy"] = True
+            data["groups"] = [g for g,*_ in equipment_points(items)]
+        data.setdefault("fields",{})["Corrección"] = data["revision"]
+        db.execute("""UPDATE inspections SET answers=?,severity=?,notes=?,pre_data=?,signature_photo='',
+                      signed_at='',action=NULL,closed_by=NULL,closed_at=NULL WHERE id=?""",
+                   (json.dumps(answers),severity,notes,json.dumps(data),row["id"]))
 
 
 def close_alert(key, form, username):
@@ -6383,7 +6465,7 @@ def equipment_checklist_table(items, values):
             '<tr class="compliance-options"><th scope="col">Sí</th><th scope="col">No</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
 
-def equipment_detail(key, token, username, feedback="", error=False, day="", values=None):
+def equipment_detail(key, token, username, feedback="", error=False, day="", values=None, editing=""):
     name, items = EQUIPMENT[key]
     values = values or {}
     now = local_timestamp()
@@ -6398,7 +6480,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
             """, (key,)).fetchall()
             history = db.execute("""
                 SELECT id, reviewed_at, username, answers, notes, severity, action, closed_by,
-                       closed_at, operator_name, operator_id, operator_job, signed_at
+                       closed_at, operator_name, operator_id, operator_job, signed_at, pre_data
                 FROM inspections WHERE equipment = ? AND (? = '' OR substr(reviewed_at, 1, 10) = ?)
                 ORDER BY reviewed_at DESC, id DESC
             """, (key, day, day)).fetchall()
@@ -6448,7 +6530,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                 "al equipo y explica el motivo. Si el componente existe y no pudiste revisarlo, marca Sin verificar. "
                 "Un punto obligatorio marcado No aplica deja la inspección incompleta.")
     records = []
-    for identifier, when, reviewer, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at in history:
+    for identifier, when, reviewer, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, raw_data in history:
         label = INSPECTION_STATES[severity][0]
         points = "".join(
             f'<li>{escape(text)} — {CHECK_STATES[state]}'
@@ -6464,9 +6546,25 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
             f'Firma confirmada por {escape(reviewer)} · {escape(signed_at)}'
             if signed_at else 'Sin firma registrada.'
         )
-        records.append(f'<details><summary>{escape(when)} · {escape(reviewer)} · {label}</summary>'
+        data = json.loads(raw_data or "{}")
+        controls = escape(data.get("revision",""))
+        if username == ADMIN_USERNAME:
+            common = f'''{token_input}<input type="hidden" name="registro" value="{identifier}">
+            <input type="hidden" name="version" value="{data.get("revision_id","original")}">
+            <label>Motivo<input name="motivo" maxlength="300" required></label>
+            <label>Contraseña del administrador<input type="password" name="firma" required autocomplete="current-password"></label>'''
+            controls += f'''<p><a href="/equipos/{key}?editar={identifier}#corregir">Editar</a></p>
+            <details><summary>Eliminar</summary><form method="post" action="/equipos/{key}/eliminar" onsubmit="return confirm('¿Estás seguro de eliminar este archivo?')">{common}<button>Eliminar registro</button></form></details>'''
+            if editing == str(identifier):
+                original = items if raw_data and not data.get("legacy") else LEGACY_EQUIPMENT[key][1]
+                previous = {f"{field}{i}":[val] for i,(_,st,obs) in enumerate(check_answers(answers)) for field,val in (("item",st if st!="critical" else "issue"),("obs",obs))}
+                controls += f'''<section id="corregir"><h3>Corregir inspección de {escape(when)}</h3>
+                <p>El original firmado queda en auditoría. La corrección se atribuye al administrador.</p>
+                <form method="post" action="/equipos/{key}/editar">{equipment_checklist_table(original,previous)}
+                <label>Novedades<textarea name="novedades" maxlength="2000">{escape(notes)}</textarea></label>{common}<button>Guardar corrección</button></form></section>'''
+        records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(when)} · {escape(reviewer)} · {label}</summary>'
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
-                       f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}</details>' )
+                       f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}{controls}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
     recovery = (f"""
 <p><a href="/ingresar" target="_blank" rel="noopener">Iniciar sesión en otra pestaña</a>.
@@ -6513,8 +6611,8 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 {token_input}
 <div class="sample-form inspection-meta">
 <label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
-<label>Fecha<input type="date" name="fecha" value="{attr('fecha', now[:10])}" required></label>
-<label>Hora<input type="time" name="hora" value="{attr('hora', now[11:16])}" required></label>
+<div>Hora de Colombia · <strong id="clock">{now}</strong><br>Al firmar se registra la hora del servidor. Solo el administrador puede corregir o eliminar el registro.</div>
+<script>(()=>{{const start=performance.now(),base=Date.parse("{now.replace(' ','T')}-05:00");setInterval(()=>document.getElementById('clock').textContent=new Date(base+performance.now()-start).toLocaleString('es-CO',{{timeZone:'America/Bogota'}}),1000)}})()</script>
 {extras}</div>
 {grouped_checklist}
 <label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
@@ -7061,7 +7159,7 @@ class AppHandler(BaseHTTPRequestHandler):
         recording = path == "/concreto/asentamientos" or bool(modification)
         strength = path == "/concreto/resistencias"
         work_action = fullmatch(r"/obra/(actividad|corte|novedad)", path)
-        equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar)", path)
+        equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar|editar|eliminar)", path)
         if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE) and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
             return
@@ -7170,7 +7268,7 @@ class AppHandler(BaseHTTPRequestHandler):
             if action == "inspecciones" and (not username or (has_access and not valid_token)):
                 self.inspection_session_retry(key, form, previous_token, username)
                 return
-            if not has_access or not valid_token or (action == "cerrar" and username != ADMIN_USERNAME):
+            if not has_access or not valid_token or (action != "inspecciones" and username != ADMIN_USERNAME):
                 self.send_error(403)
                 return
             try:
@@ -7183,9 +7281,12 @@ class AppHandler(BaseHTTPRequestHandler):
                     if accounts.current_user(previous_token) != username:
                         self.inspection_session_retry(key, form, "", None)
                         return
-                    save_inspection(key, form, username)
+                    if action == "inspecciones":
+                        save_inspection(key, form, username)
+                    else:
+                        revise_inspection(key, form, username, action)
             except ValueError as error:
-                content = equipment_detail(key, previous_token, username, str(error), error=True, values=form)
+                content = equipment_detail(key, previous_token, username, str(error), error=True, values=form if action=="inspecciones" else None)
                 self.send_page(400, EQUIPMENT[key][0], content)
                 return
             self.redirect(f"/equipos/{key}?guardado=1")
@@ -7213,10 +7314,13 @@ class AppHandler(BaseHTTPRequestHandler):
             password = form.get("contrasena", [""])[0]
             try:
                 if form.get("accion"):
-                    concrete_admin_update(accounts, form)
+                    if form["accion"] == ["area"]:
+                        accounts.configure_area(username,form.get("area",[""])[0],password)
+                    else:
+                        concrete_admin_update(accounts, form)
                     self.redirect("/usuarios?actualizado=1")
                     return
-                accounts.create_operator(username, password, form.get("firma_laboratorista", [""])[0])
+                accounts.create_operator(username, password, form.get("firma_laboratorista", [""])[0],form.get("area",[""])[0])
             except ValueError as error:
                 self.send_page(400, "Usuarios", users_page(accounts, previous_token, error=str(error)))
                 return
@@ -7350,6 +7454,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         allowed = MODULE_ACCESS[role_of(username)]
+        if any((path == route or path.startswith(route+"/")) and route not in allowed for route in MODULES):
+            self.send_error(403)
+            return
         if path in (ALBUM_PATH,ALBUM_PATH+".zip"):
             if "/concreto" not in allowed or not can_build_concrete_report(username):
                 self.send_error(403)
@@ -7430,7 +7537,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 day = parse_qs(urlsplit(self.path).query).get("dia", [""])[0]
                 if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
                     day = ""
-                content = equipment_detail(key, token, username, feedback, day=day)
+                content = equipment_detail(key, token, username, feedback, day=day, editing=parse_qs(urlsplit(self.path).query).get("editar",[""])[0])
             else:
                 status, title = 404, "Equipo no encontrado"
                 content = '<a class="back" href="/equipos">Volver a Equipos</a>'
