@@ -23,7 +23,7 @@ from textwrap import wrap
 from gzip import compress as gzip_compress
 from zlib import compress
 
-ROLES = {"administrativo": "Administrativo", "concreto": "Concreto", "equipos": "Equipos"}
+ROLES = {"administrativo": "Administrativo", "concreto": "Concreto", "equipos": "Equipos", "obra": "Obra"}
 SESSION_SECONDS = 8 * 60 * 60
 DATA_DIR = Path(environ.get("OBRA_DATA_DIR") or Path(__file__).parent)
 DATABASE = DATA_DIR / "usuarios.sqlite3"
@@ -38,7 +38,7 @@ def role_of(username):
         return "administrativo"
     with connect(DATABASE) as db:
         row = db.execute("SELECT area FROM users WHERE username=?", (username,)).fetchone()
-    return "equipos" if row and row[0] == "equipos" else "concreto"
+    return row[0] if row and row[0] in ("equipos","obra") else "concreto"
 
 
 def password_hash(password, salt):
@@ -68,6 +68,7 @@ class Accounts:
             if "area" not in columns:
                 connection.execute("ALTER TABLE users ADD COLUMN area TEXT NOT NULL DEFAULT 'concreto'")
                 connection.execute("UPDATE users SET area='equipos' WHERE username='equipos'")
+            connection.execute("UPDATE users SET area='obra' WHERE username='obra' AND area!='obra'")
             existing_admin = connection.execute("SELECT salt, password_hash FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
             if not 12 <= len(admin_password or "") <= 128:
                 raise ValueError("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
@@ -89,14 +90,14 @@ class Accounts:
                 )
                 self.new_credentials["operativo"] = password
 
-            for area in ("concreto", "equipos"):
+            for area in ("concreto", "equipos", "obra"):
                 connection.execute("INSERT OR IGNORE INTO users(username,salt,password_hash,area) VALUES(?,?,?,?)",
                                    (area, token_bytes(16), bytes(32), area))
 
     def configure_area(self, username, area, password):
-        if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos"):
+        if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos","obra"):
             raise ValueError("Selecciona una cuenta operativa y su área.")
-        if username in ("concreto","equipos") and username != area:
+        if username in ("concreto","equipos","obra") and username != area:
             raise ValueError("Las cuentas de área tienen un módulo fijo.")
         if password and (not 8 <= len(password) <= 128 or not password.strip()):
             raise ValueError("La contraseña debe tener de 8 a 128 caracteres.")
@@ -113,7 +114,7 @@ class Accounts:
                     del self.sessions[key]
 
     def create_operator(self, username, password, signature="", area="concreto"):
-        if area not in ("concreto","equipos"):
+        if area not in ("concreto","equipos","obra"):
             raise ValueError("Selecciona el área de trabajo.")
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
             raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
@@ -212,6 +213,7 @@ MODULE_DESCRIPTIONS = {
 MODULE_ACCESS = {
     "administrativo": MODULES.keys(),
     "concreto": frozenset({"/concreto"}),
+    "obra": frozenset({"/obra"}),
     "equipos": frozenset({"/equipos"}),
 }
 
@@ -4760,13 +4762,13 @@ def users_page(accounts, token, saved=False, error="", updated=False):
     )
     signed_users = accounts.signed_usernames()
     rows = "".join(
-        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{"Operador de equipos" if role_of(username)=="equipos" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
+        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{"Operador de equipos" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
     access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
-    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option></select></label>'
-    names = [u for u in names if role_of(u) != "equipos"]
+    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option><option value="obra">Obra</option></select></label>'
+    names = [u for u in names if role_of(u) in ("administrativo","concreto")]
     users = select_options("usuario_cargo", ((name, name) for name in names))
     jobs = select_options("cargo_registro", ((job, job) for job in DESIGNATIONS))
     designs = "".join(f"<li>{escape(name)}</li>" for name in mix_names()) or "<li>Sin diseños registrados.</li>"
@@ -4774,7 +4776,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <a class="back" href="/">Volver al inicio</a>
 <section class="module"><h2>Accesos por área</h2>
 {feedback}
-<p>Para activar las cuentas concreto y equipos, asigna una contraseña a cada una. Para reasignar personal, selecciona la cuenta y cambia el área. Deja la contraseña vacía para conservarla.</p>
+<p>Para activar las cuentas concreto, equipos y obra, asigna una contraseña a cada una. Para reasignar personal, selecciona la cuenta y cambia el área. Deja la contraseña vacía para conservarla.</p>
 <form action="/usuarios" method="post" class="sample-form" id="areas">
 <input type="hidden" name="sesion" value="{escape(token,quote=True)}"><input type="hidden" name="accion" value="area">
 <label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
@@ -6633,9 +6635,21 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 
 
 WORK_DB = DATA_DIR / "obra.sqlite3"
-WORK_CATEGORIES = ("Preliminares", "Movimiento de tierras", "Cimentación", "Estructura", "Concreto",
-                   "Mampostería", "Instalaciones", "Acabados", "Urbanismo", "Otros")
-WORK_UNITS = ("m³", "m²", "m", "kg", "t", "und", "jornada", "hora", "global", "Otra")
+WORK_ITEMS = {
+    "Preliminares": "Estudios de suelos|Levantamiento topográfico|Localización y replanteo|Cerramiento|Campamento|Instalaciones provisionales|Demolición|Descapote|Limpieza del terreno",
+    "Movimiento de tierras": "Excavación manual|Excavación mecánica|Entibado|Retiro de sobrantes|Relleno compactado|Nivelación|Mejoramiento de suelo|Drenaje provisional",
+    "Cimentación": "Pilotes|Micropilotes|Caissons|Solado|Zapatas|Dados|Pedestales|Vigas de cimentación|Losa de cimentación|Muros de contención|Filtros y drenajes",
+    "Estructura": "Acero de refuerzo|Formaleta|Columnas|Pantallas|Vigas|Placas de entrepiso|Escaleras|Rampas|Losas de cubierta|Estructura metálica|Desencofrado|Apuntalamiento",
+    "Concreto": "Producción en planta|Transporte interno|Bombeo|Fundida|Vibrado|Afinado|Curado|Juntas de construcción|Control de calidad",
+    "Mampostería": "Muros en bloque|Muros en ladrillo|Divisiones livianas|Dinteles|Cintas de amarre|Pañete|Regatas y resanes",
+    "Instalaciones": "Red hidráulica|Red sanitaria|Red pluvial|Red de gas|Red contra incendios|Canalizaciones eléctricas|Cableado|Tableros eléctricos|Puesta a tierra|Iluminación|Voz y datos|Ventilación|Ascensores|Aparatos sanitarios|Pruebas de redes",
+    "Cubiertas y fachadas": "Impermeabilización|Tejas|Canales y bajantes|Fachada|Ventanería|Vidrios|Sellos y juntas",
+    "Acabados": "Alistado de pisos|Pisos|Enchapes|Estuco|Pintura|Cielo raso|Guardaescobas|Carpintería de madera|Carpintería metálica|Puertas|Barandas|Muebles de cocina|Mesones|Grifería",
+    "Urbanismo": "Subbase granular|Base granular|Pavimentos|Andenes|Sardineles|Adoquines|Parqueaderos|Paisajismo|Alumbrado exterior|Señalización|Redes exteriores|Zonas comunes",
+    "Entrega": "Pruebas de funcionamiento|Aseo final|Corrección de pendientes|Planos récord|Entrega de zonas comunes|Entrega de viviendas|Liquidación de obra"
+}
+WORK_CATEGORIES = (*WORK_ITEMS, "Otros")
+WORK_UNITS = ("%","m³", "m²", "m", "kg", "t", "und", "jornada", "hora", "global", "Otra")
 WORK_EVENTS = ("Avance", "Retraso", "Incidencia técnica", "Suministro", "Equipo", "Calidad", "Seguridad", "Otro")
 WORK_CONCEPTS = {
     "programa": ("Contrastar avance y programación", "Se recomienda contrastar las cantidades ejecutadas con el cronograma vigente por frente y actividad."),
@@ -6667,6 +6681,8 @@ def init_work():
                 notes TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE
             );
         """)
+        if "registered" not in {x[1] for x in db.execute("PRAGMA table_info(activities)")}:
+            db.execute("ALTER TABLE activities ADD COLUMN registered TEXT NOT NULL DEFAULT ''")
 
 
 def work_number(value):
@@ -6702,6 +6718,9 @@ def save_work(form, action):
             start, end = work_date(form, "inicio"), work_date(form, "fin")
             if end < start:
                 raise ValueError("La fecha de fin debe ser igual o posterior a la de inicio.")
+            registered = work_date(form, "registro")
+            if work_field(form,"duracion",7) != str(work_days(start,end)):
+                raise ValueError("Revisa la duración. Se cuentan los días calendario de inicio y fin.")
             category = work_field(form, "capitulo", 40)
             unit = work_field(form, "unidad", 12)
             if category not in WORK_CATEGORIES or unit not in WORK_UNITS:
@@ -6709,9 +6728,9 @@ def save_work(form, action):
             if unit == "Otra":
                 unit = work_field(form, "otra_unidad", 24)
             values = (work_field(form, "actividad", 140), category, work_field(form, "frente", 100, False),
-                      work_field(form, "responsable", 100, False), unit,
+                      work_field(form, "responsable", 100), unit,
                       work_quantity(form, "cantidad_programada"), start, end,
-                      work_field(form, "observaciones", 1500, False))
+                      work_field(form, "observaciones", 1500, False), registered)
             identifier = work_field(form, "id", 18, False)
             if identifier:
                 if not fullmatch(r"[0-9]{1,18}", identifier):
@@ -6723,10 +6742,10 @@ def save_work(form, action):
                 if existing[0] != unit and db.execute("SELECT 1 FROM work_cuts WHERE activity_id=?", (int(identifier),)).fetchone():
                     raise ValueError("La unidad de una actividad con cortes registrados no puede cambiarse.")
                 db.execute("""UPDATE activities SET name=?, category=?, area=?, responsible=?, unit=?,
-                              plan_quantity=?, plan_start=?, plan_end=?, notes=? WHERE id=?""", (*values, int(identifier)))
+                              plan_quantity=?, plan_start=?, plan_end=?, notes=?, registered=? WHERE id=?""", (*values, int(identifier)))
             else:
-                db.execute("""INSERT INTO activities(name,category,area,responsible,unit,plan_quantity,plan_start,plan_end,notes)
-                              VALUES(?,?,?,?,?,?,?,?,?)""", values)
+                db.execute("""INSERT INTO activities(name,category,area,responsible,unit,plan_quantity,plan_start,plan_end,notes,registered)
+                              VALUES(?,?,?,?,?,?,?,?,?,?)""", values)
             return
         day = work_date(form, "fecha")
         request_id = work_field(form, "solicitud", 48)
@@ -6737,6 +6756,8 @@ def save_work(form, action):
             raise ValueError("Selecciona una actividad válida.")
         activity_id = int(activity) if activity else None
         if action == "corte":
+            if day > concrete_today():
+                raise ValueError("Un corte ejecutado no puede tener fecha futura.")
             quantity = work_quantity(form, "cantidad_ejecutada")
             notes = work_field(form, "observaciones", 1500, False)
             db.execute("""INSERT INTO work_cuts(activity_id,cut_day,quantity,notes,request_id)
@@ -6763,14 +6784,26 @@ def work_data():
         )
 
 
+def work_days(start, end):
+    return (date.fromisoformat(end)-date.fromisoformat(start)).days + 1
+
+
+def expected_progress(a, day):
+    duration = work_days(a["plan_start"], a["plan_end"])
+    elapsed = max(0, min(duration, work_days(a["plan_start"], day)))
+    return Decimal(elapsed) / duration * 100
+
+
 def work_progress(activity, cuts, day):
-    total = sum((Decimal(cut["quantity"]) for cut in cuts), Decimal(0))
+    total = sum((Decimal(cut["quantity"]) for cut in cuts if cut["cut_day"] <= day), Decimal(0))
     plan = Decimal(activity["plan_quantity"])
     progress = total / plan * 100
     if total >= plan:
         state = "Meta alcanzada" if total == plan else "Por encima de la meta"
     elif day > activity["plan_end"]:
         state = "Fuera de plazo"
+    elif progress < expected_progress(activity, day):
+        state = "Avance rezagado"
     elif total:
         state = "En ejecución"
     elif day >= activity["plan_start"]:
@@ -6827,12 +6860,14 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
             "responsable":activity["responsible"], "unidad":stored_unit if stored_unit in WORK_UNITS else "Otra",
             "otra_unidad":"" if stored_unit in WORK_UNITS else stored_unit, "id":activity["id"],
             "cantidad_programada":activity["plan_quantity"], "inicio":activity["plan_start"],
-            "fin":activity["plan_end"], "observaciones":activity["notes"],
+            "registro":activity["registered"] or current, "duracion":work_days(activity["plan_start"],activity["plan_end"]), "fin":activity["plan_end"], "observaciones":activity["notes"],
         }.items()}
     cuts_by = {}
     for cut in cuts:
         cuts_by.setdefault(cut["activity_id"], []).append(cut)
     controls = [(str(a["id"]), f'{a["name"]} · {a["unit"]}') for a in activities]
+    alerts = []
+    catalog = "".join(f'<option value="{item}" data-chapter="{chapter}">{chapter}</option>' for chapter,items in WORK_ITEMS.items() for item in items.split("|"))
     per_activity = []
     for a in activities:
         group = cuts_by.get(a["id"], [])
@@ -6840,10 +6875,18 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
         total, percent, state = work_progress(a, through_end, end)
         period = sum((Decimal(cut["quantity"]) for cut in through_end if cut["cut_day"] >= start), Decimal(0))
         a_id = a["id"]
+        _, actual, status = work_progress(a,group,current)
+        target = expected_progress(a,current)
+        if status in ("Fuera de plazo","Avance rezagado"):
+            overdue = work_days(a["plan_end"],current)-1
+            color = "#ac2617" if overdue>0 else "#914300"
+            title = f"Vencida hace {overdue} día(s)" if overdue>0 else status
+            alerts.append(f'<li style="border-left:4px solid {color};padding:10px;margin:8px 0;background:#fff5eb"><strong style="color:{color}">{title} · {escape(a["name"])}</strong> · {escape(a["area"])}<br>{escape(a["responsible"] or "Sin encargado")} · Fin {a["plan_end"]}<br>Real {actual:.1f}% / previsto {target:.1f}% · Brecha {target-actual:.1f} puntos</li>')
         per_activity.append(
-            f'<tr><th scope="row">{escape(a["name"])}</th><td>{escape(a["category"])}</td>'
+            f'<tr><th scope="row">{escape(a["name"])}<br><small>{escape(a["category"])} · {escape(a["area"])}</small></th><td>{escape(a["responsible"] or "—")}<br>Registro {a["registered"] or "—"}</td>'
+            f'<td>{a["plan_start"]} a {a["plan_end"]}<br>{work_days(a["plan_start"],a["plan_end"])} días</td>'
             f'<td>{escape(a["plan_quantity"])} {escape(a["unit"])}</td><td>{work_number(period)}</td>'
-            f'<td>{work_number(total)}</td><td>{percent:.1f}%</td><td>{escape(state)}</td>'
+            f'<td>{work_number(total)}</td><td><progress max="100" value="{min(percent,100):.3f}" style="accent-color:#ea7100;width:100px"></progress><br>{percent:.1f}% / {expected_progress(a,end):.1f}%</td><td>{escape(state)}</td>'
             f'<td><a href="/obra?editar={a_id}#actividad-form">Editar</a></td></tr>'
         )
     names = {a["id"]: a["name"] for a in activities}
@@ -6872,6 +6915,9 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <a href="#actividad-form">Programar actividad</a><a href="#corte-form">Registrar corte</a>
 <a href="#novedad-form">Registrar novedad</a><a href="#informe-obra">Informe ejecutivo</a>
 </div>
+<section class="module"><h2>Alertas de obra · {len(alerts)}</h2>
+<p>Al {current} · Meta al cierre de cada día, con distribución uniforme en días calendario. El avance real suma los cortes registrados.</p>
+<ul style="padding:0;list-style:none">{''.join(alerts) or '<li>Sin atrasos registrados.</li>'}</ul></section>
 <section class="module"><h2>Programación y ejecución · Gantt</h2>
 <div class="gantt-legend"><span class="planned">Programación</span><span class="actual">Periodo con ejecución registrada</span></div>
 {work_gantt(activities, cuts_by, current)}
@@ -6887,23 +6933,41 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <div class="wide report-actions"><button type="submit">Consultar periodo</button>
 <button type="submit" formaction="/obra/informe/pdf">Descargar informe ejecutivo</button></div>
 </form>
-<div class="table-wrap"><table><thead><tr><th>Actividad</th><th>Capítulo</th><th>Programado</th><th>Cantidad del corte</th><th>Acumulado al cierre</th><th>Avance físico</th><th>Estado</th><th>Acción</th></tr></thead>
-<tbody>{''.join(per_activity) or '<tr><td colspan="8">Sin actividades programadas.</td></tr>'}</tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Actividad</th><th>Encargado</th><th>Plazo</th><th>Programado</th><th>Cantidad del corte</th><th>Acumulado al cierre</th><th>Real / previsto</th><th>Estado</th><th>Acción</th></tr></thead>
+<tbody>{''.join(per_activity) or '<tr><td colspan="9">Sin actividades programadas.</td></tr>'}</tbody></table></div>
 <h3>Cortes del periodo</h3><ul class="work-list">{cut_list}</ul>
 <h3>Novedades de Obra</h3><ul class="work-list">{event_list}</ul>
 </section>
 <section class="module" id="actividad-form"><h2>{"Editar actividad" if activity else "Programar actividad"}</h2>
 <form action="/obra/actividad" method="post" class="sample-form">{csrf}
 <input type="hidden" name="id" value="{field('id')}">
-<label>Actividad<input name="actividad" maxlength="140" value="{field('actividad')}" required></label>
+<label>Fecha de registro<input type="date" name="registro" value="{field('registro',current)}" required></label>
+<datalist id="catalogo">{catalog}</datalist>
+<label>Actividad<input list="catalogo" placeholder="Busca un ítem o escribe otro" name="actividad" maxlength="140" value="{field('actividad')}" required></label>
 <label>Capítulo{select_options("capitulo", ((v,v) for v in WORK_CATEGORIES), values.get("capitulo", [""])[0])}</label>
 <label>Frente o elemento<input name="frente" maxlength="100" value="{field('frente')}"></label>
-<label>Responsable<input name="responsable" maxlength="100" value="{field('responsable')}"></label>
+<label>Encargado<input required name="responsable" maxlength="100" value="{field('responsable')}"></label>
 <label>Unidad{select_options("unidad", ((v,v) for v in WORK_UNITS), values.get("unidad", [""])[0])}</label>
 <label>Unidad personalizada (si elegiste Otra)<input name="otra_unidad" maxlength="24" value="{field('otra_unidad')}"></label>
 <label>Cantidad programada<input name="cantidad_programada" inputmode="decimal" maxlength="18" value="{field('cantidad_programada')}" required></label>
-<label>Inicio programado<input name="inicio" type="date" value="{field('inicio',current)}" required></label>
-<label>Fin programado<input name="fin" type="date" value="{field('fin',current)}" required></label>
+<label>Duración teórica (días calendario)<input name="duracion" type="number" min="1" max="3652059" value="{field('duracion','1')}" required></label>
+<label>Fecha de inicio<input name="inicio" type="date" value="{field('inicio',current)}" required></label>
+<label>Fecha de finalización<input name="fin" type="date" value="{field('fin',current)}" required></label>
+<script>
+(()=>{{
+ const f=document.querySelector('#actividad-form form').elements;
+ f.actividad.oninput=()=>{{
+ const hit=Array.from(document.querySelector('#catalogo').options).find(o=>o.value===f.actividad.value);
+ if(hit) f.capitulo.value=hit.dataset.chapter;
+ }};
+ f.inicio.onchange=f.duracion.oninput=()=>{{
+ const t=f.inicio.valueAsNumber+(f.duracion.valueAsNumber-1)*86400000;
+ if(Number.isFinite(t)&&t<=253402214400000&&f.duracion.valueAsNumber>=1) f.fin.valueAsNumber=t;
+ }};
+ f.fin.onchange=()=>{{f.duracion.value=1+(f.fin.valueAsNumber-f.inicio.valueAsNumber)/86400000}};
+ f.unidad.onchange=()=>{{if(f.unidad.value==='%')f.cantidad_programada.value=100}};
+}})();
+</script>
 <label class="wide">Observaciones<textarea name="observaciones" maxlength="1500" rows="2">{field('observaciones')}</textarea></label>
 <div class="wide"><button type="submit">Guardar actividad</button> {('<a href="/obra#actividad-form">Cancelar edición</a>' if activity else '')}</div>
 </form></section>
@@ -6938,25 +7002,27 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
             cuts_by.setdefault(cut["activity_id"], []).append(cut)
     period_events = [n for n in events if start <= n["event_day"] <= end]
     period_cuts = [c for c in cuts if start <= c["cut_day"] <= end]
-    with connect(SAMPLES_DB) as db:
-        concrete = db.execute("""
-            SELECT id,sample_date,sample_time,remision,elemento,slump,observaciones,metadata
-            FROM samples WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL
-            ORDER BY sample_date,sample_time,id
-        """, (start,end)).fetchall()
-    with connect(EQUIPMENT_DB) as db:
-        equipment = db.execute("""
-            SELECT id,equipment,reviewed_at,answers,notes,severity,action,closed_at FROM inspections
-            WHERE substr(reviewed_at,1,10) BETWEEN ? AND ? OR
-                (severity=3 AND substr(reviewed_at,1,10) <= ?
-                    AND (closed_at IS NULL OR substr(closed_at,1,10) >= ?))
-            ORDER BY reviewed_at,id
-        """, (start,end,end,start)).fetchall()
+    concrete, equipment = [], []
+    if issued_by == ADMIN_USERNAME:
+        with connect(SAMPLES_DB) as db:
+            concrete = db.execute("""
+                SELECT id,sample_date,sample_time,remision,elemento,slump,observaciones,metadata
+                FROM samples WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL
+                ORDER BY sample_date,sample_time,id
+            """, (start,end)).fetchall()
+        with connect(EQUIPMENT_DB) as db:
+            equipment = db.execute("""
+                SELECT id,equipment,reviewed_at,answers,notes,severity,action,closed_at FROM inspections
+                WHERE substr(reviewed_at,1,10) BETWEEN ? AND ? OR
+                    (severity=3 AND substr(reviewed_at,1,10) <= ?
+                        AND (closed_at IS NULL OR substr(closed_at,1,10) >= ?))
+                ORDER BY reviewed_at,id
+            """, (start,end,end,start)).fetchall()
     summary = [
         ("Periodo", "", f"{start} a {end}, inclusive."),
         ("Registros del periodo", "", f"{len(period_cuts)} cortes, {len(period_events)} novedades de Obra y {len(concrete)} mediciones de concreto."),
         ("Equipos", "", "Incluye inspecciones del periodo y alertas críticas vigentes o cerradas durante el intervalo."),
-        ("Base del avance", "", "El corte suma las cantidades de las fechas seleccionadas. El avance acumulado compara la ejecución hasta la fecha de cierre con la cantidad programada vigente por actividad. Las unidades se mantienen separadas."),
+        ("Base del avance", "", "El corte suma las cantidades de las fechas seleccionadas. El avance acumulado compara la ejecución hasta la fecha de cierre con la cantidad programada vigente por actividad. La meta diaria se distribuye uniformemente en días calendario."),
     ]
     work_rows = []
     delayed = []
@@ -6964,9 +7030,9 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
         group = cuts_by.get(a["id"], [])
         total, percent, state = work_progress(a, group, end)
         period = sum((Decimal(c["quantity"]) for c in group if c["cut_day"] >= start), Decimal(0))
-        if state == "Fuera de plazo":
-            delayed.append(a["name"])
-        details = f'{a["category"]} · Programación: {a["plan_start"]} a {a["plan_end"]}.'
+        if state in ("Fuera de plazo","Avance rezagado"):
+            delayed.append(f'{a["name"]} ({state})')
+        details = f'{a["category"]} · Registro {a["registered"] or "sin fecha"}. Duración teórica {work_days(a["plan_start"],a["plan_end"])} días calendario. Previsto al cierre {expected_progress(a,end):.1f} %. Programación: {a["plan_start"]} a {a["plan_end"]}.'
         if a["area"]:
             details += f' Frente: {a["area"]}.'
         if a["responsible"]:
@@ -7022,9 +7088,9 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
         (f'{n["event_day"]} · {n["category"]}', "", f'{names.get(n["activity_id"], "Novedad general")}: {n["notes"]}')
         for n in period_events
     ]
-    conclusions = [("Balance de seguimiento", "", f"{len(delayed)} actividades fuera de plazo al cierre, {concrete_flags} lecturas de concreto fuera del intervalo y {open_alerts} alertas críticas de equipos vigentes.")]
+    conclusions = [("Balance de seguimiento", "", f"{len(delayed)} actividades rezagadas o vencidas al cierre, {concrete_flags} lecturas de concreto fuera del intervalo y {open_alerts} alertas críticas de equipos vigentes.")]
     if delayed:
-        conclusions.append(("Actividades fuera de plazo", "", " · ".join(delayed)))
+        conclusions.append(("Actividades rezagadas o vencidas", "", " · ".join(delayed)))
     conclusions.extend(("Concepto de seguimiento", "", WORK_CONCEPTS[code][1]) for code in concepts)
     if note:
         conclusions.append(("Concepto adicional", "", note))
@@ -7036,7 +7102,11 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
         ("05 · Novedades de Obra", event_rows or [("Registros", "", "Sin novedades de Obra en el periodo.")]),
         ("06 · Concepto ejecutivo y seguimiento", conclusions),
     ]
-    photo = admin_report_signature(issued_by)
+    if issued_by != ADMIN_USERNAME:
+        summary[1:3] = [("Registros del periodo","",f"Cortes registrados: {len(period_cuts)}. Novedades de obra: {len(period_events)}.")]
+        conclusions[0] = ("Balance de obra","",f"Actividades rezagadas o vencidas al cierre: {len(delayed)}.")
+        sections = sections[:2]+[("03 · Novedades de obra",sections[4][1]),("04 · Seguimiento",conclusions)]
+    photo = admin_report_signature(issued_by) if issued_by == ADMIN_USERNAME else None
     return checklist_pdf(f"Periodo: {start} a {end}", None, sections, executive=True,
                          signature_image=pdf_jpeg(photo) if photo else None)
 
