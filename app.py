@@ -5312,6 +5312,7 @@ EQUIPMENT.update({'minicargador': ('Minicargador',
                    'Permiso de trabajo en alturas',
                    'Plan de izaje para cargas críticas o maniobras especiales',
                    'Aparejador / señalero asignado y presente durante la maniobra'])])})
+WORK_SITE = "Altos de ValleVerde"
 PRE_FORMATS = {'minicargador': ('LOC-FM-53', ['Proyecto / obra', 'Marca', 'Modelo', 'Horómetro']),
  'telehandler': ('LOC-FM-42', ['Proyecto / obra', 'Marca', 'Referencia', 'Horómetro']),
  'retroexcavadora': ('LOC-FM-52', ['Proyecto / obra', 'Marca', 'Modelo', 'Supervisor']),
@@ -5484,7 +5485,7 @@ def inspection_pdf(key, identifier):
     return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
-                         single_page=key == "domat")
+                         single_page=key == "domat", inspection_header=pre.get("fields", {}))
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
@@ -5736,7 +5737,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False, inspection_header=None):
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
@@ -5772,6 +5773,8 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             b"1 1 1 rg 0 0 595 842 re f",
             b"1 0.94 0.84 rg 0 736 595 106 re f",
             b"0.95 0.49 0.04 rg 0 837 595 5 re f",
+            *([pdf_text(180, 812, inspection_header["Formato"], 10, "F2")] if inspection_header and "Formato" in inspection_header else []),
+            *([pdf_text(40, 742, inspection_header["Proyecto / obra"][:64], 9, "F2")] if inspection_header and "Proyecto / obra" in inspection_header else []),
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
             pdf_text(40, 783, report_title, 16 if claim else 23, "F2", "0.27 0.13 0.03"),
             pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
@@ -6294,12 +6297,12 @@ def inspection_answers(form, items):
 
 def save_inspection(key, form, username):
     _, items = EQUIPMENT[key]
-    metadata = ""
+    metadata = json.dumps(dict(fields={"Proyecto / obra": WORK_SITE}, groups=[g for g,*_ in equipment_points(items)]))
     if key in PRE_FORMATS:
         code, fields = PRE_FORMATS[key]
         fields_data = {"Formato": code + " · V01"}
         for idx, field in enumerate(fields):
-            value = form.get(f"pre{idx}", [""])[0].strip()
+            value = WORK_SITE if idx == 0 else form.get(f"pre{idx}", [""])[0].strip()
             if len(value) > 120 or (idx == 0 and not value):
                 raise ValueError(f"Revisa el campo {field}. Máximo 120 caracteres.")
             fields_data[field] = value
@@ -6400,6 +6403,7 @@ def equipment_overview():
             cards.append(
                 f'<a class="card interactive-card" data-alert="{str(bool(active)).lower()}" href="/equipos/{key}">'
                 f'<span class="card-art">{equipment_icon(key)}</span><strong>{name}</strong>'
+                f'<small>{PRE_FORMATS[key][0]+" · V01" if key in PRE_FORMATS else ""}</small>'
                 f'<span class="equipment-state {style}">{label}</span>'
                 '<span class="card-action">Abrir ficha</span></a>'
             )
@@ -6511,8 +6515,8 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
     extras = instructions = declaration = ""
     if key in PRE_FORMATS:
         code, fields = PRE_FORMATS[key]
-        extras = "".join(f'<label>{field}<input name="pre{i}" maxlength="120" value="{attr(f"pre{i}")}" {"required" if i==0 else ""}></label>' for i,field in enumerate(fields))
-        instructions = f'<strong>{code} · Versión 01 · Registro diario</strong>'
+        extras = "".join(f'<label>{field}<input name="pre{i}" maxlength="120" value="{attr(f"pre{i}")}" {"required" if i==0 else ""}></label>' for i,field in enumerate(fields) if i)
+        instructions = f'<strong>{code} · V01 · Registro diario</strong>'
         notes_html = "".join(f"<p>{escape(note)}</p>" for note in PRE_NOTES[key])
         if key == "torre-grua":
             declaration = f'<label><input type="checkbox" name="declaracion" value="si" required> {escape(PRE_NOTES[key][0])}</label>'
@@ -6615,7 +6619,7 @@ Regresa aquí, escribe tu contraseña de firma y vuelve a pulsar Guardar.</p>
 <label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
 <div>Hora de Colombia · <strong id="clock">{now}</strong><br>Al firmar se registra la hora del servidor. Solo el administrador puede corregir o eliminar el registro.</div>
 <script>(()=>{{const start=performance.now(),base=Date.parse("{now.replace(' ','T')}-05:00");setInterval(()=>document.getElementById('clock').textContent=new Date(base+performance.now()-start).toLocaleString('es-CO',{{timeZone:'America/Bogota'}}),1000)}})()</script>
-{extras}</div>
+<label>Proyecto / obra<input readonly value="{WORK_SITE}"></label>{extras}</div>
 {grouped_checklist}
 <label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
 <fieldset class="check-point signature-block">
@@ -6915,7 +6919,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <a href="#actividad-form">Programar actividad</a><a href="#corte-form">Registrar corte</a>
 <a href="#novedad-form">Registrar novedad</a><a href="#informe-obra">Informe ejecutivo</a>
 </div>
-<section class="module"><h2>Alertas de obra · {len(alerts)}</h2>
+<section class="module"><h2>{WORK_SITE} · Alertas de obra · {len(alerts)}</h2>
 <p>Al {current} · Meta al cierre de cada día, con distribución uniforme en días calendario. El avance real suma los cortes registrados.</p>
 <ul style="padding:0;list-style:none">{''.join(alerts) or '<li>Sin atrasos registrados.</li>'}</ul></section>
 <section class="module"><h2>Programación y ejecución · Gantt</h2>
@@ -7019,7 +7023,7 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
                 ORDER BY reviewed_at,id
             """, (start,end,end,start)).fetchall()
     summary = [
-        ("Periodo", "", f"{start} a {end}, inclusive."),
+        ("Obra y periodo", "", f"{WORK_SITE} · {start} a {end}, inclusive."),
         ("Registros del periodo", "", f"{len(period_cuts)} cortes, {len(period_events)} novedades de Obra y {len(concrete)} mediciones de concreto."),
         ("Equipos", "", "Incluye inspecciones del periodo y alertas críticas vigentes o cerradas durante el intervalo."),
         ("Base del avance", "", "El corte suma las cantidades de las fechas seleccionadas. El avance acumulado compara la ejecución hasta la fecha de cierre con la cantidad programada vigente por actividad. La meta diaria se distribuye uniformemente en días calendario."),
