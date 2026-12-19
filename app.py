@@ -3119,7 +3119,98 @@ def asc_samples_workbook(day):
     return out.getvalue()
 
 
+ALBUM_PATH = "/concreto/fundidas/fotos"
+ALBUM_ROOT = "Registro fotográfico fundidas"
+ALBUM_TYPE = "COALESCE(NULLIF(json_extract(metadata,'$.tipo_concreto'),''),'sin_tipo')"
+
+
+def album_name(day,kind):
+    label=CONCRETE_TYPES.get(kind,("Sin tipo registrado",))[0]
+    return f"Fundida {date.fromisoformat(day):%d-%m-%Y} - {label}"
+
+
+def album_rows(db,day="",kind=""):
+    filters=["deleted_at IS NULL"]
+    args=[]
+    if day:
+        filters.append("sample_date=?")
+        args.append(day)
+    if kind:
+        filters.append(ALBUM_TYPE+"=?")
+        args.append(kind)
+    query=f"""SELECT id,sample_date,sample_time,remision,elemento,photo,metadata,{ALBUM_TYPE}
+              FROM samples WHERE {' AND '.join(filters)} ORDER BY sample_date DESC,sample_time,id"""
+    for i,d,hour,rem,element,photo,raw,t in db.execute(query,args):
+        meta=json.loads(raw)
+        pictures=[(key,label,source) for key,label,source in sample_photos(photo,meta) if source]
+        yield i,d,hour,rem,element_identification(element,meta),t,pictures
+
+
+def album_export(output,day="",kind=""):
+    from re import sub
+    from zipfile import ZipFile
+    with connect(SAMPLES_DB) as db, ZipFile(output,"w",allowZip64=True) as archive:
+        archive.writestr(ALBUM_ROOT+"/",b"")
+        for i,d,hour,rem,element,t,pictures in album_rows(db,day,kind):
+            folder=sub(r'[^\w .()-]',"-",album_name(d,t))
+            code=sub(r'[^A-Za-z0-9_-]',"-",rem or "Registro")[:45]
+            base=f"{ALBUM_ROOT}/{folder}/{code} - {hour.replace(':','h')} - {i:05d}/"
+            archive.writestr(base,b"")
+            for n,(key,label,source) in enumerate(pictures,1):
+                image=pdf_jpeg(source)
+                if image:
+                    archive.writestr(f"{base}{n:02d} - {label}.jpg",image[0])
+
+
+def album_page(day="",kind=""):
+    params=urlencode(dict(fecha=day,tipo=kind))
+    heading=album_name(day,kind) if kind else (f"Fundidas del {date.fromisoformat(day):%d-%m-%Y}" if day else ALBUM_ROOT)
+    back=ALBUM_PATH if day else "/concreto"
+    result=[]
+    with connect(SAMPLES_DB) as db:
+        if not kind:
+            counts=db.execute(f"""SELECT sample_date,{ALBUM_TYPE},COUNT(*) FROM samples
+                WHERE deleted_at IS NULL AND (?='' OR sample_date=?)
+                GROUP BY 1,2 ORDER BY 1 DESC,2""",(day,day))
+            for d,t,n in counts:
+                link=ALBUM_PATH+"?"+urlencode(dict(fecha=d,tipo=t))
+                result.append(f"""<a class="album-folder" href="{escape(link,quote=True)}">
+                <svg viewBox="0 0 48 38" width="50" aria-hidden="true"><path fill="#ba4e04" d="M1 34V5Q1 1 5 1H19L25 7H42Q46 7 46 11V34Z"/>
+                <path fill="#ffac43" d="M1 12H47L44 36H4Z"/></svg>
+                <span><b>{escape(album_name(d,t))}</b><br>{n} {'prueba' if n==1 else 'pruebas'} · Abrir carpeta</span></a>""")
+        else:
+            for i,d,hour,rem,element,t,pictures in album_rows(db,day,kind):
+                tiles=[]
+                for key,label,source in pictures:
+                    path=evidence_path(i,key,source)
+                    tiles.append(f'<a href="{path}" target="_blank" rel="noopener"><img loading="lazy" src="{path}" alt="{escape(label)}">{escape(label)}</a>')
+                result.append(f"""<details class="album-test" {'open' if not result else ''}>
+                <summary>{escape(rem or f'Prueba {i}')} · {escape(hour)} · {len(tiles)} fotos
+                <br><small>{escape(element)}</small></summary>
+                <div class="album-tiles">{''.join(tiles) or '<p>Prueba sin fotografías.</p>'}</div>
+                <a href="/concreto/editar/{i}">Editar fotografías de la prueba</a></details>""")
+    download=f'<a class="back" href="{ALBUM_PATH}.zip?{escape(params)}">Descargar {"carpeta" if kind else "día" if day else "todo"} en ZIP</a>' if result else ""
+    return f"""
+    <style>
+    .album-folder,.album-test{{display:flex;gap:1rem;align-items:center;padding:1rem;border:1px solid #f1cda7;border-radius:16px;background:#fffaf4;margin:.75rem 0;overflow-wrap:anywhere}}
+    .album-folder:hover{{background:#fff0da}}.album-folder svg{{flex:none}}
+    .album-test{{display:block}}.album-test summary{{color:#873503;cursor:pointer;font-weight:bold}}
+    .album-tiles{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr));gap:1rem;margin:1rem 0}}
+    .album-tiles img{{display:block;width:100%;height:225px;object-fit:contain;background:white;border-radius:10px;margin-bottom:.5rem}}
+    </style>
+    <a class="back" href="{back}">Volver a {'todas las fundidas' if day else 'Concreto'}</a>
+    <section class="module"><h2>{escape(heading)}</h2>
+    <form action="{ALBUM_PATH}" class="report-actions"><label>Fecha de fundida<input name="fecha" type="date" value="{day}"></label>
+    <button>Buscar</button>{download}</form>
+    {''.join(result) or '<p>No hay pruebas registradas para esta consulta.</p>'}</section>"""
+
+
 CONCRETE_ART = {
+    "fotos": """<path d="M49 110V32Q49 23 58 23H110L125 37H203Q211 37 211 47V112Z" fill="#ae4500"/>
+    <rect x="69" y="44" width="124" height="56" rx="6" fill="white"/>
+    <path d="M42 55H220L210 124H53Z" fill="#ff9729"/>
+    <g class="service-detail"><path fill="#273c50" d="M95 75H115L120 67H143L149 75H166V113H95Z"/>
+    <circle cx="131" cy="93" r="15" fill="white"/><circle cx="131" cy="93" r="10" fill="#486e85"/><circle cx="135" cy="89" r="3" fill="white"/></g>""",
     "reclamo": """<rect x="71" y="14" width="96" height="120" rx="10" fill="#24384b"/><rect x="77" y="20" width="84" height="108" rx="6" fill="#fff"/><path d="M90 42h55M90 55h38M90 68h29" stroke="#b6bdc4" stroke-width="5"/><g class="service-detail"><circle cx="153" cy="84" r="33" fill="#fff1de" stroke="#ee6800" stroke-width="8"/><path d="M178 109l23 22" stroke="#26384a" stroke-width="12" stroke-linecap="round"/><path d="M135 96l12-16 10 6 13-19" fill="none" stroke="#d64900" stroke-width="5"/></g>""",
     "registros": """
     <path fill="#53616d" d="M22 106l101-27 118 26-103 31-116-24z"/>
@@ -3195,6 +3286,7 @@ def concrete_hub(username):
          "Elige la muestra de obra, registra los fallos y consulta su evolución.", "resistencias", "Abrir resistencias"),
     )
     if can_build_concrete_report(username):
+        destinations+=((ALBUM_PATH,ALBUM_ROOT,"Consulta las fotos por fecha, tipo de concreto y remisión.","fotos","Abrir carpetas"),)
         destinations+=((CLAIM_ROUTE,CLAIM_TITLE,"Contrasta el registro de cargue con el diseño y analiza las resistencias.","reclamo","Preparar reclamación"),)
     cards = "".join(
         f'<a class="card interactive-card" href="{route}">'
@@ -3215,6 +3307,7 @@ def concrete_design_catalog():
 
 def concrete_history(day, saved=False, token="", username="", deleted=False):
     can_report = can_build_concrete_report(username)
+    album_button=f'<button type="submit" formaction="{ALBUM_PATH}">Fotos de la fundida</button>' if can_report else ""
     pdf_button = '<button type="submit" formaction="/concreto/fundida/pdf">Generar informe PDF</button>' if can_report else ""
     asc_link = ('<button type="submit" formaction="/concreto/registros/asc-fo-07">Descargar registro de muestras en Excel</button>'
                 if can_report else "")
@@ -3306,6 +3399,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
 <input id="fecha-fundida" type="date" name="fecha" value="{day}" required>
 <button type="submit">Consultar fecha</button>
 {pdf_button}
+{album_button}
 {asc_link}
 </form>
 {history}</section>
@@ -6919,6 +7013,33 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         allowed = MODULE_ACCESS[role_of(username)]
+        if path in (ALBUM_PATH,ALBUM_PATH+".zip"):
+            if "/concreto" not in allowed or not can_build_concrete_report(username):
+                self.send_error(403)
+                return
+            query=parse_qs(urlsplit(self.path).query)
+            day=query.get("fecha",[""])[0]
+            kind=query.get("tipo",[""])[0]
+            if (day and not valid_fundida_day(day)) or (kind and (not day or kind not in (*CONCRETE_TYPES,"sin_tipo"))):
+                self.send_error(400)
+                return
+            if path==ALBUM_PATH:
+                self.send_page(200,ALBUM_ROOT,album_page(day,kind),include_body)
+                return
+            from tempfile import TemporaryFile
+            from shutil import copyfileobj
+            with TemporaryFile() as output:
+                album_export(output,day,kind)
+                self.send_response(200)
+                self.send_header("Content-Type","application/zip")
+                self.send_header("Content-Disposition",f'attachment; filename="Fundidas-{day or "todas"}-{kind or "registro"}.zip"')
+                self.send_header("Content-Length",str(output.tell()))
+                self.send_header("Cache-Control","private, no-store")
+                self.end_headers()
+                if include_body:
+                    output.seek(0)
+                    copyfileobj(output,self.wfile)
+            return
         if photo_match:
             if "/concreto" not in allowed or not can_build_concrete_report(username):
                 self.send_error(403)
