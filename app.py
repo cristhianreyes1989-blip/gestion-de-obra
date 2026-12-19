@@ -65,6 +65,8 @@ class Accounts:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
             if "signature" not in columns:
                 connection.execute("ALTER TABLE users ADD COLUMN signature TEXT NOT NULL DEFAULT ''")
+            if "machine" not in columns:
+                connection.execute("ALTER TABLE users ADD COLUMN machine TEXT NOT NULL DEFAULT ''")
             if "area" not in columns:
                 connection.execute("ALTER TABLE users ADD COLUMN area TEXT NOT NULL DEFAULT 'concreto'")
                 connection.execute("UPDATE users SET area='equipos' WHERE username='equipos'")
@@ -94,7 +96,24 @@ class Accounts:
                 connection.execute("INSERT OR IGNORE INTO users(username,salt,password_hash,area) VALUES(?,?,?,?)",
                                    (area, token_bytes(16), bytes(32), area))
 
-    def configure_area(self, username, area, password):
+    def assigned_machine(self, username):
+        with connect(self.database) as db:
+            row = db.execute("SELECT machine FROM users WHERE username=? AND area='equipos'",(username,)).fetchone()
+        return row[0] if row and row[0] in EQUIPMENT else ""
+
+    def permits_machine(self, username, key):
+        return key in EQUIPMENT and (username == ADMIN_USERNAME or self.assigned_machine(username) == key)
+
+    @staticmethod
+    def validate_machine(area, machine):
+        if area != "equipos":
+            return ""
+        if machine not in EQUIPMENT:
+            raise ValueError("Selecciona el equipo asignado al operario.")
+        return machine
+
+    def configure_area(self, username, area, password, machine=""):
+        machine = self.validate_machine(area, machine)
         if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos","obra"):
             raise ValueError("Selecciona una cuenta operativa y su área.")
         if username in ("concreto","equipos","obra") and username != area:
@@ -102,7 +121,7 @@ class Accounts:
         if password and (not 8 <= len(password) <= 128 or not password.strip()):
             raise ValueError("La contraseña debe tener de 8 a 128 caracteres.")
         with connect(self.database) as db:
-            if db.execute("UPDATE users SET area=? WHERE username=?", (area,username)).rowcount != 1:
+            if db.execute("UPDATE users SET area=?,machine=? WHERE username=?", (area,machine,username)).rowcount != 1:
                 raise ValueError("Cuenta desconocida.")
             if password:
                 salt = token_bytes(16)
@@ -113,7 +132,8 @@ class Accounts:
                 if session[0] == username:
                     del self.sessions[key]
 
-    def create_operator(self, username, password, signature="", area="concreto"):
+    def create_operator(self, username, password, signature="", area="concreto", machine=""):
+        machine = self.validate_machine(area, machine)
         if area not in ("concreto","equipos","obra"):
             raise ValueError("Selecciona el área de trabajo.")
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
@@ -133,8 +153,8 @@ class Accounts:
         try:
             with connect(self.database) as connection:
                 connection.execute(
-                    "INSERT INTO users (username, salt, password_hash, signature, area) VALUES (?, ?, ?, ?, ?)",
-                    (username, salt, password_hash(password, salt), signature, area),
+                    "INSERT INTO users (username, salt, password_hash, signature, area, machine) VALUES (?, ?, ?, ?, ?, ?)",
+                    (username, salt, password_hash(password, salt), signature, area, machine),
                 )
         except IntegrityError:
             raise ValueError("Ya existe un usuario con ese nombre.") from None
@@ -4761,13 +4781,15 @@ def users_page(accounts, token, saved=False, error="", updated=False):
         '<p role="status">Usuario creado correctamente.</p>' if saved else '<p role="status">Cambios guardados.</p>' if updated else ""
     )
     signed_users = accounts.signed_usernames()
+    machines = {u: accounts.assigned_machine(u) for u in accounts.usernames()}
     rows = "".join(
-        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{"Operador de equipos" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
+        f'<tr><td>{escape(username)}</td><td>{ROLES[role_of(username)]}</td><td>{escape(EQUIPMENT[machines[username]][0]) if machines[username] else "Equipo pendiente" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
-    access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
+    access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}" data-machine="{machines[u]}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
     areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option><option value="obra">Obra</option></select></label>'
+    areas += '<label data-equipo>Equipo asignado' + select_options("equipo", ((k,v[0]) for k,v in EQUIPMENT.items())) + '</label>'
     names = [u for u in names if role_of(u) in ("administrativo","concreto")]
     users = select_options("usuario_cargo", ((name, name) for name in names))
     jobs = select_options("cargo_registro", ((job, job) for job in DESIGNATIONS))
@@ -4782,7 +4804,32 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
 <label>Nueva contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password"></label>
 <button>Guardar acceso</button></form>
-<script>(()=>{{const f=document.querySelector('#areas').elements; f.usuario.onchange=()=>f.area.value=f.usuario.selectedOptions[0].dataset.area; f.usuario.onchange()}})()</script>
+<p>Crea una cuenta por operario y selecciona su máquina en Equipos. Al reasignarla se cerrará la sesión del operario.</p>
+<script>
+document.addEventListener('DOMContentLoaded',()=>{{
+ for(const form of document.querySelectorAll('#areas,#create-lab-user')){{
+  const f=form.elements;
+  function sync(){{
+   const active=f.area.value==='equipos';
+   f.equipo.disabled=!active;
+   f.equipo.required=active;
+   f.equipo.closest('label').style.display=active?'':'none';
+  }}
+  f.area.addEventListener('change',sync);
+  if(form.id==='areas'){{
+   const load=()=>{{
+    const option=f.usuario.selectedOptions[0];
+    f.area.value=option.dataset.area;
+    f.equipo.value=option.dataset.machine;
+    sync();
+   }};
+   f.usuario.addEventListener('change',load);
+   load();
+  }}
+  sync();
+ }}
+}});
+</script>
 </section><section class="module"><h2>Crear usuario operativo</h2>
 <form id="create-lab-user" class="sample-form" action="/usuarios" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
@@ -6381,10 +6428,14 @@ def close_alert(key, form, username):
             raise ValueError("La alerta ya se cerró o no corresponde a este equipo.")
 
 
-def equipment_overview():
+def equipment_overview(assigned):
+    if assigned == "":
+        return '<section class="module"><h2>Equipo pendiente de asignación</h2><p>Solicita al administrador que asigne tu máquina en Usuarios antes de diligenciar el preoperacional.</p></section>' 
     cards = []
     with connect(EQUIPMENT_DB) as db:
         for key, (name, _) in EQUIPMENT.items():
+            if assigned is not None and key != assigned:
+                continue
             latest = db.execute(
                 "SELECT severity FROM inspections WHERE equipment = ? ORDER BY id DESC LIMIT 1", (key,)
             ).fetchone()
@@ -6421,7 +6472,7 @@ def equipment_overview():
   const buttons = controls.querySelectorAll('[data-filter]');
   const cards = document.querySelectorAll('#equipment-grid [data-alert]');
   const empty = document.getElementById('equipment-empty');
-  controls.hidden = false;
+  controls.hidden = cards.length < 2;
   for (const button of buttons) {{
     button.addEventListener('click', () => {{
       const alertsOnly = button.dataset.filter === 'alerts';
@@ -7338,9 +7389,12 @@ class AppHandler(BaseHTTPRequestHandler):
             if key not in EQUIPMENT:
                 self.send_error(404)
                 return
-            has_access = username and "/equipos" in MODULE_ACCESS[role_of(username)]
+            has_access = username and accounts.permits_machine(username,key)
             valid_token = compare_digest(previous_token.encode(), submitted.encode())
-            if action == "inspecciones" and (not username or (has_access and not valid_token)):
+            if not username:
+                self.send_error(403)
+                return
+            if action == "inspecciones" and has_access and not valid_token:
                 self.inspection_session_retry(key, form, previous_token, username)
                 return
             if not has_access or not valid_token or (action != "inspecciones" and username != ADMIN_USERNAME):
@@ -7390,12 +7444,12 @@ class AppHandler(BaseHTTPRequestHandler):
             try:
                 if form.get("accion"):
                     if form["accion"] == ["area"]:
-                        accounts.configure_area(username,form.get("area",[""])[0],password)
+                        accounts.configure_area(username,form.get("area",[""])[0],password,form.get("equipo",[""])[0])
                     else:
                         concrete_admin_update(accounts, form)
                     self.redirect("/usuarios?actualizado=1")
                     return
-                accounts.create_operator(username, password, form.get("firma_laboratorista", [""])[0],form.get("area",[""])[0])
+                accounts.create_operator(username, password, form.get("firma_laboratorista", [""])[0],form.get("area",[""])[0],form.get("equipo",[""])[0])
             except ValueError as error:
                 self.send_page(400, "Usuarios", users_page(accounts, previous_token, error=str(error)))
                 return
@@ -7587,8 +7641,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 status = 403
                 content = '<p>Esta pantalla está reservada para el administrador.</p><a href="/">Volver al inicio</a>'
         elif path == "/equipos" and path in allowed:
-            title, content = "Equipos", equipment_overview()
+            title, content = "Equipos", equipment_overview(None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username))
         elif path.startswith("/equipos/") and "/equipos" in allowed:
+            if not self.server.accounts.permits_machine(username,path.split("/")[2]):
+                self.send_error(403)
+                return
             pdf_route = fullmatch(r"/equipos/([a-z-]+)/pdf/([0-9]{1,18})", path)
             if pdf_route:
                 key, identifier = pdf_route.groups()
