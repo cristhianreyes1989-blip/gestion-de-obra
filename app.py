@@ -229,15 +229,19 @@ class Accounts:
         with self.lock:
             self.sessions.pop(token, None)
 
+EQUIPMENT_HUB = "/herramienta-y-equipos"
+EQUIPMENT_SECTIONS = ("/herramientas", "/equipos")
 MODULES = {
+    EQUIPMENT_HUB: ("Herramienta y equipos", "⚙"),
     "/sst": ("Preoperacionales SST", "✓"),
     "/concreto": ("Concreto", "◈"),
     "/herramientas": ("Herramientas", "⚒"),
-    "/equipos": ("Equipos", "⚙"),
+    "/equipos": ("Equipo", "⚙"),
     "/obra": ("Obra", "▥"),
 }
 
 MODULE_DESCRIPTIONS = {
+    EQUIPMENT_HUB: "Accede a los preoperacionales, el historial y las alertas.",
     "/sst": "Consulta las inspecciones por fecha y descarga el PDF diario de equipos y herramientas.",
     "/concreto": "Registra muestras, asentamientos y evidencia de la planta en obra.",
     "/herramientas": "Preoperacionales de herramientas de mano por oficio.",
@@ -250,7 +254,7 @@ MODULE_ACCESS = {
     "administrativo": frozenset(MODULES) - {"/sst"},
     "concreto": frozenset({"/concreto"}),
     "obra": frozenset({"/obra"}),
-    "equipos": frozenset({"/equipos"}),
+    "equipos": frozenset({"/equipos", EQUIPMENT_HUB}),
 }
 
 STYLE = """
@@ -810,6 +814,10 @@ MODULE_ART = {
 
 
 def module_art(key):
+    if key == EQUIPMENT_HUB[1:]:
+        return equipment_icon("minicargador")
+    if key == "equipos":
+        return equipment_icon("domat")
     if key == "herramientas":
         return equipment_icon(HAND)
     return '<svg class="equipment-icon" viewBox="0 0 160 88" aria-hidden="true" focusable="false">' + MODULE_ART[key] + '</svg>'
@@ -823,7 +831,7 @@ def allowed_modules(username):
         with connect(DATABASE) as db:
             row = db.execute("SELECT machine FROM users WHERE username=?", (username,)).fetchone()
         if row and row[0] in HAND_CATALOG:
-            return frozenset({"/herramientas"})
+            return frozenset({"/herramientas", EQUIPMENT_HUB})
     return MODULE_ACCESS[role]
 
 
@@ -832,7 +840,7 @@ def app_navigation(username, token, path):
     allowed = allowed_modules(username)
     destinations.extend(
         (route, label) for route, (label, _) in MODULES.items()
-        if route in allowed
+        if route in allowed and route not in EQUIPMENT_SECTIONS
     )
     if username == ADMIN_USERNAME:
         destinations.append(("/usuarios", "Usuarios"))
@@ -7033,7 +7041,7 @@ def equipment_overview(assigned, tools=False):
                 '<span class="card-action">Abrir ficha</span></a>'
             )
     return f"""
-<a class="back" href="/">Volver al inicio</a>
+<a class="back" href="{EQUIPMENT_HUB}">← Herramienta y equipos</a>
 <div id="equipment-controls" class="equipment-controls" role="group" aria-label="Filtrar preoperacionales" hidden>
 <button type="button" aria-pressed="true" data-filter="all">Todos</button>
 <button type="button" aria-pressed="false" data-filter="alerts">Con alertas críticas</button>
@@ -8371,8 +8379,8 @@ class AppHandler(BaseHTTPRequestHandler):
         if target and not can_build_concrete_report(user):
             target = ""
         landing = {"concreto":"/concreto","obra":"/obra","equipos":"/equipos","sst":"/sst"}.get(role_of(user),"/")
-        if landing == "/equipos" and accounts.assigned_machine(user) in HAND_CATALOG:
-            landing = "/herramientas"
+        if landing == "/equipos":
+            landing = EQUIPMENT_HUB
         self.redirect(target or landing, token)
 
     def respond(self, include_body):
@@ -8501,7 +8509,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             title,content="Seguimiento SST",sst_page(day)
         elif path == "/equipos" and path in allowed:
-            title, content = "Equipos", equipment_overview(None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username))
+            title, content = "Equipo", equipment_overview(None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username))
         elif path == "/herramientas" and path in allowed:
             assigned = None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username)
             title, content = "Herramientas", equipment_overview(assigned, tools=True)
@@ -8740,17 +8748,20 @@ class AppHandler(BaseHTTPRequestHandler):
                 content = '<a href="/concreto">Volver a Concreto</a>'
             else:
                 title, content = "Informe de asentamiento", report
-        elif path == "/":
+        elif path in ("/", EQUIPMENT_HUB):
+            inside = path == EQUIPMENT_HUB
             cards = "".join(
                 f'<a class="card interactive-card" href="{route}" data-module="{route[1:]}">'
                 f'<span class="card-art">{module_art(route[1:])}</span>'
                 f'<span class="card-copy"><strong>{name}</strong><span>{MODULE_DESCRIPTIONS[route]}</span></span>'
                 f'<span class="card-action">Abrir {name}</span></a>'
                 for route, (name, _) in MODULES.items()
-                if route in allowed
+                if route in allowed and (route in EQUIPMENT_SECTIONS) == inside
             )
-            title = "Panel de trabajo"
+            title = MODULES[EQUIPMENT_HUB][0] if inside else "Panel de trabajo"
             content = f'<nav class="dashboard-grid" aria-label="Módulos">{cards}</nav>'
+            if inside:
+                content = '<a class="back" href="/">← Inicio</a>' + content
         else:
             module = MODULES.get(path)
             if module and path not in allowed:
