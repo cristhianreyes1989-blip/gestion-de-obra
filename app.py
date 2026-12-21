@@ -1570,6 +1570,9 @@ def report_fields(fields):
 
 def init_samples():
     with connect(SAMPLES_DB) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS aggregate_moisture (
+            day TEXT PRIMARY KEY,revision INTEGER NOT NULL, readings TEXT NOT NULL,
+            author TEXT NOT NULL,stamp TEXT NOT NULL)""")
         db.execute("""
             CREATE TABLE IF NOT EXISTS samples (
                 id INTEGER PRIMARY KEY,
@@ -3452,6 +3455,7 @@ def album_page(day="",kind=""):
 
 
 CONCRETE_ART = {
+    "humedad": '<path d="M22 119L66 62L119 119Z" fill="#f7ac46"/><path d="M88 120L120 78L153 92L182 120Z" fill="#687987"/><path d="M175 10Q101 109 175 114Q249 109 175 10" fill="#218fb9"/><path d="M154 81Q156 95 170 96" fill="none" stroke="white" stroke-width="7" stroke-linecap="round"/><path d="M20 121H233" stroke="#764619" stroke-width="5"/>',
     "fotos": """<path d="M49 110V32Q49 23 58 23H110L125 37H203Q211 37 211 47V112Z" fill="#ae4500"/>
     <rect x="69" y="44" width="124" height="56" rx="6" fill="white"/>
     <path d="M42 55H220L210 124H53Z" fill="#ff9729"/>
@@ -3521,10 +3525,157 @@ def concrete_art(service):
     {CONCRETE_ART[service]}</svg>"""
 
 
+MOISTURE = "/concreto/humedad"
+
+
+def moisture_result(wh, ws):
+    from decimal import ROUND_HALF_UP
+    if not wh and not ws:
+        return ""
+    if not all(fullmatch(r"[0-9]{1,9}(?:[.,][0-9]{1,4})?", x) for x in (wh, ws)):
+        raise ValueError("Completa ambos pesos con números de hasta cuatro decimales.")
+    wet, dry = (Decimal(x.replace(",", ".")) for x in (wh, ws))
+    if dry <= 0:
+        raise ValueError("El peso seco debe ser mayor que cero.")
+    if wet < dry:
+        raise ValueError("El peso húmedo debe ser igual o mayor que el peso seco.")
+    result = ((wet-dry)*100/dry).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return str(result).replace(".",",")+" %"
+
+
+AGGREGATES = ("Arena","Grava")
+
+
+def save_moisture(form, user):
+    day = work_date(form,"fecha")
+    data = {}
+    hours = set()
+    for i in range(1,4):
+        hour = work_field(form,f"hora{i}",5,False)
+        for material in AGGREGATES:
+            wet,dry = (work_field(form,f"{prefix}{i}{material}",16,False) for prefix in ("wh","ws"))
+            try:
+                result = moisture_result(wet,dry)
+            except ValueError as exc:
+                raise ValueError(f"Toma {i} · {material}. {exc}") from exc
+            if result:
+                data[f"wh{i}{material}"]=wet
+                data[f"ws{i}{material}"]=dry
+                if not hour:
+                    raise ValueError(f"Selecciona la hora de la toma {i}.")
+        if hour:
+            if not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",hour) or hour in hours:
+                raise ValueError("Selecciona horas válidas y diferentes para cada toma.")
+            if not any(f"wh{i}{m}" in data for m in AGGREGATES):
+                raise ValueError(f"Ingresa los pesos de la toma {i} o deja la hora en blanco.")
+            hours.add(hour)
+            data[f"hora{i}"]=hour
+    if not hours:
+        raise ValueError("Registra al menos una hora y los pesos de un agregado.")
+    with connect(SAMPLES_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT revision, readings FROM aggregate_moisture WHERE day=?",(day,)).fetchone()
+        version=row[0] if row else 0
+        if str(version)!=work_field(form,"revision",12):
+            raise ValueError("La jornada cambió. Recarga la fecha para consultar la última versión antes de guardar.")
+        if row and not json.loads(row[1]).keys() <= data.keys():
+            raise ValueError("No dejes en blanco mediciones ya guardadas. Corrige los pesos en sus campos.")
+        db.execute("INSERT OR REPLACE INTO aggregate_moisture VALUES(?,?,?,?,?)",
+                   (day,version+1,json.dumps(data),user,local_timestamp()))
+    return day
+
+
+def moisture_page(token, day, saved=False, form=None, error=""):
+    with connect(SAMPLES_DB) as db:
+        row=db.execute("SELECT revision, readings, author, stamp FROM aggregate_moisture WHERE day=?",(day,)).fetchone()
+        history=db.execute("SELECT day FROM aggregate_moisture ORDER BY day DESC").fetchall()
+    values=json.loads(row[1]) if row else {}
+    def value(k):
+        return escape(form.get(k,[""])[0] if form is not None else values.get(k,""),quote=True)
+    rev=value("revision") if form is not None else (row[0] if row else 0)
+    blocks=[]
+    for i in range(1,4):
+        cells=[]
+        for m in AGGREGATES:
+            wh,ws=value(f"wh{i}{m}"),value(f"ws{i}{m}")
+            try:
+                wt=moisture_result(wh,ws)
+            except ValueError:
+                wt=""
+            cells.append(f"""<fieldset><legend>{m}</legend>
+            <label>Wh · Peso húmedo (g)<input name="wh{i}{m}" inputmode="decimal" maxlength="14" value="{wh}"></label>
+            <label>Ws · Peso seco (g)<input name="ws{i}{m}" inputmode="decimal" maxlength="14" value="{ws}"></label>
+            <label>Wt · Humedad total<output aria-live="polite">{wt or '—'}</output></label></fieldset>""")
+        blocks.append(f"""<section><div class="mh"><strong>Toma {i}</strong>
+        <label>Hora <input type="time" name="hora{i}" value="{value('hora'+str(i))}"></label></div>{''.join(cells)}</section>""")
+    links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
+    stamp=f"Último guardado · {escape(row[2])} · {row[3]}" if row else "Jornada sin guardar"
+    return f"""<div id="moisture"><a class="back" href="/concreto">← Concreto</a>
+    <form class="report-actions" action="{MOISTURE}"><label>Consultar fecha <input type="date" name="fecha" value="{day}" required></label>
+    <button>Consultar</button></form>
+    <div class="module">{loconstruimos_logo('moisture-logo')}<h2>Humedad de agregados · {date.fromisoformat(day):%d/%m/%Y}</h2>
+    <small>{WORK_SITE} · {stamp}</small>
+    <p>Wt = ((Wh − Ws) / Ws) × 100</p>
+    <p role="alert" style="color:#a32900">{escape(error)}</p>
+    <p role="status">{'Jornada guardada.' if saved and row else ''}</p>
+    <form action="{MOISTURE}" method="post" id="weights">
+    <input type="hidden" name="sesion" value="{escape(token)}"><input type="hidden" name="fecha" value="{day}">
+    <input type="hidden" name="revision" value="{rev}">
+    {''.join(blocks)}
+    <div class="report-actions"><button>Guardar jornada</button>
+    <button type="button" onclick="window.print()">Imprimir / Guardar PDF</button></div></form></div>
+    <details><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
+
+
+MOISTURE_UI = """
+<style>
+#moisture .moisture-logo{width:150px;max-width:100%}
+#weights section{margin:1rem 0;break-inside:avoid;border:1px solid #ffd3ac;border-radius:14px;overflow:hidden}
+#weights .mh{background:#fff1df;color:#843700;padding:8px 12px;display:flex;justify-content:space-between;align-items:center}
+#weights fieldset{border:0;min-width:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:8px 12px}
+#weights legend{font-weight:700;padding-top:8px;color:#703400}
+#weights label{font-size:.86rem;font-weight:600;min-width:0}
+#weights input,#weights output{padding:9px;border:1px solid #e3be98;border-radius:8px;font-size:1rem;box-sizing:border-box}
+#weights fieldset input,#weights output{display:block;width:100%;margin-top:5px}
+#weights output{background:#fff6ef;font-weight:700;color:#893400;overflow-wrap:anywhere}
+@media screen and (max-width:640px){#weights fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}
+#weights label:last-child{grid-column:1/-1}#weights output{display:inline-block;width:auto;margin-left:8px}}
+@media print{header,nav,.page-heading,#moisture :is(.back,details,.report-actions){display:none!important}
+#moisture .module{padding:0;box-shadow:none;border:none}#weights section{margin:6px 0}#weights fieldset,#weights input,#weights output{padding:3px;font-size:10pt}}
+</style>
+<script>
+(()=>{
+ const form=document.getElementById('weights');
+ let dirty=false;
+ const grams=v=>{
+   v=v.trim().replace(',','.');
+   if(!/^[0-9]{1,9}([.][0-9]{1,4})?$/.test(v))return null;
+   const [a,b='']=v.split('.');
+   return BigInt(a+b.padEnd(4,'0'));
+ };
+ for(const group of form.querySelectorAll('fieldset')){
+   const [wet,dry]=group.querySelectorAll('input'),out=group.querySelector('output');
+   function calc(){
+     const w=grams(wet.value),s=grams(dry.value);
+     if(w===null||s===null){out.value='—';return}
+     if(!s||w<s){out.value=!s?'Ws debe ser mayor que 0':'Wh debe ser ≥ Ws';return}
+     const n=((w-s)*20000n+s)/(2n*s);
+     out.value=(n/100n)+','+String(n%100n).padStart(2,'0')+' %';
+   }
+   group.addEventListener('input',calc);calc();
+ }
+ form.addEventListener('input',()=>{dirty=true;document.querySelector('#moisture [role=status]').textContent='Cambios sin guardar'});
+ form.onsubmit=()=>{dirty=false};
+ window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
+})();
+</script>"""
+
+
 def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
          "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "registros", "Abrir registros"),
+        (MOISTURE, "Humedad de agregados", "Registra tres tomas diarias de arena y grava.", "humedad", "Registrar humedad"),
         ("/concreto/disenos", "Diseños",
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
           else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
@@ -8105,7 +8256,7 @@ class AppHandler(BaseHTTPRequestHandler):
         strength = path == "/concreto/resistencias"
         work_action = fullmatch(r"/obra/(actividad|corte|novedad|acabados)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar|editar|eliminar)", path)
-        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE) and not recording and not equipment_action and not work_action and not strength:
+        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE, MOISTURE) and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -8127,7 +8278,7 @@ class AppHandler(BaseHTTPRequestHandler):
         try:
             # El diseño incluye sesión, nombre, resistencia y una entrada por material.
             # El formulario de administración añade el campo de acción.
-            limits = {"/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
+            limits = {MOISTURE: 18, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
             limit = (180 if equipment_action else 160 if recording or path == CLAIM_ROUTE
                      else 40 if strength else 16 if work_action else limits.get(path, 4))
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=limit)
@@ -8136,6 +8287,22 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         previous_token = self.session_token()
         accounts = self.server.accounts
+        if path == MOISTURE:
+            username = accounts.current_user(previous_token)
+            if not username or "/concreto" not in allowed_modules(username) or not compare_digest(previous_token.encode(),form.get("sesion",[""])[0].encode()):
+                self.send_error(403)
+                return
+            try:
+                day = save_moisture(form,username)
+            except ValueError as exc:
+                day=form.get("fecha",[""])[0]
+                if not valid_fundida_day(day):
+                    self.send_error(400)
+                    return
+                self.send_page(400,"Humedad de agregados",moisture_page(previous_token,day,form=form,error=str(exc)))
+                return
+            self.redirect(f"{MOISTURE}?fecha={day}&guardado=1")
+            return
         if path==CLAIM_ROUTE:
             username=accounts.current_user(previous_token)
             if not can_build_concrete_report(username) or not compare_digest(previous_token.encode(),form.get("sesion",[""])[0].encode()):
@@ -8656,6 +8823,13 @@ class AppHandler(BaseHTTPRequestHandler):
             {"fecha", "guardado", "eliminado"} & parse_qs(urlsplit(self.path).query).keys()
         ):
             title, content = "Concreto", concrete_hub(username)
+        elif path == MOISTURE and "/concreto" in allowed:
+            query=parse_qs(urlsplit(self.path).query)
+            day=query.get("fecha",[concrete_today()])[0]
+            if not valid_fundida_day(day):
+                self.send_error(400)
+                return
+            title,content="Humedad de agregados",moisture_page(token,day,query.get("guardado")==["1"])
         elif path in (DAILY_PATH, DAILY_PDF, DAILY_PDF+"/pdf") and "/concreto" in allowed:
             manager = can_build_concrete_report(username)
             if path != DAILY_PATH and not manager:
