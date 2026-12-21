@@ -3505,7 +3505,7 @@ def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
          "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "registros", "Abrir registros"),
-        (DAILY_PATH, "Consolidados de asentamientos", "Consulta las carpetas por día e identifica fechas sin registros.", "registros", "Ver carpetas"),
+        (DAILY_PATH, "Consolidados de asentamientos", "Consulta los días con ensayos registrados.", "registros", "Ver carpetas"),
         ("/concreto/disenos", "Diseños",
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
           else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
@@ -3513,7 +3513,7 @@ def concrete_hub(username):
          "Elige la muestra de obra, registra los fallos y consulta su evolución.", "resistencias", "Abrir resistencias"),
     )
     if can_build_concrete_report(username):
-        destinations+=((DAILY_PDF,"Informes generales","Revisa los PDF por fecha y las jornadas pendientes.","reclamo","Ver informes"),)
+        destinations+=((DAILY_PDF,"Informes generales","Descarga los informes guardados por fecha.","reclamo","Ver informes"),)
         destinations+=((ALBUM_PATH,ALBUM_ROOT,"Consulta las fotos por fecha, tipo de concreto y remisión.","fotos","Abrir carpetas"),)
         destinations+=((CLAIM_ROUTE,CLAIM_TITLE,"Contrasta el registro de cargue con el diseño y analiza las resistencias.","reclamo","Preparar reclamación"),)
     cards = "".join(
@@ -3546,29 +3546,23 @@ def daily_folders(month, reports, manager):
     from calendar import monthrange
     first = date.fromisoformat(month+"-01")
     last = first.replace(day=monthrange(first.year,first.month)[1])
-    today = concrete_today()
     path = DAILY_PDF if reports else DAILY_PATH
     with connect(SAMPLES_DB) as db:
         days = dict(db.execute("""SELECT sample_date,count(*) FROM samples
             WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL GROUP BY sample_date""",
             (str(first),str(last))))
         issued = {d:(rev,stamp) for d,rev,stamp in db.execute(
-            "SELECT day,revision,issued FROM daily_reports WHERE day BETWEEN ? AND ?",
+            "SELECT day,revision,issued FROM daily_reports WHERE day BETWEEN ? AND ? AND issued IS NOT NULL AND length(pdf)>0",
             (str(first),str(last)))} if manager else {}
         links = []
-        for number in range(last.day,0,-1):
-            d = first.replace(day=number)
-            day = d.isoformat()
+        for day in sorted(issued if reports else days, reverse=True):
+            d = date.fromisoformat(day)
             count = days.get(day,0)
             rev, stamp = issued.get(day,(None,None))
-            if day > today and not (count or stamp):
-                continue
-            state = "Sin registros"
+            state = "Sin PDF guardado"
             if stamp:
                 state = ("Generado" if rev==daily_revision(db,day) else "Por actualizar") if count else "Solo archivo"
-            elif count:
-                state = "Sin constancia" if day in issued else "Pendiente"
-            status = f'<span>Informe · {state}</span>' if manager and (count or stamp) else ''
+            status = f'<span>Informe · {state}</span>' if manager else ''
             download = ""
             if stamp:
                 download = f'<a href="{DAILY_PDF}/pdf?fecha={day}">Descargar PDF del {stamp[8:10]}/{stamp[5:7]}/{stamp[:4]} · {stamp[11:16]}</a>'
@@ -3576,31 +3570,32 @@ def daily_folders(month, reports, manager):
             if manager and count and state != "Generado":
                 generate = f'<a href="/concreto/fundida/pdf?fecha={day}">{"Actualizar" if stamp else "Generar"} informe</a>'
             weekday = ("Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo")[d.weekday()]
-            amount = ("1 registro" if count==1 else f"{count} registros") if count else "Sin registros"
-            marker = state if reports else ("Con registros" if count else "Sin registros")
-            links.append(f"""<div data-folder="{marker}" class="day-folder {'empty' if not count else ''}">
-            <a href="/concreto/registros?fecha={day}"><strong>📁 {weekday} · {d:%d/%m/%Y}</strong>
-            <span>{amount} · Ver consolidado →</span></a>{status}{download}{generate}</div>""")
-    filters = ("Generado","Pendiente","Por actualizar","Sin constancia","Solo archivo","Sin registros") if reports else ("Con registros","Sin registros")
+            amount = "1 registro" if count==1 else f"{count} registros"
+            heading = f"<strong>📁 {weekday} · {d:%d/%m/%Y}</strong>"
+            if count:
+                heading = f'<a href="/concreto/registros?fecha={day}">{heading}<span>{amount} · Ver consolidado →</span></a>'
+            links.append(f'<div data-folder="{state if manager else "Con registros"}" class="day-folder">{heading}{status}{download}{generate}</div>')
+    filters = ("Generado","Por actualizar","Solo archivo") if reports else ("Sin PDF guardado","Generado","Por actualizar")
     adjacent = "".join(f'<a class="back" href="{path}?mes={d:%Y-%m}">{label}</a>' for d,label in (
         (first-timedelta(days=1),"← Anterior"),(last+timedelta(days=1),"Siguiente →")))
     switch = f'<a class="back" href="{DAILY_PATH if reports else DAILY_PDF}?mes={month}">{"Consolidados" if reports else "Informes generales"}</a>' if manager else ""
-    note = ("Se conserva el último PDF generado de cada día. «Sin constancia» indica que los registros ya existían al activar el archivo. "
-            "Si cambias una jornada, actualiza el PDF y recarga esta página." if reports else
-            "Cada carpeta reúne los ensayos de la fecha. «Sin registros» indica que no hay ensayos guardados en el aplicativo.")
+    note = ("Se muestra el último PDF guardado de cada fecha. Para generar un informe nuevo, abre Consolidados." if reports else
+            "Cada carpeta reúne los ensayos registrados en esa fecha.")
+    summary = (f"Informes guardados · {len(links)}" if reports else f"Días con registros · {len(links)} · Ensayos · {sum(days.values())}")
+    empty = ("No hay informes generales guardados este mes." if reports else "No hay asentamientos registrados este mes.")
     return f"""<a class="back" href="/concreto">← Concreto</a> {switch}
-    <section class="module"><h2>{month[5:]}/{month[:4]} · {len(days)} días con registros · {sum(days.values())} ensayos</h2>
+    <section class="module"><h2>{month[5:]}/{month[:4]} · {summary}</h2>
     <p>{note}</p><form class="report-actions" method="get" action="{path}">{adjacent}
     <label>Mes<input type="month" name="mes" value="{month}" required></label><button>Consultar</button>
-    <label>Mostrar<select id="day-filter"><option value="">Todos los días</option>
+    <label {"" if manager and links else "hidden"}>Mostrar<select id="day-filter"><option value="">Todas las carpetas</option>
     {''.join(f'<option>{f}</option>' for f in filters)}</select></label></form>
     <style>.day-list{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:12px;margin-top:16px}}
     .day-folder{{border:1px solid #f3c598;border-radius:16px;padding:16px;background:#fffaf4}}
-    .day-folder.empty{{background:white;border-color:#ddd}}
+
     .day-folder a,.day-folder span{{display:block;margin:6px 0;color:#883a00}}
     .day-folder span{{color:#563e2d}}.day-folder[data-folder="Generado"]>span{{color:#126035}}
     </style><div class="day-list">{''.join(links)}</div>
-    <p id="no-days" {'hidden' if links else ''}>No hay fechas para esta selección.</p></section>
+    <p id="no-days" {'hidden' if links else ''}>{'No hay fechas para esta selección.' if links else empty}</p></section>
     <script>const filterDays=document.getElementById('day-filter');
     filterDays.onchange=()=>{{let n=0;for(const item of document.querySelectorAll('[data-folder]')){{
     item.hidden=!!filterDays.value && item.dataset.folder!==filterDays.value;if(!item.hidden)n++;
