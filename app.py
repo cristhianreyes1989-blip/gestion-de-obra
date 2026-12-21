@@ -3505,7 +3505,6 @@ def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
          "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "registros", "Abrir registros"),
-        (DAILY_PATH, "Consolidados de asentamientos", "Consulta los días con ensayos registrados.", "registros", "Ver carpetas"),
         ("/concreto/disenos", "Diseños",
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
           else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
@@ -3544,8 +3543,8 @@ def daily_revision(db, day):
 
 def daily_folders(month, reports, manager):
     from calendar import monthrange
-    first = date.fromisoformat(month+"-01")
-    last = first.replace(day=monthrange(first.year,first.month)[1])
+    first = date.fromisoformat(month+"-01") if month else date.min
+    last = first.replace(day=monthrange(first.year,first.month)[1]) if month else date.max
     path = DAILY_PDF if reports else DAILY_PATH
     with connect(SAMPLES_DB) as db:
         days = dict(db.execute("""SELECT sample_date,count(*) FROM samples
@@ -3573,18 +3572,27 @@ def daily_folders(month, reports, manager):
             amount = "1 registro" if count==1 else f"{count} registros"
             heading = f"<strong>📁 {weekday} · {d:%d/%m/%Y}</strong>"
             if count:
-                heading = f'<a href="/concreto/registros?fecha={day}">{heading}<span>{amount} · Ver consolidado →</span></a>'
+                heading = f'<a href="/concreto/registros?fecha={day}">{heading}<span>{amount} · Ver registros →</span></a>'
             links.append(f'<div data-folder="{state if manager else "Con registros"}" class="day-folder">{heading}{status}{download}{generate}</div>')
     filters = ("Generado","Por actualizar","Solo archivo") if reports else ("Sin PDF guardado","Generado","Por actualizar")
     adjacent = "".join(f'<a class="back" href="{path}?mes={d:%Y-%m}">{label}</a>' for d,label in (
-        (first-timedelta(days=1),"← Anterior"),(last+timedelta(days=1),"Siguiente →")))
-    switch = f'<a class="back" href="{DAILY_PATH if reports else DAILY_PDF}?mes={month}">{"Consolidados" if reports else "Informes generales"}</a>' if manager else ""
-    note = ("Se muestra el último PDF guardado de cada fecha. Para generar un informe nuevo, abre Consolidados." if reports else
+        (first-timedelta(days=1),"← Anterior"),(last+timedelta(days=1),"Siguiente →"))) if month else ""
+    switch = f'<a class="back" href="{DAILY_PATH if reports else DAILY_PDF}?mes={month}">{"Asentamientos" if reports else "Informes generales"}</a>' if manager else ""
+    note = ("Se muestra el último PDF guardado de cada fecha. Para generar un informe nuevo, abre Asentamientos." if reports else
             "Cada carpeta reúne los ensayos registrados en esa fecha.")
     summary = (f"Informes guardados · {len(links)}" if reports else f"Días con registros · {len(links)} · Ensayos · {sum(days.values())}")
     empty = ("No hay informes generales guardados este mes." if reports else "No hay asentamientos registrados este mes.")
-    return f"""<a class="back" href="/concreto">← Concreto</a> {switch}
-    <section class="module"><h2>{month[5:]}/{month[:4]} · {summary}</h2>
+    if not reports:
+        switch = f'<a class="back" href="/concreto/registros">← Registros de asentamientos y muestras</a>'
+        if month:
+            adjacent += f'<a class="back" href="{DAILY_PATH}">Todas las fechas</a>'
+        else:
+            empty = "Todavía no hay asentamientos registrados."
+    else:
+        switch = '<a class="back" href="/concreto">← Concreto</a> '+switch
+    period = month[5:]+"/"+month[:4] if month else "Todas las fechas"
+    return f"""{switch}
+    <section class="module"><h2>{period} · {summary}</h2>
     <p>{note}</p><form class="report-actions" method="get" action="{path}">{adjacent}
     <label>Mes<input type="month" name="mes" value="{month}" required></label><button>Consultar</button>
     <label {"" if manager and links else "hidden"}>Mostrar<select id="day-filter"><option value="">Todas las carpetas</option>
@@ -3600,6 +3608,17 @@ def daily_folders(month, reports, manager):
     filterDays.onchange=()=>{{let n=0;for(const item of document.querySelectorAll('[data-folder]')){{
     item.hidden=!!filterDays.value && item.dataset.folder!==filterDays.value;if(!item.hidden)n++;
     }}document.getElementById('no-days').hidden=n>0;}};</script>"""
+
+
+def registration_start(day):
+    return f"""
+<a class="back" href="/concreto">← Concreto</a>
+<form class="concrete-start" method="get" action="/concreto/registrar">
+<input type="hidden" name="fecha" value="{day}">
+<button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
+</form>
+<a href="{DAILY_PATH}" style="display:flex;align-items:center;gap:16px;padding:22px;margin:16px 0;border-radius:18px;background:#fff4e5;border:1px solid #ffc883;text-decoration:none;color:#592700">
+<span style="font-size:38px" aria-hidden="true">📁</span><span><strong style="font-size:1.3rem">Asentamientos</strong><br>Ver todas las carpetas por fecha</span><span style="margin-left:auto">→</span></a>"""
 
 
 def concrete_history(day, saved=False, token="", username="", deleted=False):
@@ -3684,13 +3703,9 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
     </script>""" if rows else '<p>No hay pruebas ni muestras registradas para esta fecha.</p>'
     status = '<p role="status">Registro guardado.</p>' if saved else '<p role="status">Registro eliminado.</p>' if deleted else ""
     return f"""
-<a class="back" href="/concreto">Volver a Concreto</a>
-<form class="concrete-start" method="get" action="/concreto/registrar">
-<input type="hidden" name="fecha" value="{day}">
-<button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
-</form>
-<section class="module"><h2>Historial de pruebas y muestras</h2>
-<a class="back" href="{DAILY_PATH}?mes={day[:7]}">📁 Consolidados por día</a>
+<a class="back" href="/concreto/registros">Registros de asentamientos y muestras</a> /
+<a class="back" href="{DAILY_PATH}">📁 Asentamientos</a>
+<section class="module"><h2>📁 {day[8:]}/{day[5:7]}/{day[:4]}</h2>
 {('<a class="back" href="'+DAILY_PDF+'?mes='+day[:7]+'">📁 Informes generales</a>') if can_report else ""}
 {status}
 <form method="get" action="/concreto/registros" class="report-actions">
@@ -8582,11 +8597,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 if include_body:
                     self.wfile.write(row[0])
                 return
-            month = query.get("mes",[concrete_today()[:7]])[0]
-            if not valid_fundida_day(month+"-01") or month in ("0001-01","9999-12"):
+            month = query.get("mes",[concrete_today()[:7] if path==DAILY_PDF else ""])[0]
+            if month and (not valid_fundida_day(month+"-01") or month in ("0001-01","9999-12")):
                 self.send_error(400)
                 return
-            title = "Informes generales" if path==DAILY_PDF else "Consolidados de asentamientos"
+            title = "Informes generales" if path==DAILY_PDF else "Asentamientos"
             content = daily_folders(month,path==DAILY_PDF,manager)
         elif path in ("/concreto", "/concreto/registros", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
@@ -8629,7 +8644,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 title, content = "Concreto", concrete_page(token, day=day, username=username)
             else:
                 title = "Registros de asentamientos y muestras"
-                content = concrete_history(day, query.get("guardado") == ["1"], token, username, query.get("eliminado") == ["1"])
+                content = (concrete_history(day, query.get("guardado") == ["1"], token, username,
+                            query.get("eliminado") == ["1"]) if "fecha" in query else registration_start(day))
         elif path.startswith("/concreto/editar/") and "/concreto" in allowed:
             match = fullmatch(r"/concreto/editar/([0-9]{1,18})", path)
             values = load_concrete_edit(int(match[1])) if match else None
