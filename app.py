@@ -4344,31 +4344,32 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     projects = sorted({meta["obra"] for _, meta in entries if meta.get("obra")}, key=str.casefold)
     references = sorted({part for _, meta in entries for part in norm_summary(meta).split(" | ") if part})
     first, last = records[0][1], records[-1][1]
-    summary = [
-        ("Jornada", "", f"{len(entries)} mediciones de concreto fresco · {sample_total} con muestra moldeada · Horario: {first} a {last}."),
-        *((f"Rango de {MEASUREMENT_SETTINGS[method][0].lower()}", "", f"De {min(values):.2f} a {max(values):.2f} {MEASUREMENT_SETTINGS[method][1]}.")
-          for method, values in readings.items()),
-    ]
-    if projects:
-        summary.insert(0, ("Obra", "", " · ".join(projects)))
+    place = " en " + ", ".join(projects) if projects else ""
+    period = f"a las {first}" if first == last else f"entre las {first} y las {last}"
+    scope = "Se registró una medición de concreto fresco" if len(entries)==1 else f"Se registraron {len(entries)} mediciones de concreto fresco"
+    scope += f"{place} {period}. "
+    scope += ("Se documentó el moldeo de muestras en un registro." if sample_total==1 else
+              f"Se documentó el moldeo de muestras en {sample_total} registros." if sample_total else
+              "No se registró el moldeo de muestras.")
+    for method, values in readings.items():
+        metric, unit = MEASUREMENT_SETTINGS[method][:2]
+        result = (f"{min(values):.2f} {unit}" if min(values)==max(values) else
+                  f"entre {min(values):.2f} y {max(values):.2f} {unit}")
+        scope += f" El valor de {metric.lower()} fue de {result}." if min(values)==max(values) else f" Los valores de {metric.lower()} se ubicaron {result}."
+    summary = [("Jornada", "", scope)]
     if references:
         summary.append(("Normas registradas", "", " ".join(part.rstrip(".") + "." for part in references)))
     groups = {}
     for entry in entries:
         groups.setdefault(fundida_sector_key(*entry), []).append(entry)
-    summary[:0] = [
-        (f"Sector {number:02d} · Elemento y ejes", "", " · ".join(filter(None, (element, project, area))))
-        for number, (project, element, area) in enumerate(groups, 1)
-    ]
     summary.append(("Base de evaluación", "", "Cada lectura se contrasta con el objetivo y la tolerancia de su registro. El asentamiento y la expansión se presentan por separado. Los promedios por diseño son descriptivos y la revisión de conformidad se realiza por lectura."))
     inside = ratings.count("Dentro del intervalo")
     outside = ratings.count("Fuera del intervalo")
     missing = ratings.count("Sin criterio comparable")
-    summary.append((
-        "Resultado del control de consistencia", "",
-        f"{inside} dentro del intervalo, {outside} fuera y {missing} sin criterio comparable. "
-        f"Se pudieron comparar {inside + outside} de {len(entries)} registros."
-    ))
+    if outside:
+        summary.append(("Resultado del control de consistencia", "",
+                        f"Se detectaron desviaciones en {outside} de las {inside + outside} mediciones comparables. "
+                        "El detalle por sector identifica los registros que requieren revisión."))
     photo_count = sum(any(source for _, _, source in sample_photos(row[6], meta))
                       for row, meta in entries)
     field_count = sum(bool(fundida_field_finding(meta)) for _, meta in entries)
@@ -4426,7 +4427,9 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             if metadata.get("lectura_verificada") == "si":
                 rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
                              + TAPE_MARKS[metadata["escala_mm"]] + "."))
-            rows.append(("Concepto de consistencia", "", engineering_criterion(reading, metadata)))
+            criterion = engineering_criterion(reading, metadata).replace(
+                "Lectura dentro del intervalo consignado para el control de consistencia. " + ACCEPTANCE_TEXT, ACCEPTANCE_TEXT)
+            rows.append(("Concepto de consistencia", "", criterion))
             if classification == "Fuera del intervalo":
                 follow_up_record = ("Se documentó una desviación del criterio de consistencia del registro. "
                                     "El resultado original permanece en la trazabilidad del bache.")
@@ -4434,9 +4437,8 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
                 follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                     "de la fuente antes de cerrar la evaluación.")
             else:
-                follow_up_record = ("La lectura es compatible con el intervalo registrado. Su interpretación se limita "
-                                    "al ensayo de consistencia y debe vincularse con los demás controles del bache.")
-            if follow_up_record and fundida_field_finding(metadata):
+                follow_up_record = ""
+            if fundida_field_finding(metadata):
                 follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
             if follow_up_record:
                 rows.append(("Interpretación y seguimiento", "", follow_up_record))
@@ -6225,16 +6227,15 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         nonlocal y
         if not overview:
             return
-        gap = 9
-        width = (515 - gap * (len(overview) - 1)) / len(overview)
+        width = 515 / len(overview)
+        commands.append(f"{heading} rg 40 {y-18} 515 18 re f".encode())
         for index, (label, amount) in enumerate(overview):
-            x = 40 + (width + gap) * index
-            commands.append(f"{alternate} rg {x:.2f} {y-53} {width:.2f} 53 re f".encode())
-            accent = "0.62 0.17 0.12" if label == "Fuera del intervalo" and amount else "0.77 0.34 0.03"
-            commands.append(f"{accent} rg {x:.2f} {y-53} {width:.2f} 2 re f".encode())
-            commands.append(pdf_text(f"{x+9:.2f}", y-26, str(amount), 19, "F2", accent))
-            commands.append(pdf_text(f"{x+9:.2f}", y-41, label, 8, "F2"))
-        y -= 59
+            x = round(48+index*width)
+            commands.append(pdf_text(x,y-12,label,9,"F2"))
+            color = "0.72 0.10 0.06" if label=="Fuera del intervalo" and amount else "0.18 0.17 0.15"
+            commands.append(pdf_text(x,y-34,str(amount),12,"F2",color))
+        commands.append(f"{border} RG 40 {y-40} m 555 {y-40} l S".encode())
+        y -= 46
 
     def draw_resistance_chart():
         nonlocal y
@@ -6282,6 +6283,79 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     def split_report_lines(value, width):
         return [line for paragraph in value.splitlines() or [""]
                 for line in wrap(paragraph, width) or [""]]
+
+    def draw_daily_text():
+        nonlocal y
+        ink = "0.16 0.17 0.18"
+        accent = "0.66 0.26 0.02"
+        def lines(text):
+            # Conservative Helvetica advance estimates in thousandths of an em.
+            line, width = "", 0
+            for word in text.replace("″", '"').split():
+                size = sum(950 if c in "WMwm@%&" else 740 if c.isupper() else
+                           300 if c in "il.,:'!" else 590 for c in word)
+                if line and width+size+280 > 48300:
+                    yield line
+                    line, width = "", 0
+                while size > 48300:
+                    yield word[:50]
+                    word = word[50:]
+                    size = len(word)*950
+                line = (line+" "+word).strip()
+                width += size+280
+            if line:
+                yield line
+
+        def room(height):
+            nonlocal y
+            if y-height < 62:
+                start_page()
+                commands.append(pdf_text(42,y-10,title+"  /  continuación",9,"F2",accent))
+                y -= 21
+
+        bare = {"Jornada","Objeto","Criterio de evaluación","Alcance de los resultados","Base de evaluación",
+                "Cobertura de la evaluación","Concepto de consistencia","Interpretación","Interpretación y seguimiento",
+                "Consistencia del concreto fresco","Revisión de la jornada","Resultados por diseño y método",
+                "Identificación de la fundida","Trazabilidad de la mezcla","Resultado del control de consistencia"}
+        for title, rows in sections:
+            status,metric,measured,mark = card_statuses.get(title,("", "", "", None))
+            photos = cards.get(title,[])
+            height = evidence_height(photos)
+            panels = location_panels(diagrams[title]) if diagrams and title in diagrams else []
+            panel_size = 145 if len(panels)==1 and len(panels[0][1])<=1 else PLAN_HEIGHT
+            minimum = 85 + (height+24 if photos else 0) + (panel_size if panels else 0)
+            if title=="Seguimiento y cierre":
+                minimum += 115
+            if y-minimum<62:
+                start_page()
+            commands.append(pdf_text(42,y-15,title,12,"F2",accent))
+            y -= 24
+            if status:
+                value = measured.replace("″", '"')
+                alert = "ALERTA · " if status=="Fuera del intervalo" else ""
+                commands.append(pdf_text(42,y-11,f"{metric} · {value}    /    {alert}{status}",10,"F2",color_for_result(status)))
+                y -= 19
+            for panel in panels:
+                room(panel_size)
+                commands.extend(location_drawing(y,panel_size,*panel))
+                y -= panel_size+5
+            if photos:
+                room(height)
+                draw_evidence(photos,height,mark,measured,status)
+                y -= 5
+            for idx,(label,_,value) in enumerate(rows):
+                text = value if label in bare else f"{label}: {value}"
+                paragraph = [line for part in text.splitlines() for line in lines(part)]
+                reserve = 110 if title=="Seguimiento y cierre" and idx==len(rows)-1 else 0
+                if len(paragraph)<=8:
+                    room(len(paragraph)*14+reserve)
+                for i,line in enumerate(paragraph):
+                    left = len(paragraph)-i
+                    room(min(3,left)*14+(reserve if left<=3 else 0))
+                    commands.append(pdf_text(42,y-10,line,10,"F1",ink))
+                    y -= 14
+                y -= 5
+            y -= 5
 
     def draw_fundida_sections():
         nonlocal y
@@ -6441,7 +6515,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         draw_fundida_sections()
     elif fundida and not executive:
         draw_overview()
-        draw_fundida_sections()
+        draw_daily_text()
     elif fundida:
         for title, rows in sections:
             if y < 116:
