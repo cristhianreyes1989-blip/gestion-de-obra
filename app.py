@@ -232,13 +232,15 @@ class Accounts:
 MODULES = {
     "/sst": ("Preoperacionales SST", "✓"),
     "/concreto": ("Concreto", "◈"),
+    "/herramientas": ("Herramientas", "⚒"),
     "/equipos": ("Equipos", "⚙"),
     "/obra": ("Obra", "▥"),
 }
 
 MODULE_DESCRIPTIONS = {
-    "/sst": "Consulta las inspecciones por fecha y descarga el PDF diario de todos los equipos.",
+    "/sst": "Consulta las inspecciones por fecha y descarga el PDF diario de equipos y herramientas.",
     "/concreto": "Registra muestras, asentamientos y evidencia de la planta en obra.",
+    "/herramientas": "Preoperacionales de herramientas de mano por oficio.",
     "/equipos": "Consulta el estado de los equipos, completa checklists y revisa alertas.",
     "/obra": "Programa actividades, registra cortes y consolida informes de obra.",
 }
@@ -808,6 +810,8 @@ MODULE_ART = {
 
 
 def module_art(key):
+    if key == "herramientas":
+        return equipment_icon(HAND)
     return '<svg class="equipment-icon" viewBox="0 0 160 88" aria-hidden="true" focusable="false">' + MODULE_ART[key] + '</svg>'
 
 
@@ -815,6 +819,11 @@ def allowed_modules(username):
     role = role_of(username)
     if role == "sst" and username != "sst":
         return frozenset()
+    if role == "equipos":
+        with connect(DATABASE) as db:
+            row = db.execute("SELECT machine FROM users WHERE username=?", (username,)).fetchone()
+        if row and row[0] in HAND_CATALOG:
+            return frozenset({"/herramientas"})
     return MODULE_ACCESS[role]
 
 
@@ -5083,8 +5092,8 @@ def users_page(accounts, token, saved=False, error="", updated=False):
     )
     names = accounts.usernames()
     access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}" data-machine="{machines[u]}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
-    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option><option value="obra">Obra</option><option value="sst">Coordinadora SST · Solo consulta</option></select></label>'
-    areas += '<label data-equipo>Equipo asignado' + select_options("equipo", ((k,v[0]) for k,v in EQUIPMENT.items())) + '</label>'
+    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos y herramientas</option><option value="obra">Obra</option><option value="sst">Coordinadora SST · Solo consulta</option></select></label>'
+    areas += '<label data-equipo>Equipo u oficio asignado' + select_options("equipo", ((k,v[0]) for k,v in EQUIPMENT.items())) + '</label>'
     names = [u for u in names if role_of(u) in ("administrativo","concreto")]
     users = select_options("usuario_cargo", ((name, name) for name in names))
     jobs = select_options("cargo_registro", ((job, job) for job in DESIGNATIONS))
@@ -5099,7 +5108,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
 <label>Nueva contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password"></label>
 <button>Guardar acceso</button></form>
-<p>Crea una cuenta por operario y selecciona su máquina en Equipos. Al reasignarla se cerrará la sesión del operario.</p>
+<p>Crea una cuenta por operario y selecciona una máquina o un oficio en Equipos y herramientas. Al reasignarla se cerrará la sesión del operario.</p>
 <script>
 document.addEventListener('DOMContentLoaded',()=>{{
  for(const form of document.querySelectorAll('#areas,#create-lab-user')){{
@@ -5904,7 +5913,7 @@ def sst_page(day):
             continue
         calendar.append(f'<li><a href="/sst?fecha={d}#jornada">{date.fromisoformat(d):%d/%m/%Y}</a> · Registros · {count} · Alertas abiertas · {alerts} · <a href="/sst/pdf?fecha={d}">Descargar PDF</a></li>')
     rows=sst_rows(day)
-    entries=[]
+    entries={"Equipos":[], "Herramientas":[]}
     for key,ident,when,user,answers,notes,severity,action,closer,closed,operator,document,job,signed,photo,raw in rows:
         fields=json.loads(raw or "{}").get("fields",{})
         name=EQUIPMENT.get(key,(key,))[0]
@@ -5916,7 +5925,7 @@ def sst_page(day):
         all_points="".join(f'<li>{escape(label)} · <b>{CHECK_STATES[status]}</b> {escape(obs)}</li>' for label,status,obs in checks)
         details="".join(f'<li>{escape(k)} · {escape(v)}</li>' for k,v in fields.items() if v)
         follow=f'<p>Cierre · {escape(closed)} · {escape(closer or "")} · {escape(action or "")}</p>' if closed else ""
-        entries.append(f"""<article class="module">
+        entries["Herramientas" if key in HAND_CATALOG else "Equipos"].append(f"""<article class="module">
         <strong>{escape(when[11:])} · {escape(name)}</strong>
         <p>Registro {ident:05d} · {escape(operator or user)} · {escape(job or "")}</p>
         <span class="equipment-state {"critical" if severity==3 and not closed else "pending"}">{state}</span>
@@ -5924,6 +5933,7 @@ def sst_page(day):
         <details><summary>Ver los {len(checks)} puntos y datos de la inspección</summary>
         <p>Usuario · {escape(user)} · Firma · {escape(signed or "Sin firma vigente")}</p>
         <ul>{details}</ul><ol>{all_points}</ol></details></article>""")
+    groups = "".join(f'<section><h2>{label} · {len(items)}</h2>' + ("".join(items) or "<p>Sin preoperacionales para esta fecha.</p>") + "</section>" for label,items in entries.items())
     download=f'<a class="back" href="/sst/pdf?fecha={day}">Descargar todos en un PDF</a>' if rows else "<p>No hay inspecciones para esta fecha.</p>"
     return f"""<section class="module"><h2>Preoperacionales por fecha</h2>
     <p>Consulta de equipos y herramientas de mano · Solo lectura</p>
@@ -5931,7 +5941,7 @@ def sst_page(day):
     <button>Consultar</button><a href="/sst">Última jornada</a></form>
     <details><summary>Historial por fecha · {len(days)} jornadas</summary><ul class="work-list">{''.join(calendar)}</ul></details>
     </section><section id="jornada" class="module"><h2>{date.fromisoformat(day):%d/%m/%Y} · {len(rows)} {"inspección" if len(rows)==1 else "inspecciones"}</h2>
-    {download}</section>{''.join(entries)}"""
+    {download}</section>{groups}"""
 
 
 def inspection_pdf(key, identifier):
@@ -6890,6 +6900,8 @@ def save_inspection(key, form, username):
         base_fields["Formato"] = inspection_code(key)
     metadata = json.dumps(dict(fields=base_fields, groups=[g for g,*_ in equipment_points(items)]))
     if key in HAND_CATALOG:
+        if form.get("herramienta",[""])[0] not in HAND_CATALOG[key]:
+            raise ValueError("Selecciona una herramienta del oficio asignado.")
         fields_data = {"Proyecto / obra": WORK_SITE}
         for field, title in (("herramienta","Herramienta"),("inventario","Identificación"),("frente","Frente")):
             value = form.get(field, [""])[0].strip()
@@ -6986,12 +6998,14 @@ def close_alert(key, form, username):
             raise ValueError("La alerta ya se cerró o no corresponde a este equipo.")
 
 
-def equipment_overview(assigned):
+def equipment_overview(assigned, tools=False):
     if assigned == "":
         return '<section class="module"><h2>Equipo pendiente de asignación</h2><p>Solicita al administrador que asigne tu máquina en Usuarios antes de diligenciar el preoperacional.</p></section>' 
     cards = []
     with connect(EQUIPMENT_DB) as db:
         for key, (name, _) in EQUIPMENT.items():
+            if (key in HAND_CATALOG) != tools:
+                continue
             if assigned is not None and key != assigned:
                 continue
             latest = db.execute(
@@ -7020,12 +7034,12 @@ def equipment_overview(assigned):
             )
     return f"""
 <a class="back" href="/">Volver al inicio</a>
-<div id="equipment-controls" class="equipment-controls" role="group" aria-label="Filtrar equipos" hidden>
+<div id="equipment-controls" class="equipment-controls" role="group" aria-label="Filtrar preoperacionales" hidden>
 <button type="button" aria-pressed="true" data-filter="all">Todos</button>
 <button type="button" aria-pressed="false" data-filter="alerts">Con alertas críticas</button>
 </div>
-<nav id="equipment-grid" class="equipment-grid" aria-label="Equipos">{''.join(cards)}</nav>
-<p id="equipment-empty" class="equipment-empty" role="status" hidden>No hay equipos con alertas críticas activas.</p>
+<nav id="equipment-grid" class="equipment-grid" aria-label="Preoperacionales">{''.join(cards)}</nav>
+<p id="equipment-empty" class="equipment-empty" role="status" hidden>No hay alertas críticas activas.</p>
 <script>
 (() => {{
   const controls = document.getElementById('equipment-controls');
@@ -7125,10 +7139,9 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
     grouped_checklist = equipment_checklist_table(items, values)
     extras = instructions = declaration = ""
     if key in HAND_CATALOG:
-        options = "".join(f'<option value="{escape(t)}"></option>' for t in HAND_CATALOG[key])
+        options = select_options("herramienta", ((t,t) for t in HAND_CATALOG[key]),attr("herramienta")).replace("<select ", "<select required ")
         extras = f"""
-<label>Herramienta<input list="manuales" name="herramienta" required maxlength="80" placeholder="Selecciona o escribe el nombre" value="{attr('herramienta')}"></label>
-<datalist id="manuales">{options}</datalist>
+<label>Herramienta{options}</label>
 <label>Identificación<input name="inventario" required maxlength="80" placeholder="Código o marca distintiva" value="{attr('inventario')}"></label>
 <label>Frente de trabajo<input name="frente" maxlength="80" value="{attr('frente')}"></label>"""
         instructions = "<strong>Registra una herramienta manual sin motor por inspección.</strong> Si detectas una falla, retírala de uso y avisa al responsable."
@@ -7242,7 +7255,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 }})();
 </script>"""
     return f"""
-<a class="back" href="/equipos">Volver a Equipos</a>
+<a class="back" href="{'/herramientas' if key in HAND_CATALOG else '/equipos'}">Volver a {'Herramientas' if key in HAND_CATALOG else 'Equipos'}</a>
 {message}{''.join(alerts)}
 <section class="module equipment-checklist">
 {f'<div style="text-align:right;color:#984000"><small>CONTROL DE CALIDAD</small><br><strong>{inspection_code(key)}</strong></div>' if inspection_code(key) else ''}
@@ -8358,6 +8371,8 @@ class AppHandler(BaseHTTPRequestHandler):
         if target and not can_build_concrete_report(user):
             target = ""
         landing = {"concreto":"/concreto","obra":"/obra","equipos":"/equipos","sst":"/sst"}.get(role_of(user),"/")
+        if landing == "/equipos" and accounts.assigned_machine(user) in HAND_CATALOG:
+            landing = "/herramientas"
         self.redirect(target or landing, token)
 
     def respond(self, include_body):
@@ -8405,7 +8420,10 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         allowed = allowed_modules(username)
-        if any((path == route or path.startswith(route+"/")) and route not in allowed for route in MODULES):
+        # Keep existing inspection and PDF links while checking the assigned trade.
+        tool_route = path.startswith("/equipos/") and path.split("/")[2] in HAND_CATALOG
+        module_path = "/herramientas" if tool_route else path
+        if any((module_path == route or module_path.startswith(route+"/")) and route not in allowed for route in MODULES):
             self.send_error(403)
             return
         if path in (ALBUM_PATH,ALBUM_PATH+".zip"):
@@ -8484,7 +8502,10 @@ class AppHandler(BaseHTTPRequestHandler):
             title,content="Seguimiento SST",sst_page(day)
         elif path == "/equipos" and path in allowed:
             title, content = "Equipos", equipment_overview(None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username))
-        elif path.startswith("/equipos/") and "/equipos" in allowed:
+        elif path == "/herramientas" and path in allowed:
+            assigned = None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username)
+            title, content = "Herramientas", equipment_overview(assigned, tools=True)
+        elif path.startswith("/equipos/") and ("/equipos" in allowed or tool_route):
             if not self.server.accounts.permits_machine(username,path.split("/")[2]):
                 self.send_error(403)
                 return
