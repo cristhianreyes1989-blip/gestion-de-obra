@@ -7067,9 +7067,204 @@ WORK_CONCEPTS = {
 }
 
 
+FINISH_PATH = "/obra/acabados"
+FINISH_ITEMS = {
+    "Pintura y estuco": "Uniformidad de color, cubrimiento y terminación de filos",
+    "Pisos y enchapes": "Alineación, juntas, piezas y remates",
+    "Puertas y carpintería": "Ajuste, apertura, herrajes y acabado",
+    "Ventanas y vidrios": "Sellos, rayaduras, cierre y deslizamiento",
+    "Cielo raso": "Encuentros, juntas y continuidad superficial",
+    "Aparatos sanitarios": "Fijación, funcionamiento y fugas visibles",
+    "Grifería y redes": "Accionamiento, drenaje y sellado",
+    "Electricidad": "Apariencia, fijación y alineación de placas",
+    "Muebles y mesones": "Nivelación, cantos, sellos y apertura",
+    "Fachada": "Revestimiento, juntas y remates",
+    "Otros": "Especificar la revisión en las observaciones",
+}
+FINISH_FLOW = {"Pendiente": ("Por verificar",), "Por verificar": ("Cerrado", "Pendiente")}
+FINISH_RESULTS = ("Conforme","Pendiente")
+
+
+def finish_save(form, user):
+    def field(key, limit=80, required=True):
+        return work_field(form,key,limit,required)
+    result = field("resultado")
+    note = field("observacion",600,False)
+    photo = checked_photo(field("foto",500000,False))
+    key = field("registro",12,False)
+    now = local_timestamp()
+    with connect(WORK_DB) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if key:
+            row = db.execute("SELECT state,version FROM finishes WHERE id=?", (key,)).fetchone()
+            if not row or result not in FINISH_FLOW.get(row[0],()) or str(row[1]) != field("version"):
+                raise ValueError("La revisión cambió. Consulta el historial actualizado.")
+            if not note:
+                raise ValueError("Describe la intervención o la verificación.")
+            db.execute("UPDATE finishes SET state=?, version=version+1 WHERE id=?", (result,key))
+        else:
+            item = field("acabado")
+            if item not in FINISH_ITEMS or result not in FINISH_RESULTS:
+                raise ValueError("Selecciona el acabado y el resultado.")
+            due = ""
+            if result == "Pendiente":
+                due = work_date(form,"plazo")
+                if due < now[:10] or not note:
+                    raise ValueError("Describe el hallazgo y selecciona una fecha desde hoy.")
+            key = db.execute("""INSERT INTO finishes
+                (zone,unit,room,item,owner,due,state) VALUES(?,?,?,?,?,?,?)""",
+                (field("torre"),field("unidad"),field("ambiente"),item,field("responsable"),due,result)).lastrowid
+        db.execute("INSERT INTO finish_log(record,stamp,author,result,note,photo) VALUES(?,?,?,?,?,?)",
+                   (key,now,user,result,note,photo))
+    return int(key)
+
+
+def finish_page(token,query,error=""):
+    today = concrete_today()
+    with connect(WORK_DB) as db:
+        db.row_factory = Row
+        rows = db.execute("SELECT * FROM finishes ORDER BY id DESC").fetchall()
+        owners = {r[0] for r in db.execute("SELECT DISTINCT responsible FROM activities")}
+        owners.update(r["owner"] for r in rows)
+        key = query.get("id",[""])[0]
+        events = db.execute("SELECT * FROM finish_log WHERE record=? ORDER BY id",(key,)).fetchall() if key else []
+    def options(values):
+        return "".join(f'<option>{escape(v)}</option>' for v in values)
+    def late(r):
+        return r["state"] in FINISH_FLOW and r["due"] < today
+    def label(r):
+        return " · ".join(escape(r[k]) for k in ("zone","unit","room"))
+    counts = [sum(r["state"]==s for r in rows) for s in FINISH_FLOW]
+    common = f"""<input type="hidden" name="sesion" value="{escape(token)}">"""
+    evidence = """<label class="wide">Observaciones<textarea maxlength="600" name="observacion"></textarea></label>
+    <label class="wide">Evidencia · tomar o elegir foto<input type="file" accept="image/*" id="archivo">
+    <input type="hidden" name="foto"><img hidden alt="Vista previa" id="previa"></label>"""
+    output = f"""<div id="acabados"><a class="back" href="/obra">← Obra</a>
+    <section class="module"><strong>{WORK_SITE}</strong>
+    <h2>Inspección de acabados</h2><p role="alert" style="color:#ae2600">{escape(error)}</p>
+    <div class="fa-count"><span><b>{len(rows)}</b> Revisiones</span><span><b>{counts[0]}</b> Pendientes</span>
+    <span><b>{counts[1]}</b> Por verificar</span><span style="color:#a32600"><b>{sum(map(late,rows))}</b> Vencidas</span></div>
+    <p class="fa-actions"><a class="back" href="{FINISH_PATH}">Todas las inspecciones</a>
+    <a class="back" href="{FINISH_PATH}?nueva=1">＋ Nueva inspección</a>
+    <button type="button" onclick="print()">Imprimir / Guardar PDF</button></p></section>"""
+    if key:
+        r = next((x for x in rows if str(x["id"])==key),None)
+        if not r:
+            return output+"<p>Inspección no encontrada.</p></div>"
+        output += f"""<section class="module"><h2>#{key} · {r['item']}</h2>
+        <strong>{label(r)}</strong><p>{FINISH_ITEMS[r['item']]}</p>
+        <p>Responsable · {escape(r['owner'])} · {r['state']} {r['due']} {' · Vencida' if late(r) else ''}</p>"""
+        for e in events:
+            img = f'<a href="{escape(e["photo"])}" download="acabado-{key}-{e["id"]}.jpg"><img src="{escape(e["photo"])}" alt="Evidencia"></a>' if e["photo"] else ""
+            output += f"""<article><b>{e['result']}</b> · {e['stamp']} · {escape(e['author'])}
+            <p>{escape(e['note'])}</p>{img}</article>"""
+        if r["state"] in FINISH_FLOW:
+            output += f"""<form class="sample-form" method="post" action="{FINISH_PATH}">{common}
+            <input type="hidden" name="registro" value="{key}"><input type="hidden" name="version" value="{r['version']}">
+            <label>Resultado de seguimiento<select required name="resultado"><option value="">Seleccionar</option>
+            {options(FINISH_FLOW[r['state']])}</select></label>{evidence}
+            <button>Guardar seguimiento</button></form>"""
+        output += "</section>"
+    elif query.get("nueva"):
+        output += f"""<section class="module"><h2>Nueva inspección</h2>
+        <form action="{FINISH_PATH}" method="post" class="sample-form">{common}
+        <label>Torre o bloque<input required name="torre" maxlength="80" placeholder="Torre 1"></label>
+        <label>Apartamento o zona común<input required name="unidad" maxlength="80" placeholder="402"></label>
+        <label>Ambiente<input required name="ambiente" list="espacios" maxlength="80"><datalist id="espacios">
+        {options(['Sala','Comedor','Alcoba principal','Alcoba auxiliar','Cocina','Baño','Balcón','Zona de ropas','Circulación','Escaleras','Parqueadero'])}</datalist></label>
+        <label>Responsable o contratista<input required name="responsable" list="personas" maxlength="80">
+        <datalist id="personas">{options(sorted(owners))}</datalist></label>
+        <label>Acabado<select required name="acabado"><option value="">Seleccionar</option>
+        {''.join(f'<option data-guide="{v}">{k}</option>' for k,v in FINISH_ITEMS.items())}</select><small id="guia"></small></label>
+        <label>Resultado<select required name="resultado"><option value="">Seleccionar</option>{options(FINISH_RESULTS)}</select></label>
+        <label id="compromiso">Fecha de corrección<input type="date" min="{today}" name="plazo"></label>
+        {evidence}<button>Guardar inspección</button></form></section>"""
+    else:
+        output += f"""<section class="module"><h2>Historial por ubicación</h2>
+        <div class="sample-form"><label>Buscar<input id="buscar" placeholder="Torre, unidad, acabado o responsable"></label>
+        <label>Estado<select id="estado"><option value="">Todos</option>{options(['Pendiente','Por verificar','Conforme','Cerrado','Vencida'])}</select></label></div>
+        <p id="sin">Sin coincidencias. Prueba otro filtro o registra una inspección.</p>"""
+        for r in rows:
+            output += f"""<article data-state="{r['state']}" data-late="{int(late(r))}">
+            <strong>#{r['id']} · {label(r)}</strong><p>{r['item']} · {escape(r['owner'])}</p>
+            <b>{r['state']}</b> {r['due']} {'<mark>Vencida</mark>' if late(r) else ''}
+            <a class="back" href="{FINISH_PATH}?id={r['id']}">Ver seguimiento →</a></article>"""
+        output += "</section>"
+    return output + FINISH_UI
+
+
+FINISH_UI = """
+<style>
+#acabados{display:grid;gap:16px;overflow-wrap:anywhere}
+#acabados img{max-width:100%;max-height:360px;border-radius:12px}
+#acabados article{border-top:1px solid #ffd4aa;padding:18px 0;break-inside:avoid}
+#acabados article b{color:#a63e00}#acabados article a{display:block;width:fit-content;margin-top:10px}
+.fa-count{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px}
+.fa-count span{background:#fff4e6;border-radius:14px;padding:12px}
+.fa-count b{display:block;font-size:1.8rem}.fa-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+@media print{header,nav,.account,#acabados .back,.fa-actions,#acabados .sample-form{display:none!important}#acabados{display:block}}
+</style></div>
+<script>
+(()=>{
+ const root=document.querySelector('#acabados'), form=root.querySelector('form');
+ if(!form){
+  const filter=()=>{
+   let n=0;
+   for(const a of root.querySelectorAll('article[data-state]')){
+    a.hidden=!a.textContent.toLowerCase().includes(buscar.value.trim().toLowerCase()) ||
+     !!(estado.value && estado.value!==a.dataset.state && !(estado.value==='Vencida' && a.dataset.late==='1'));
+    if(!a.hidden)n++;
+   }
+   sin.hidden=n>0;
+  };
+  const buscar=root.querySelector('#buscar'),estado=root.querySelector('#estado'),sin=root.querySelector('#sin');
+  if(buscar){buscar.oninput=estado.onchange=filter;filter()}
+  return;
+ }
+ const f=form.elements, file=root.querySelector('#archivo'), preview=root.querySelector('#previa');
+ function sync(){
+  if(f.acabado)root.querySelector('#guia').textContent=f.acabado.selectedOptions[0].dataset.guide||'';
+  f.observacion.required=!!f.registro || f.resultado.value==='Pendiente';
+  if(f.plazo){
+   f.plazo.required=f.resultado.value==='Pendiente';
+   f.plazo.parentNode.style.display=f.plazo.required?'':'none';
+   f.plazo.disabled=!f.plazo.required;
+  }
+ }
+ form.onchange=sync;sync();
+ file.onchange=async()=>{
+  f.foto.value='';preview.hidden=true;file.setCustomValidity('');
+  const chosen=file.files[0];if(!chosen)return;
+  file.setCustomValidity('Procesando foto…');
+  try{
+   const img=await createImageBitmap(chosen);
+   if(file.files[0]!==chosen){img.close();return}
+   const canvas=document.createElement('canvas'),s=Math.min(1,1280/Math.max(img.width,img.height));
+   canvas.width=Math.max(1,Math.round(img.width*s));canvas.height=Math.max(1,Math.round(img.height*s));
+   canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);img.close();
+   let data;
+   for(const q of [.82,.68,.52,.36,.22]){
+    data=canvas.toDataURL('image/jpeg',q);if(data.length<=500000)break;
+   }
+   if(data.length>500000||!data.startsWith('data:image/jpeg;base64,'))throw Error();
+   preview.src=f.foto.value=data;preview.hidden=false;file.setCustomValidity('');
+  }catch(e){file.setCustomValidity('Elige otra imagen en JPG o PNG.');file.reportValidity()}
+ };
+ form.onsubmit=()=>{form.querySelector('button').disabled=true};
+})();
+</script>"""
+
+
 def init_work():
     with connect(WORK_DB) as db:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS finishes (
+                id INTEGER PRIMARY KEY, zone TEXT, unit TEXT, room TEXT, item TEXT, owner TEXT,
+                due TEXT, state TEXT, version INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS finish_log (
+                id INTEGER PRIMARY KEY, record INTEGER REFERENCES finishes(id),
+                stamp TEXT, author TEXT, result TEXT, note TEXT, photo TEXT);
+            CREATE INDEX IF NOT EXISTS finish_records ON finish_log(record);
             CREATE TABLE IF NOT EXISTS activities (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
                 area TEXT NOT NULL, responsible TEXT NOT NULL, unit TEXT NOT NULL,
@@ -7318,6 +7513,9 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
     )
     return f"""
 {messages}
+<a class="card" href="/obra/acabados" style="min-height:auto;background:linear-gradient(110deg,#fff2dd,white);gap:8px">
+<strong style="font-size:1.35rem;color:#9f4000">▦　Inspección de acabados →</strong>
+<span>Revisa ambientes, registra hallazgos y verifica las correcciones.</span></a>
 <div class="work-shortcuts report-actions">
 <a href="#actividad-form">Programar actividad</a><a href="#corte-form">Registrar corte</a>
 <a href="#novedad-form">Registrar novedad</a><a href="#informe-obra">Informe ejecutivo</a>
@@ -7646,7 +7844,7 @@ class AppHandler(BaseHTTPRequestHandler):
         modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
         recording = path == "/concreto/asentamientos" or bool(modification)
         strength = path == "/concreto/resistencias"
-        work_action = fullmatch(r"/obra/(actividad|corte|novedad)", path)
+        work_action = fullmatch(r"/obra/(actividad|corte|novedad|acabados)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar|editar|eliminar)", path)
         if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE) and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
@@ -7661,7 +7859,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if not length.isascii() or not length.isdecimal() or len(length) > 8:
             self.send_error(400)
             return
-        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 16384):
+        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 1_600_000 if path == FINISH_PATH else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 16384):
             self.send_error(413)
             return
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
@@ -7730,6 +7928,15 @@ class AppHandler(BaseHTTPRequestHandler):
             if (not username or "/obra" not in MODULE_ACCESS[role_of(username)]
                 or not compare_digest(previous_token.encode(), submitted.encode())):
                 self.send_error(403)
+                return
+            if path == FINISH_PATH:
+                try:
+                    identifier = finish_save(form, username)
+                except ValueError as error:
+                    query = {"id":form["registro"]} if form.get("registro") else {"nueva":["1"]}
+                    self.send_page(400,"Inspección de acabados",finish_page(previous_token,query,str(error)))
+                    return
+                self.redirect(f"{FINISH_PATH}?id={identifier}")
                 return
             action = work_action[1]
             try:
@@ -8070,6 +8277,8 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 status, title = 404, "Equipo no encontrado"
                 content = '<a class="back" href="/equipos">Volver a Equipos</a>'
+        elif path == FINISH_PATH:
+            title, content = "Inspección de acabados", finish_page(token,parse_qs(urlsplit(self.path).query))
         elif path in ("/obra", "/obra/informe/pdf"):
             if "/obra" not in allowed:
                 self.send_error(403)
