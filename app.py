@@ -5749,6 +5749,50 @@ EQUIPMENT[HAND] = ("Herramienta de mano", (
 ))
 
 
+PLUMBING = "herramienta-fontaneria"
+ELECTRIC = "herramienta-electricistas"
+CONCRETE_TOOLS = "herramienta-concreto"
+HAND_CATALOG = {
+    HAND: HAND_TYPES + ("Carretilla", "Nivel de burbuja", "Escuadra"),
+    PLUMBING: ("Llave de tubo", "Llave ajustable", "Cortatubos", "Tijera para PVC",
+               "Terraja manual", "Pinza de presión", "Llave de cadena", "Segueta", "Escariador"),
+    ELECTRIC: ("Alicate universal", "Alicate de corte", "Pinza de punta", "Pelacables",
+               "Crimpadora manual", "Destornillador aislado", "Guía pasacables", "Cortacables"),
+    CONCRETE_TOOLS: ("Palustre", "Llana", "Flota", "Regla de aluminio", "Pala", "Rastrillo",
+                     "Carretilla", "Canteador", "Ranurador", "Fratás"),
+}
+LEGACY_EQUIPMENT[HAND] = EQUIPMENT[HAND]
+common, general, preparation = EQUIPMENT[HAND][1]
+EQUIPMENT[HAND] = ("Herramientas de obreros generales", (common, general, preparation))
+EQUIPMENT[PLUMBING] = ("Herramientas de fontanería", (common, ("Fontanería", (
+    "!?Mordazas y dientes de las llaves íntegros, sin desgaste ni deslizamiento",
+    "!?Tornillo de ajuste y guías sin juego excesivo ni atascos",
+    "!?Disco, cuchilla y rodillos del cortatubos firmes y sin mellas",
+    "!?Tijera para PVC con pivote, trinquete y seguro en buen estado",
+    "!?Dados de la terraja completos y sujetos al portadados",
+    "!?Cadena, pasadores y uniones sin deformaciones",
+    "!?Hoja de segueta firme y arco sin fisuras",
+)), preparation))
+EQUIPMENT[ELECTRIC] = ("Herramientas de electricistas", (common, ("Electricidad", (
+    "!?Recubrimiento aislante de los mangos sin cortes ni desprendimientos",
+    "!?Marcación de aislamiento legible cuando lo exige la tarea",
+    "!?Mordazas y articulaciones alineadas, sin holgura",
+    "!?Filos del cortacables y pelacables sin mellas",
+    "!?Matrices de crimpado firmes y mecanismo de liberación funcional",
+    "!?Punta y vástago de destornillador sin desgaste ni deformación",
+    "!?Guía pasacables sin quiebres, con terminal firme",
+)), preparation))
+EQUIPMENT[CONCRETE_TOOLS] = ("Herramientas de concreto", (common, ("Concreto", (
+    "!Sin concreto endurecido que afecte el agarre o el acabado",
+    "!?Mangos, cabos y anclajes firmes y sin fisuras",
+    "!?Llanas, palustres y flotas con base uniforme y sin rebabas",
+    "!?Regla recta, sin abolladuras en la cara de trabajo",
+    "!?Pala y rastrillo con hojas o dientes firmes, sin deformaciones",
+    "!?Canteador y ranurador sin daños en el perfil",
+    "!?Carretilla con batea, bastidor, rueda, eje y apoyos firmes",
+)), preparation))
+
+
 def hand_label(raw):
     fields = json.loads(raw or "{}").get("fields", {})
     return " · ".join(fields[k] for k in ("Herramienta", "Identificación", "Frente") if fields.get(k))
@@ -5782,7 +5826,13 @@ def equipment_icon(key):
         return f'<g transform="translate({x} {y}) scale({r/14})"><circle r="14" fill="#344451"/><circle r="11" fill="none" stroke="#61717d" stroke-width="3" stroke-dasharray="3 3"/><circle r="7" fill="#ff9a30"/><circle r="3" fill="#fff0d8"/></g>'
     cab='<path fill="#354653" d="M43 49l5-29h30l10 29z"/><path fill="#a7d2db" d="M49 44l4-20h11v20zm19-20h7l7 20H68z"/><path fill="#e9f7f7" d="M53 24h9L50 37z"/><rect x="46" y="17" width="34" height="5" rx="2"/>'
     vents='<path d="M0 0h15M0 4h15M0 8h15" stroke="#713e27" stroke-width="2"/>'
-    if key==HAND:
+    if key == PLUMBING:
+        art = '<path d="M24 72V35Q24 16 43 16H78" fill="none" stroke="#536975" stroke-width="17"/><path d="M12 62h24v10H12zM65 4h12v24H65z"/><g transform="rotate(29 106 43)"><rect x="98" y="24" width="16" height="63" rx="6"/><path fill="#374e59" d="M81 4h34v33H81v-9h21V14H81z"/><path stroke="#ffb95b" stroke-width="4" d="M106 49v25"/></g>'
+    elif key == ELECTRIC:
+        art = '<path d="M82 4L52 46H75L63 84L105 32H83L97 4Z" fill="#ffb51b" stroke="#db6900" stroke-width="3"/><path stroke="#465864" stroke-width="8" fill="none" d="M25 11L43 49M45 11L27 49M122 8v45"/><path stroke="#f47418" stroke-width="12" d="M25 48L14 76M44 48L52 76M122 45v32"/><circle cx="35" cy="34" r="5" fill="#ccc"/>'
+    elif key == CONCRETE_TOOLS:
+        art = '<path d="M9 58L103 35L151 53L57 79Z" fill="#526470"/><path d="M9 53L103 30L151 48L57 74Z" fill="#afc1c9"/><path d="M50 55V33L104 20V41" fill="none" stroke="#394e59" stroke-width="7"/><path d="M45 32L106 17" stroke="#ee7116" stroke-width="17"/>'
+    elif key in HAND_CATALOG:
         art = ('<g transform="rotate(38 80 44)"><rect x="54" y="13" width="12" height="82" rx="5" fill="#ac5219"/>'
                '<rect x="52" y="52" width="16" height="43" rx="6"/><path d="M38 6h33q12 1 18 15L71 15l-5 8H48V18H38z" fill="#405563"/>'
                '<path d="M56 64h8m-8 8h8m-8 8h8" stroke="#ac5219" stroke-width="3"/></g>'
@@ -5858,7 +5908,7 @@ def sst_page(day):
     for key,ident,when,user,answers,notes,severity,action,closer,closed,operator,document,job,signed,photo,raw in rows:
         fields=json.loads(raw or "{}").get("fields",{})
         name=EQUIPMENT.get(key,(key,))[0]
-        if key==HAND:
+        if key in HAND_CATALOG:
             name+=" · "+hand_label(raw)
         state="Alerta cerrada" if severity==3 and closed else INSPECTION_STATES[severity][0]
         checks=list(check_answers(answers))
@@ -5943,7 +5993,7 @@ def inspection_document(key, identifier, row, batch=None):
     return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
-                         single_page=key in ("domat",HAND), inspection_header=header_fields, batch=batch)
+                         single_page=key=="domat" or key in HAND_CATALOG, inspection_header=header_fields, batch=batch)
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
@@ -6839,7 +6889,7 @@ def save_inspection(key, form, username):
     if key == "domat":
         base_fields["Formato"] = inspection_code(key)
     metadata = json.dumps(dict(fields=base_fields, groups=[g for g,*_ in equipment_points(items)]))
-    if key == HAND:
+    if key in HAND_CATALOG:
         fields_data = {"Proyecto / obra": WORK_SITE}
         for field, title in (("herramienta","Herramienta"),("inventario","Identificación"),("frente","Frente")):
             value = form.get(field, [""])[0].strip()
@@ -6953,7 +7003,7 @@ def equipment_overview(assigned):
             ).fetchone()[0]
             if active:
                 label, style = f"Alertas críticas activas: {active}", "critical"
-            elif key == HAND and latest:
+            elif key in HAND_CATALOG and latest:
                 label, style = "Consultar inspecciones por herramienta", "pending"
             elif latest and latest[0] == 3:
                 label, style = "Última alerta cerrada", "pending"
@@ -7068,14 +7118,14 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 <div><button type="submit">Registrar intervención y cerrar alerta</button></div>
 </form>"""
         alerts.append(f'<section class="module equipment-alert" role="alert">'
-                      f'<h2>Intervención inmediata</h2><p>{escape(date)} {escape(hand_label(raw_tool)) if key==HAND else ""}</p><ul>{findings}</ul>'
+                      f'<h2>Intervención inmediata</h2><p>{escape(date)} {escape(hand_label(raw_tool)) if key in HAND_CATALOG else ""}</p><ul>{findings}</ul>'
                       f'<p class="notes">{escape(notes)}</p>'
                       '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
                       f'{close_form}</section>')
     grouped_checklist = equipment_checklist_table(items, values)
     extras = instructions = declaration = ""
-    if key == HAND:
-        options = "".join(f'<option value="{escape(t)}"></option>' for t in HAND_TYPES)
+    if key in HAND_CATALOG:
+        options = "".join(f'<option value="{escape(t)}"></option>' for t in HAND_CATALOG[key])
         extras = f"""
 <label>Herramienta<input list="manuales" name="herramienta" required maxlength="80" placeholder="Selecciona o escribe el nombre" value="{attr('herramienta')}"></label>
 <datalist id="manuales">{options}</datalist>
@@ -7137,7 +7187,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                 <p>El original firmado queda en auditoría. La corrección se atribuye al administrador.</p>
                 <form class="check-form" method="post" action="/equipos/{key}/editar">{equipment_checklist_table(original,previous)}
                 <label>Novedades<textarea name="novedades" maxlength="2000">{escape(notes)}</textarea></label>{common}<button>Guardar corrección</button></form></section>'''
-        records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(hand_label(raw_data))+" · " if key==HAND else ""}{escape(when)} · {escape(reviewer)} · {label}</summary>'
+        records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(hand_label(raw_data))+" · " if key in HAND_CATALOG else ""}{escape(when)} · {escape(reviewer)} · {label}</summary>'
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
                        f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}{controls}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
@@ -7857,7 +7907,9 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
     equipment_rows = []
     open_alerts = 0
     for identifier, key, reviewed, answers, notes, severity, action, closed_at, raw_tool in equipment:
-        name = hand_label(raw_tool) if key == HAND else EQUIPMENT.get(key, (key,))[0]
+        name = EQUIPMENT.get(key, (key,))[0]
+        if key in HAND_CATALOG:
+            name += " · " + hand_label(raw_tool)
         detail = f"{name}. {INSPECTION_STATES[severity][0]}."
         if severity == 3:
             if closed_at and closed_at[:10] <= end:
