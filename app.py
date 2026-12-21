@@ -654,7 +654,10 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
   .login-screen { background:radial-gradient(ellipse at 18% 18%,#ffdfb8 0,transparent 60%),linear-gradient(140deg,#fff5e9,#fff 65%,#ffe9cf); }
   .login-screen main { width:min(100%,30rem); }
   .login-shell { border:0; border-top:4px solid var(--gold); border-radius:1.3rem; box-shadow:0 25px 65px #76340024; }
-  .login-brand { gap:.9rem; padding:0 0 .8rem; border-bottom:1px solid var(--line); font-size:1.15rem; }
+  .site-brand .site-logo, .login-brand .site-logo { width:clamp(112px,35vw,168px);height:auto;aspect-ratio:214/65;object-fit:contain;border:none;border-radius:0; }
+  .login-brand .site-logo { width:min(100%,202px); }
+  .site-brand,.login-brand { flex-wrap:wrap; }
+  .login-brand { justify-content:center; gap:.9rem; padding:0 0 .8rem; border-bottom:1px solid var(--line); font-size:1.15rem; }
   .login-shell .login-submit { min-height:3rem; }
   @media (min-width:64rem) {
     .app-screen { display:grid; grid-template-columns:minmax(11rem,13.5rem) minmax(0,1fr); grid-template-rows:auto 1fr; }
@@ -861,7 +864,7 @@ def loconstruimos_logo(css_class):
 
 
 def page(title, content, navigation="", account="", login=False, concrete=False):
-    logo = loconstruimos_logo("site-logo") if concrete else cr_logo("site-logo")
+    logo = loconstruimos_logo("site-logo")
     brand = logo + "<span>Gestión de Obra</span>"
     header = f'<header><a class="site-brand" href="/">{brand}</a></header>'
     heading = f"<h1>{title}</h1>"
@@ -6197,7 +6200,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     card_statuses = card_statuses or {}
     fundida = identifier is None
     resistance_report = resistance_chart is not None
-    company_logo = bool(inspection_signature) or (fundida and not executive) or resistance_report
+    company_logo = True
     report_title = ("Informe de resistencias" if resistance_report else "Informe ejecutivo de obra" if executive else
                     "Informe diario de fundida" if fundida else INSPECTION_TITLE)
     if claim: report_title=CLAIM_TITLE
