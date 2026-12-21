@@ -2288,12 +2288,12 @@ COMPACT_SCRIPT = """
         const scale = Math.min(1, side / Math.max(width, height));
         canvas.width = Math.max(1, Math.round(width * scale));
         const imageHeight = Math.max(1, Math.round(height * scale));
-        canvas.height = imageHeight + (stamp ? Math.ceil(canvas.width*.22) : 0);
+        canvas.height = imageHeight;
         context.fillStyle = '#fff';
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.imageSmoothingQuality = 'high';
         context.drawImage(source, 0, 0, canvas.width, imageHeight);
-        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp);
+        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp,await stampLogo());
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
         if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
         if (blob.size > limit) {
@@ -2319,28 +2319,58 @@ PHOTO_SCRIPT = """
 <script>
 (() => {
 """ + COMPACT_SCRIPT + """
-  function drawEvidenceStamp(ctx,w,y,lines){
+  async function stampLogo(){
+    const logo=document.querySelector('img.site-logo');
+    if(!logo.complete || !logo.naturalWidth) await logo.decode();
+    return logo;
+  }
+  function drawEvidenceStamp(ctx,w,h,data,logo){
     ctx.save();
-    ctx.translate(0,y);
-    ctx.scale(w/1000,w/1000);
-    ctx.fillStyle='#253543';ctx.fillRect(0,0,1000,225);
-    ctx.fillStyle='#ff861e';ctx.fillRect(0,0,12,225);
-    ctx.fillStyle='#ffb05e';ctx.font='bold 30px sans-serif';
-    ctx.fillText(lines[0],34,40,936);
-    ctx.fillStyle='#fff';ctx.font='bold 35px sans-serif';
-    ctx.fillText(lines[1],34,85,936);
-    ctx.font='bold 32px sans-serif';
-    const parts=[''];
-    for(const ch of lines[2]){
-      if(ctx.measureText(parts[parts.length-1]+ch).width>930)parts.push('');
-      parts[parts.length-1]+=ch;
+    const width=Math.min(w*.51,h*.58);
+    ctx.fillStyle='#fff';
+    ctx.fillRect(w-width,0,width,width*.29);
+    ctx.drawImage(logo,w-width*.96,width*.01,width*.92,width*.27);
+    const size=Math.min(w*.031,h*.036);
+    const margin=w*.014;
+    ctx.font=size+'px Arial, sans-serif';
+    ctx.textAlign='right';
+    const rows=data.slice(0,4).filter(Boolean);
+    let text='';
+    for(const word of data[4].split(' ')){
+      if(text && ctx.measureText(text+' '+word).width>w-2*margin){
+        rows.push(text);text='';
+      }
+      text+=(text?' ':'')+word;
     }
-    const step=84/Math.max(2,parts.length);
-    ctx.save();ctx.translate(34,96);ctx.scale(1,step/42);
-    parts.forEach((part,i)=>ctx.fillText(part,0,31+i*42,936));
+    rows.push(text,data[5],data[6]);
+    const step=Math.min(size*1.16,h*.34/rows.length);
+    const gradient=ctx.createLinearGradient(0,h-step*(rows.length+1.4),0,h);
+    gradient.addColorStop(0,'rgba(0,0,0,0)');
+    gradient.addColorStop(1,'rgba(0,0,0,.29)');
+    ctx.fillStyle=gradient;
+    ctx.fillRect(0,h-step*(rows.length+1.4),w,step*(rows.length+1.4));
+    ctx.font=(step/1.16)+'px Arial, sans-serif';
+    ctx.shadowColor='rgba(0,0,0,.95)';
+    ctx.shadowBlur=size*.11;ctx.shadowOffsetY=size*.045;
+    ctx.fillStyle='white';
+    rows.forEach((line,i)=>ctx.fillText(line,w-margin,h-step*(rows.length-i-.7),w-2*margin));
     ctx.restore();
-    ctx.fillStyle='#d5e2e8';ctx.font='27px sans-serif';ctx.fillText(lines[3],34,207,936);
-    ctx.restore();
+  }
+  let counter=0;
+  function nextPhoto(){
+    counter++;
+    try{
+      counter=Math.max(counter,(Number(localStorage.getItem('obra.indiceFoto'))||0)+1);
+      localStorage.setItem('obra.indiceFoto',String(counter));
+    }catch{}
+    return counter;
+  }
+  const address=document.getElementById('photo-address');
+  const city=document.getElementById('photo-city');
+  const region=document.getElementById('photo-region');
+  for(const input of [address,city,region]){
+    try{input.value=localStorage.getItem('obra.'+input.id)??input.value;}catch{}
+    input.addEventListener('change',()=>{try{localStorage.setItem('obra.'+input.id,input.value.trim());}catch{}});
   }
   const submit = document.getElementById('guardar');
   const pending = new Set();
@@ -2351,15 +2381,17 @@ PHOTO_SCRIPT = """
     const placeholder = card.querySelector('[data-photo-placeholder]');
     const status = card.querySelector('.photo-status');
     const remove = card.querySelector('[data-remove]');
-    let version = 0, original=null, instant='', previous='', timer;
+    let version = 0, original=null, instant='', index=0, previous='', timer;
     const form=submit.form;
     function details(){
       const f=form.elements;
       const type=f.tipo_concreto.selectedOptions[0]?.textContent || 'Concreto';
       const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
       const location=document.getElementById('identificacion-elemento').value.trim();
-      return [instant, type+' · '+(f.mezcla.value || 'Diseño sin seleccionar'),
-              location || 'Elemento y ejes pendientes',site+' · '+card.querySelector('legend').textContent.trim()];
+      const title=card.querySelector('legend').textContent.replace(/^Foto de /i,'');
+      const label=[f.mezcla.value,type,title,location].filter(Boolean).join(' · ').toLocaleUpperCase('es');
+      return [instant,address.value.trim(),city.value.trim(),region.value.trim(),label,
+              site.toLocaleUpperCase('es'),'Número de índice: '+index];
     }
     function refresh(){
       if(!original || JSON.stringify(details())===previous)return;
@@ -2385,7 +2417,9 @@ PHOTO_SCRIPT = """
       if (!file) return;
       clearTimeout(timer);
       original=file;
-      instant=(input.hasAttribute('capture')?'Cámara':'Galería · carga')+'  |  '+new Date(Date.now()+Number(form.dataset.clockOffset)).toLocaleString('es-CO',{timeZone:'America/Bogota',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})+' · COL';
+      index=nextPhoto();
+      const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
+      instant=(input.hasAttribute('capture')?'':'Carga · ')+moment.toLocaleDateString('es-CO',{timeZone:'America/Bogota',day:'numeric',month:'short',year:'numeric'})+' '+moment.toLocaleTimeString('es-CO',{timeZone:'America/Bogota',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
       input.value='';
       render(file,true);
     });
@@ -4611,6 +4645,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <input type="hidden" name="tolerancia" value="{escape(shown_tolerance, quote=True)}"></label>
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 
+<details class="wide sample-group"><summary>Marca de agua automática · Ubicación de la obra</summary>
+<p>Verifica la ubicación antes de fotografiar. Se guarda en este navegador junto con el consecutivo de fotos. En fotos de galería se indica la hora de carga.</p>
+<label>Dirección<input id="photo-address" maxlength="90" placeholder="Dirección de la obra (opcional)"></label>
+<label>Ciudad<input id="photo-city" maxlength="60" value="Ibagué"></label>
+<label>Departamento<input id="photo-region" maxlength="60" value="Tolima"></label>
+</details>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
 {diameter_editor(1,values)}
 <div class="wide" id="foto-segunda" hidden>
