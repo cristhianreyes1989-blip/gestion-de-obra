@@ -2041,6 +2041,8 @@ def photo_control(key, title, value=""):
 <button type="button" class="photo-remove" data-remove {'hidden' if not value else ''}>Quitar foto</button>
 </div>
 <input type="hidden" name="{key}" value="{encoded}">
+<button type="button" data-download-photo hidden>Guardar foto en el celular</button>
+<small data-download-info hidden>Busca el JPG en Descargas. Si cambias los datos, vuelve a descargar la foto actualizada.</small>
 <p class="photo-status" role="status">{"Fotografía adjunta." if value else "Aún no hay foto adjunta."}</p>
 </fieldset>
 """
@@ -2381,6 +2383,23 @@ PHOTO_SCRIPT = """
     const placeholder = card.querySelector('[data-photo-placeholder]');
     const status = card.querySelector('.photo-status');
     const remove = card.querySelector('[data-remove]');
+    const download=card.querySelector('[data-download-photo]');
+    const info=card.querySelector('[data-download-info]');
+    let photoDate='', automatic=false;
+    download.hidden=info.hidden=!encoded.value;
+    function saveLocal(){
+      if(!encoded.value.startsWith('data:image/jpeg;base64,'))return;
+      const link=document.createElement('a');
+      const kind=card.querySelector('legend').textContent.trim().normalize('NFD')
+        .replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9]+/g,'-');
+      link.href=encoded.value;
+      link.download=['Altos-de-ValleVerde',kind,photoDate || form.elements.fecha.value,index || 'registro'].join('-')+'.jpg';
+      link.target='_blank';
+      link.rel='noopener';
+      document.body.appendChild(link);
+      try{ link.click(); }finally{ link.remove(); }
+    }
+    download.addEventListener('click',saveLocal);
     let version = 0, original=null, instant='', index=0, previous='', timer;
     const form=submit.form;
     function details(){
@@ -2396,11 +2415,13 @@ PHOTO_SCRIPT = """
     function refresh(){
       if(!original || JSON.stringify(details())===previous)return;
       clearTimeout(timer);
+      download.disabled=true;
       pending.add(card);submit.disabled=true;
       timer=setTimeout(()=>render(original,false),300);
     }
     form.addEventListener('identificationchange',refresh);
     remove.addEventListener('click', () => {
+      automatic=false;download.hidden=info.hidden=true;
       version++;clearTimeout(timer);original=null;previous='';
       pending.delete(card);
       submit.disabled = pending.size > 0;
@@ -2417,8 +2438,10 @@ PHOTO_SCRIPT = """
       if (!file) return;
       clearTimeout(timer);
       original=file;
+      automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
+      photoDate=new Date(moment.getTime()-5*3600000).toISOString().slice(0,19).replace(/:/g,'-');
       instant=(input.hasAttribute('capture')?'':'Carga · ')+moment.toLocaleDateString('es-CO',{timeZone:'America/Bogota',day:'numeric',month:'short',year:'numeric'})+' '+moment.toLocaleTimeString('es-CO',{timeZone:'America/Bogota',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
       input.value='';
       render(file,true);
@@ -2451,6 +2474,13 @@ PHOTO_SCRIPT = """
           pending.delete(card);
           submit.disabled = pending.size > 0;
           refresh();
+          if(encoded.value && !pending.has(card)){
+            download.hidden=info.hidden=download.disabled=false;
+            if(automatic){
+              automatic=false;
+              try{saveLocal();}catch{status.textContent+=' · Usa el botón para descargar el JPG.';}
+            }
+          }
         }
       }
     }
