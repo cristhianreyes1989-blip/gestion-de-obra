@@ -5602,6 +5602,38 @@ PRE_NOTES = {'minicargador': ['1. Compruebe el estado del cinturón de seguridad
                 'hasta su corrección y liberación por el responsable.']}
 
 
+HAND = "herramienta-manual"
+HAND_TYPES = ("Martillo", "Maceta", "Almádena", "Cincel", "Puntero", "Palanca", "Alicate",
+              "Llave ajustable", "Llave fija", "Destornillador", "Serrucho", "Segueta",
+              "Flexómetro", "Pala", "Pica", "Barra", "Palustre", "Llana", "Tenaza", "Cúter")
+EQUIPMENT[HAND] = ("Herramienta de mano", (
+    ("Estado general", (
+        "!Herramienta adecuada para la tarea y el material",
+        "!Cuerpo sin grietas, roturas, deformaciones ni corrosión que afecte su uso",
+        "!Superficie de agarre limpia, seca y sin residuos resbaladizos",
+        "!Sin modificaciones ni reparaciones improvisadas",
+    )),
+    ("Componentes según la herramienta", (
+        "!?Mango o cabo firme, sin fisuras, astillas ni holguras",
+        "!?Cabeza, cuñas y fijaciones ajustadas, sin riesgo de desprendimiento",
+        "!?Superficies de golpe sin rebabas ni ensanchamiento por impactos",
+        "!?Filos, puntas, hojas o dientes íntegros y firmes",
+        "!?Mordazas sin desgaste ni apertura que permita deslizamientos",
+        "!?Articulaciones, seguros y mecanismos de ajuste funcionan sin atascarse",
+        "!?Protectores y fundas en buen estado",
+    )),
+    ("Preparación para la tarea", (
+        "!Área de trabajo despejada y elementos de protección requeridos disponibles y en buen estado",
+        "!Transporte y almacenamiento seguros para la herramienta",
+    )),
+))
+
+
+def hand_label(raw):
+    fields = json.loads(raw or "{}").get("fields", {})
+    return " · ".join(fields[k] for k in ("Herramienta", "Identificación", "Frente") if fields.get(k))
+
+
 def equipment_points(groups):
     for system, components in groups:
         for component in components:
@@ -5630,7 +5662,13 @@ def equipment_icon(key):
         return f'<g transform="translate({x} {y}) scale({r/14})"><circle r="14" fill="#344451"/><circle r="11" fill="none" stroke="#61717d" stroke-width="3" stroke-dasharray="3 3"/><circle r="7" fill="#ff9a30"/><circle r="3" fill="#fff0d8"/></g>'
     cab='<path fill="#354653" d="M43 49l5-29h30l10 29z"/><path fill="#a7d2db" d="M49 44l4-20h11v20zm19-20h7l7 20H68z"/><path fill="#e9f7f7" d="M53 24h9L50 37z"/><rect x="46" y="17" width="34" height="5" rx="2"/>'
     vents='<path d="M0 0h15M0 4h15M0 8h15" stroke="#713e27" stroke-width="2"/>'
-    if key=='minicargador':
+    if key==HAND:
+        art = ('<g transform="rotate(38 80 44)"><rect x="54" y="13" width="12" height="82" rx="5" fill="#ac5219"/>'
+               '<rect x="52" y="52" width="16" height="43" rx="6"/><path d="M38 6h33q12 1 18 15L71 15l-5 8H48V18H38z" fill="#405563"/>'
+               '<path d="M56 64h8m-8 8h8m-8 8h8" stroke="#ac5219" stroke-width="3"/></g>'
+               '<g transform="rotate(-43 80 44)"><path d="M73 20a16 16 0 0 1 0-29V9h14V-9a16 16 0 0 1 0 29v51a12 12 0 1 1-14 0z" fill="#566e7a"/>'
+               '<path d="M80 25v41" stroke="#b7c7cb" stroke-width="5"/><circle cx="80" cy="81" r="6" fill="#ffdeac"/></g>')
+    elif key=='minicargador':
         art=cab+f'<path d="M18 37h25l9 16h36l13 14H22z"/><g transform="translate(23 43)">{vents}</g><path d="M35 28L94 53l18 16" stroke="#ad4f19" stroke-width="11" fill="none"/><path d="M35 25L94 50l18 16" stroke="#ffab3d" stroke-width="7" fill="none"/><path fill="#475864" d="M106 48l12 16 30 12h-39z"/><circle cx="35" cy="26" r="4" fill="#425663"/>'+wheel(38)+wheel(82)
     elif key=='telehandler':
         art='<path d="M16 47L104 10l4 10-86 37z"/><path fill="#475864" d="M103 12l30-10 3 7-30 10zM132 5h5v36h20v3h-25z"/>'+cab+'<path d="M12 43h29l8 6h45l17 12-7 8H12z"/><path fill="#ffbe54" d="M14 44h25l6 7H14z"/>'+wheel(30,66,16)+wheel(93,66,16)
@@ -5678,7 +5716,7 @@ def inspection_pdf(key, identifier):
         )
     sections = [
         ("Datos de la inspección", [
-            ("Máquina", "", machine),
+            ("Equipo", "", machine),
             ("Fecha y hora", "", when),
             *[(k, "", v) for k, v in pre.get("fields", {}).items() if v and k != "Formato" and (k != "Proyecto / obra" or len(v)>57)],
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
@@ -5706,7 +5744,7 @@ def inspection_pdf(key, identifier):
     return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
-                         single_page=key == "domat", inspection_header=pre.get("fields", {}))
+                         single_page=key in ("domat",HAND), inspection_header=pre.get("fields", {}))
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
@@ -6520,6 +6558,14 @@ def inspection_answers(form, items):
 def save_inspection(key, form, username):
     _, items = EQUIPMENT[key]
     metadata = json.dumps(dict(fields={"Proyecto / obra": WORK_SITE}, groups=[g for g,*_ in equipment_points(items)]))
+    if key == HAND:
+        fields_data = {"Proyecto / obra": WORK_SITE}
+        for field, title in (("herramienta","Herramienta"),("inventario","Identificación"),("frente","Frente")):
+            value = form.get(field, [""])[0].strip()
+            if len(value)>80 or (field != "frente" and not value):
+                raise ValueError(f"Revisa el campo {title}. Máximo 80 caracteres.")
+            fields_data[title]=value
+        metadata=json.dumps(dict(fields=fields_data,groups=[g for g,*_ in equipment_points(items)]))
     if key in PRE_FORMATS:
         code, fields = PRE_FORMATS[key]
         fields_data = {"Formato": code + " · V01"}
@@ -6626,6 +6672,8 @@ def equipment_overview(assigned):
             ).fetchone()[0]
             if active:
                 label, style = f"Alertas críticas activas: {active}", "critical"
+            elif key == HAND and latest:
+                label, style = "Consultar inspecciones por herramienta", "pending"
             elif latest and latest[0] == 3:
                 label, style = "Última alerta cerrada", "pending"
             elif latest:
@@ -6713,7 +6761,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
     if username:
         with connect(EQUIPMENT_DB) as db:
             active = db.execute("""
-                SELECT id, reviewed_at, notes, answers FROM inspections
+                SELECT id, reviewed_at, notes, answers, pre_data FROM inspections
                 WHERE equipment = ? AND severity = 3 AND closed_at IS NULL ORDER BY id DESC
             """, (key,)).fetchall()
             history = db.execute("""
@@ -6724,7 +6772,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
             """, (key, day, day)).fetchall()
     token_input = f'<input type="hidden" name="sesion" value="{escape(token, quote=True)}">'
     alerts = []
-    for identifier, date, notes, answers in active:
+    for identifier, date, notes, answers, raw_tool in active:
         findings = "".join(
             f'<li>{escape(label)}{": " + escape(obs) if obs else ""}</li>'
             for label, state, obs in check_answers(answers) if state == "critical"
@@ -6739,12 +6787,20 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 <div><button type="submit">Registrar intervención y cerrar alerta</button></div>
 </form>"""
         alerts.append(f'<section class="module equipment-alert" role="alert">'
-                      f'<h2>Intervención inmediata</h2><p>{escape(date)}</p><ul>{findings}</ul>'
+                      f'<h2>Intervención inmediata</h2><p>{escape(date)} {escape(hand_label(raw_tool)) if key==HAND else ""}</p><ul>{findings}</ul>'
                       f'<p class="notes">{escape(notes)}</p>'
                       '<p>Informa al responsable de mantenimiento y sigue el procedimiento de seguridad de la obra.</p>'
                       f'{close_form}</section>')
     grouped_checklist = equipment_checklist_table(items, values)
     extras = instructions = declaration = ""
+    if key == HAND:
+        options = "".join(f'<option value="{escape(t)}"></option>' for t in HAND_TYPES)
+        extras = f"""
+<label>Herramienta<input list="manuales" name="herramienta" required maxlength="80" placeholder="Selecciona o escribe el nombre" value="{attr('herramienta')}"></label>
+<datalist id="manuales">{options}</datalist>
+<label>Identificación<input name="inventario" required maxlength="80" placeholder="Código o marca distintiva" value="{attr('inventario')}"></label>
+<label>Frente de trabajo<input name="frente" maxlength="80" value="{attr('frente')}"></label>"""
+        instructions = "<strong>Registra una herramienta manual sin motor por inspección.</strong> Si detectas una falla, retírala de uso y avisa al responsable."
     if key in PRE_FORMATS:
         code, fields = PRE_FORMATS[key]
         extras = "".join(f'<label>{field}<input name="pre{i}" maxlength="120" value="{attr(f"pre{i}")}" {"required" if i==0 else ""}></label>' for i,field in enumerate(fields) if i)
@@ -6800,7 +6856,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
                 <p>El original firmado queda en auditoría. La corrección se atribuye al administrador.</p>
                 <form class="check-form" method="post" action="/equipos/{key}/editar">{equipment_checklist_table(original,previous)}
                 <label>Novedades<textarea name="novedades" maxlength="2000">{escape(notes)}</textarea></label>{common}<button>Guardar corrección</button></form></section>'''
-        records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(when)} · {escape(reviewer)} · {label}</summary>'
+        records.append(f'<details {"open" if editing==str(identifier) else ""}><summary>{escape(hand_label(raw_data))+" · " if key==HAND else ""}{escape(when)} · {escape(reviewer)} · {label}</summary>'
                        f'<p>{operator_details}</p><p>{signature}</p><a href="/equipos/{key}/pdf/{identifier}">Descargar PDF</a>'
                        f'<ul>{points}</ul><p class="notes">{escape(notes) or "Sin novedades."}</p>{closure}{controls}</details>' )
     message = f'<p role="status" class="{"error" if error else ""}">{escape(feedback)}</p>' if feedback else ""
@@ -7268,7 +7324,7 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
             """, (start,end)).fetchall()
         with connect(EQUIPMENT_DB) as db:
             equipment = db.execute("""
-                SELECT id,equipment,reviewed_at,answers,notes,severity,action,closed_at FROM inspections
+                SELECT id,equipment,reviewed_at,answers,notes,severity,action,closed_at,pre_data FROM inspections
                 WHERE substr(reviewed_at,1,10) BETWEEN ? AND ? OR
                     (severity=3 AND substr(reviewed_at,1,10) <= ?
                         AND (closed_at IS NULL OR substr(closed_at,1,10) >= ?))
@@ -7321,8 +7377,8 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
         concrete_rows.append((f"Concreto {identifier:05d} · {day} {hour}", "", " ".join([detail, *filter(None, extras)])))
     equipment_rows = []
     open_alerts = 0
-    for identifier, key, reviewed, answers, notes, severity, action, closed_at in equipment:
-        name = EQUIPMENT.get(key, (key,))[0]
+    for identifier, key, reviewed, answers, notes, severity, action, closed_at, raw_tool in equipment:
+        name = hand_label(raw_tool) if key == HAND else EQUIPMENT.get(key, (key,))[0]
         detail = f"{name}. {INSPECTION_STATES[severity][0]}."
         if severity == 3:
             if closed_at and closed_at[:10] <= end:
