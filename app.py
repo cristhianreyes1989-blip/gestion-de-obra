@@ -232,12 +232,12 @@ class Accounts:
 EQUIPMENT_HUB = "/herramienta-y-equipos"
 EQUIPMENT_SECTIONS = ("/herramientas", "/equipos")
 MODULES = {
-    EQUIPMENT_HUB: ("Herramienta y equipos", "⚙"),
-    "/sst": ("Preoperacionales SST", "✓"),
     "/concreto": ("Concreto", "◈"),
+    "/obra": ("Actividades de Obra", "▥"),
+    EQUIPMENT_HUB: ("Herramienta y equipos", "⚙"),
     "/herramientas": ("Herramientas", "⚒"),
     "/equipos": ("Equipo", "⚙"),
-    "/obra": ("Obra", "▥"),
+    "/sst": ("Preoperacionales SST", "✓"),
 }
 
 MODULE_DESCRIPTIONS = {
@@ -5100,7 +5100,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
     )
     names = accounts.usernames()
     access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}" data-machine="{machines[u]}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
-    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos y herramientas</option><option value="obra">Obra</option><option value="sst">Coordinadora SST · Solo consulta</option></select></label>'
+    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="obra">Actividades de Obra</option><option value="equipos">Herramienta y equipos</option><option value="sst">Coordinadora SST · Solo consulta</option></select></label>'
     areas += '<label data-equipo>Equipo u oficio asignado' + select_options("equipo", ((k,v[0]) for k,v in EQUIPMENT.items())) + '</label>'
     names = [u for u in names if role_of(u) in ("administrativo","concreto")]
     users = select_options("usuario_cargo", ((name, name) for name in names))
@@ -5116,7 +5116,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
 <label>Nueva contraseña<input type="password" name="contrasena" minlength="8" maxlength="128" autocomplete="new-password"></label>
 <button>Guardar acceso</button></form>
-<p>Crea una cuenta por operario y selecciona una máquina o un oficio en Equipos y herramientas. Al reasignarla se cerrará la sesión del operario.</p>
+<p>Crea una cuenta por operario y selecciona una máquina o un oficio en Herramienta y equipos. Al reasignarla se cerrará la sesión del operario.</p>
 <script>
 document.addEventListener('DOMContentLoaded',()=>{{
  for(const form of document.querySelectorAll('#areas,#create-lab-user')){{
@@ -7396,7 +7396,7 @@ def finish_page(token,query,error=""):
     evidence = """<label class="wide">Observaciones<textarea maxlength="600" name="observacion"></textarea></label>
     <label class="wide">Evidencia · tomar o elegir foto<input type="file" accept="image/*" id="archivo">
     <input type="hidden" name="foto"><img hidden alt="Vista previa" id="previa"></label>"""
-    output = f"""<div id="acabados"><a class="back" href="/obra">← Obra</a>
+    output = f"""<div id="acabados"><a class="back" href="/obra">← Actividades de Obra</a>
     <section class="module"><strong>{WORK_SITE}</strong>
     <h2>Inspección de acabados</h2><p role="alert" style="color:#ae2600">{escape(error)}</p>
     <div class="fa-count"><span><b>{len(rows)}</b> Revisiones</span><span><b>{counts[0]}</b> Pendientes</span>
@@ -8206,7 +8206,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 editing = int(identifier) if fullmatch(r"[0-9]{1,18}", identifier) else None
                 content = work_dashboard(previous_token, today[:8] + "01", today, error=str(error),
                                          editing=editing, values=form if action == "actividad" else None)
-                self.send_page(400, "Obra", content)
+                self.send_page(400, "Actividades de Obra", content)
                 return
             self.redirect("/obra?guardado=1")
             return
@@ -8555,7 +8555,7 @@ class AppHandler(BaseHTTPRequestHandler):
             start = query.get("desde", [today[:8] + "01"])[0]
             end = query.get("hasta", [today])[0]
             if not valid_fundida_day(start) or not valid_fundida_day(end) or end < start:
-                self.send_page(400, "Obra", work_dashboard(token, today[:8] + "01", today,
+                self.send_page(400, "Actividades de Obra", work_dashboard(token, today[:8] + "01", today,
                                error="Selecciona un periodo válido."), include_body)
                 return
             concepts = list(dict.fromkeys(query.get("conceptos", [])))
@@ -8576,7 +8576,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             editing = query.get("editar", [""])[0]
             editing = int(editing) if fullmatch(r"[0-9]{1,18}", editing) else None
-            title, content = "Obra", work_dashboard(token, start, end, query.get("guardado"), editing=editing, report_choices=concepts, report_note=note)
+            title, content = "Actividades de Obra", work_dashboard(token, start, end, query.get("guardado"), editing=editing, report_choices=concepts, report_note=note)
         elif path==CLAIM_ROUTE and "/concreto" in allowed:
             if not can_build_concrete_report(username):
                 self.send_error(403)
