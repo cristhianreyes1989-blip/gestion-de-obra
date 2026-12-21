@@ -116,6 +116,8 @@ class Accounts:
         machine = self.validate_machine(area, machine)
         if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos","obra","sst"):
             raise ValueError("Selecciona una cuenta operativa y su área.")
+        if area == "sst" and username != "sst":
+            raise ValueError("Acceso reservado a la cuenta sst.")
         if username in ("concreto","equipos","obra","sst") and username != area:
             raise ValueError("Las cuentas de área tienen un módulo fijo.")
         if password and (not 8 <= len(password) <= 128 or not password.strip()):
@@ -141,7 +143,7 @@ class Accounts:
 
     def create_operator(self, username, password, signature="", area="concreto", machine=""):
         machine = self.validate_machine(area, machine)
-        if area not in ("concreto","equipos","obra","sst"):
+        if area not in ("concreto","equipos","obra") or username == "sst":
             raise ValueError("Selecciona el área de trabajo.")
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
             raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
@@ -243,7 +245,7 @@ MODULE_DESCRIPTIONS = {
 
 MODULE_ACCESS = {
     "sst": frozenset({"/sst"}),
-    "administrativo": MODULES.keys(),
+    "administrativo": frozenset(MODULES) - {"/sst"},
     "concreto": frozenset({"/concreto"}),
     "obra": frozenset({"/obra"}),
     "equipos": frozenset({"/equipos"}),
@@ -806,9 +808,16 @@ def module_art(key):
     return '<svg class="equipment-icon" viewBox="0 0 160 88" aria-hidden="true" focusable="false">' + MODULE_ART[key] + '</svg>'
 
 
+def allowed_modules(username):
+    role = role_of(username)
+    if role == "sst" and username != "sst":
+        return frozenset()
+    return MODULE_ACCESS[role]
+
+
 def app_navigation(username, token, path):
     destinations = [("/", "Inicio")]
-    allowed = MODULE_ACCESS[role_of(username)]
+    allowed = allowed_modules(username)
     destinations.extend(
         (route, label) for route, (label, _) in MODULES.items()
         if route in allowed
@@ -5005,9 +5014,13 @@ document.addEventListener('DOMContentLoaded',()=>{{
    f.equipo.closest('label').style.display=active?'':'none';
   }}
   f.area.addEventListener('change',sync);
+  if(form.id==='create-lab-user') f.area.querySelector('[value=sst]').remove();
   if(form.id==='areas'){{
    const load=()=>{{
     const option=f.usuario.selectedOptions[0];
+    for(const choice of f.area.options){{
+     choice.hidden=choice.disabled=(choice.value==='sst')!==(option.value==='sst');
+    }}
     f.area.value=option.dataset.area;
     f.equipo.value=option.dataset.machine;
     sync();
@@ -7946,7 +7959,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self.redirect("/")
             return
 
-        allowed = MODULE_ACCESS[role_of(username)]
+        allowed = allowed_modules(username)
         if any((path == route or path.startswith(route+"/")) and route not in allowed for route in MODULES):
             self.send_error(403)
             return
@@ -8004,7 +8017,7 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 status = 403
                 content = '<p>Esta pantalla está reservada para el administrador.</p><a href="/">Volver al inicio</a>'
-        elif path in ("/sst","/sst/pdf") and "/sst" in allowed:
+        elif path in ("/sst","/sst/pdf") and username == "sst" and "/sst" in allowed:
             day=parse_qs(urlsplit(self.path).query).get("fecha",[""])[0]
             if (day or path.endswith("/pdf")) and not valid_fundida_day(day):
                 self.send_error(400,"Fecha invalida")
