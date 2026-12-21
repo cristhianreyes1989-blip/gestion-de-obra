@@ -23,7 +23,7 @@ from textwrap import wrap
 from gzip import compress as gzip_compress
 from zlib import compress
 
-ROLES = {"administrativo": "Administrativo", "concreto": "Concreto", "equipos": "Equipos", "obra": "Obra"}
+ROLES = {"administrativo": "Administrativo", "concreto": "Concreto", "equipos": "Equipos", "obra": "Obra", "sst": "Coordinadora SST"}
 SESSION_SECONDS = 8 * 60 * 60
 DATA_DIR = Path(environ.get("OBRA_DATA_DIR") or Path(__file__).parent)
 DATABASE = DATA_DIR / "usuarios.sqlite3"
@@ -38,7 +38,7 @@ def role_of(username):
         return "administrativo"
     with connect(DATABASE) as db:
         row = db.execute("SELECT area FROM users WHERE username=?", (username,)).fetchone()
-    return row[0] if row and row[0] in ("equipos","obra") else "concreto"
+    return row[0] if row and row[0] in ("equipos","obra","sst") else "concreto"
 
 
 def password_hash(password, salt):
@@ -92,7 +92,7 @@ class Accounts:
                 )
                 self.new_credentials["operativo"] = password
 
-            for area in ("concreto", "equipos", "obra"):
+            for area in ("concreto", "equipos", "obra", "sst"):
                 connection.execute("INSERT OR IGNORE INTO users(username,salt,password_hash,area) VALUES(?,?,?,?)",
                                    (area, token_bytes(16), bytes(32), area))
 
@@ -114,9 +114,9 @@ class Accounts:
 
     def configure_area(self, username, area, password, machine=""):
         machine = self.validate_machine(area, machine)
-        if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos","obra"):
+        if username in (ADMIN_USERNAME, LEGACY_ADMIN) or area not in ("concreto","equipos","obra","sst"):
             raise ValueError("Selecciona una cuenta operativa y su área.")
-        if username in ("concreto","equipos","obra") and username != area:
+        if username in ("concreto","equipos","obra","sst") and username != area:
             raise ValueError("Las cuentas de área tienen un módulo fijo.")
         if password and (not 8 <= len(password) <= 128 or not password.strip()):
             raise ValueError("La contraseña debe tener de 8 a 128 caracteres.")
@@ -141,7 +141,7 @@ class Accounts:
 
     def create_operator(self, username, password, signature="", area="concreto", machine=""):
         machine = self.validate_machine(area, machine)
-        if area not in ("concreto","equipos","obra"):
+        if area not in ("concreto","equipos","obra","sst"):
             raise ValueError("Selecciona el área de trabajo.")
         if not fullmatch(r"[a-z0-9][a-z0-9_.-]{2,39}", username):
             raise ValueError("Usa entre 3 y 40 caracteres: letras sin tilde, números, punto, guion o guion bajo.")
@@ -228,18 +228,21 @@ class Accounts:
             self.sessions.pop(token, None)
 
 MODULES = {
+    "/sst": ("Preoperacionales SST", "✓"),
     "/concreto": ("Concreto", "◈"),
     "/equipos": ("Equipos", "⚙"),
     "/obra": ("Obra", "▥"),
 }
 
 MODULE_DESCRIPTIONS = {
+    "/sst": "Consulta las inspecciones por fecha y descarga el PDF diario de todos los equipos.",
     "/concreto": "Registra muestras, asentamientos y evidencia de la planta en obra.",
     "/equipos": "Consulta el estado de los equipos, completa checklists y revisa alertas.",
     "/obra": "Programa actividades, registra cortes y consolida informes de obra.",
 }
 
 MODULE_ACCESS = {
+    "sst": frozenset({"/sst"}),
     "administrativo": MODULES.keys(),
     "concreto": frozenset({"/concreto"}),
     "obra": frozenset({"/obra"}),
@@ -791,6 +794,8 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 
 
 MODULE_ART = {
+    "sst": '<rect x="35" y="9" width="69" height="74" rx="8" fill="#445867"/><rect x="41" y="16" width="57" height="61" rx="4" fill="white"/><rect x="55" y="5" width="29" height="14" rx="4" fill="#ed811e"/><path d="M51 34l5 5 9-10M51 53l5 5 9-10M73 35h17M73 53h17" fill="none" stroke="#bc5000" stroke-width="4"/>',
+
     "concreto": '<path fill="#763400" d="M31 65 44 32h30l13 33z"/><path fill="#542900" d="M26 65h65v8H26zM45 26h27v7H45z"/><path fill="#d89a3d" d="m102 70 18-49 5 2-18 49z"/><path fill="#a94700" d="M92 72h39v5H92z"/>',
     "equipos": '<path fill="#a94700" d="M24 66h10l8-29h39l13 27h16l13 10H25z"/><path fill="#edc9a8" d="m47 43-5 19h38l-8-19z"/><path fill="#e2a64b" d="m75 62 43 4 23-13-9 24h-26z"/><circle fill="#542900" cx="46" cy="73" r="12"/><circle fill="#542900" cx="84" cy="73" r="12"/>',
     "obra": '<path fill="#b96d3c" d="M26 74h104v8H26zM40 38h54v36H40z"/><path fill="#dba458" d="M90 24h27v50H90zM38 33h57v7H38z"/><path fill="#fff0ce" d="M48 47h12v10H48zm19 0h12v10H67zm-19 15h12v10H48zm19 0h12v10H67zm30-30h12v9H97zm0 15h12v9H97zm0 15h12v9H97z"/><path fill="#844828" d="M101 15h5v13h-5z"/>',
@@ -4962,12 +4967,12 @@ def users_page(accounts, token, saved=False, error="", updated=False):
         inactive = {x[0] for x in db.execute("SELECT username FROM users WHERE password_hash=?",(bytes(32),))}
     machines = {u: accounts.assigned_machine(u) for u in accounts.usernames()}
     rows = "".join(
-        f'<tr><td>{escape(username)}{" · Pendiente de contraseña" if username in inactive else ""}</td><td>{ROLES[role_of(username)]}</td><td>{escape(EQUIPMENT[machines[username]][0]) if machines[username] else "Equipo pendiente" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users and role_of(username)=="concreto" else "—"}</td></tr>'
+        f'<tr><td>{escape(username)}{" · Pendiente de contraseña" if username in inactive else ""}</td><td>{ROLES[role_of(username)]}</td><td>{escape(EQUIPMENT[machines[username]][0]) if machines[username] else "Consulta general SST" if role_of(username)=="sst" else "Equipo pendiente" if role_of(username)=="equipos" else "Encargado de obra" if role_of(username)=="obra" else escape(assignment(username))}</td><td>{"Registrada" if username in signed_users and role_of(username)=="concreto" else "—"}</td></tr>'
         for username in accounts.usernames()
     )
     names = accounts.usernames()
     access_options = "".join(f'<option value="{escape(u)}" data-area="{role_of(u)}" data-machine="{machines[u]}">{escape(u)} · {ROLES[role_of(u)]}</option>' for u in names if u != ADMIN_USERNAME)
-    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option><option value="obra">Obra</option></select></label>'
+    areas = '<label>Área de trabajo<select name="area" required><option value="concreto">Concreto</option><option value="equipos">Equipos</option><option value="obra">Obra</option><option value="sst">Coordinadora SST · Solo consulta</option></select></label>'
     areas += '<label data-equipo>Equipo asignado' + select_options("equipo", ((k,v[0]) for k,v in EQUIPMENT.items())) + '</label>'
     names = [u for u in names if role_of(u) in ("administrativo","concreto")]
     users = select_options("usuario_cargo", ((name, name) for name in names))
@@ -4977,7 +4982,7 @@ def users_page(accounts, token, saved=False, error="", updated=False):
 <a class="back" href="/">Volver al inicio</a>
 <section class="module"><h2>Accesos por área</h2>
 {feedback}
-<p>Para activar las cuentas concreto, equipos y obra, asigna una contraseña a cada una. Para reasignar personal, selecciona la cuenta y cambia el área. Deja la contraseña vacía para conservarla.</p>
+<p>Para activar las cuentas concreto, equipos, obra y sst, asigna una contraseña a cada una. Para reasignar personal, selecciona la cuenta y cambia el área. Deja la contraseña vacía para conservarla.</p>
 <form action="/usuarios" method="post" class="sample-form" id="areas">
 <input type="hidden" name="sesion" value="{escape(token,quote=True)}"><input type="hidden" name="accion" value="area">
 <label>Cuenta<select name="usuario" required>{access_options}</select></label>{areas}
@@ -5692,6 +5697,72 @@ def check_answers(data):
         yield label, state, answer[2] if len(answer) > 2 else ""
 
 
+SST_QUERY = """SELECT equipment, id, reviewed_at, username, answers, notes, severity, action, closed_by,
+              closed_at, operator_name, operator_id, operator_job, signed_at, signature_photo, pre_data
+              FROM inspections WHERE reviewed_at >= ? AND reviewed_at < ? ORDER BY reviewed_at, id"""
+
+
+def sst_rows(day):
+    with connect(EQUIPMENT_DB) as db:
+        return db.execute(SST_QUERY, (day, day+"T")).fetchall()
+
+
+def sst_pdf(day):
+    batch = []
+    for key, identifier, *row in sst_rows(day):
+        inspection_document(key, identifier, row, batch)
+    if not batch:
+        return None
+    pages = []
+    photos = {}
+    for group, images in batch:
+        photos.update({len(pages)+n: resources for n,resources in images.items()})
+        pages.extend(group)
+    return assemble_pdf(pages, photos, {}, True, False, False, False, bool(photos), "0.79 0.58 0.37")
+
+
+def sst_page(day):
+    with connect(EQUIPMENT_DB) as db:
+        days=db.execute("""SELECT substr(reviewed_at,1,10), count(*),
+            sum(CASE WHEN severity=3 AND closed_at IS NULL THEN 1 ELSE 0 END)
+            FROM inspections GROUP BY 1 ORDER BY 1 DESC""").fetchall()
+    day=day or (days[0][0] if days else concrete_today())
+    calendar=[]
+    for d,count,alerts in days:
+        if not valid_fundida_day(d):
+            continue
+        calendar.append(f'<li><a href="/sst?fecha={d}#jornada">{date.fromisoformat(d):%d/%m/%Y}</a> · Registros · {count} · Alertas abiertas · {alerts} · <a href="/sst/pdf?fecha={d}">Descargar PDF</a></li>')
+    rows=sst_rows(day)
+    entries=[]
+    for key,ident,when,user,answers,notes,severity,action,closer,closed,operator,document,job,signed,photo,raw in rows:
+        fields=json.loads(raw or "{}").get("fields",{})
+        name=EQUIPMENT.get(key,(key,))[0]
+        if key==HAND:
+            name+=" · "+hand_label(raw)
+        state="Alerta cerrada" if severity==3 and closed else INSPECTION_STATES[severity][0]
+        checks=list(check_answers(answers))
+        findings="".join(f'<li>{escape(label)} · {CHECK_STATES[status]} · {escape(obs)}</li>' for label,status,obs in checks if status not in ("ok","na"))
+        all_points="".join(f'<li>{escape(label)} · <b>{CHECK_STATES[status]}</b> {escape(obs)}</li>' for label,status,obs in checks)
+        details="".join(f'<li>{escape(k)} · {escape(v)}</li>' for k,v in fields.items() if v)
+        follow=f'<p>Cierre · {escape(closed)} · {escape(closer or "")} · {escape(action or "")}</p>' if closed else ""
+        entries.append(f"""<article class="module">
+        <strong>{escape(when[11:])} · {escape(name)}</strong>
+        <p>Registro {ident:05d} · {escape(operator or user)} · {escape(job or "")}</p>
+        <span class="equipment-state {"critical" if severity==3 and not closed else "pending"}">{state}</span>
+        <ul>{findings}</ul><p class="notes">{escape(notes)}</p>{follow}
+        <details><summary>Ver los {len(checks)} puntos y datos de la inspección</summary>
+        <p>Usuario · {escape(user)} · Firma · {escape(signed or "Sin firma vigente")}</p>
+        <ul>{details}</ul><ol>{all_points}</ol></details></article>""")
+    download=f'<a class="back" href="/sst/pdf?fecha={day}">Descargar todos en un PDF</a>' if rows else "<p>No hay inspecciones para esta fecha.</p>"
+    return f"""<section class="module"><h2>Preoperacionales por fecha</h2>
+    <p>Consulta de equipos y herramientas de mano · Solo lectura</p>
+    <form class="report-actions" action="/sst"><label>Fecha de inspección<input type="date" name="fecha" value="{day}" required></label>
+    <button>Consultar</button><a href="/sst">Última jornada</a></form>
+    <details><summary>Historial por fecha · {len(days)} jornadas</summary><ul class="work-list">{''.join(calendar)}</ul></details>
+    </section><section id="jornada" class="module"><h2>{date.fromisoformat(day):%d/%m/%Y} · {len(rows)} {"inspección" if len(rows)==1 else "inspecciones"}</h2>
+    {download}</section>{''.join(entries)}"""
+
+
 def inspection_pdf(key, identifier):
     with connect(EQUIPMENT_DB) as db:
         row = db.execute("""
@@ -5701,6 +5772,10 @@ def inspection_pdf(key, identifier):
         """, (key, identifier)).fetchone()
     if row is None:
         return None
+    return inspection_document(key, identifier, row)
+
+
+def inspection_document(key, identifier, row, batch=None):
     when, user, answers, notes, severity, action, closer, closed_at, operator, document, job, signed_at, signature_photo, raw_pre = row
     pre = json.loads(raw_pre or "{}")
     rows = list(check_answers(answers))
@@ -5744,7 +5819,7 @@ def inspection_pdf(key, identifier):
     return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
-                         single_page=key in ("domat",HAND), inspection_header=pre.get("fields", {}))
+                         single_page=key in ("domat",HAND), inspection_header=pre.get("fields", {}), batch=batch)
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
@@ -5996,7 +6071,7 @@ def pdf_logo_command():
     return f"q {shown_w:.2f} 0 0 {shown_h:.2f} {474 + (82 - shown_w) / 2:.2f} {747 + (84 - shown_h) / 2:.2f} cm /CRLogo Do Q".encode()
 
 
-def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False, inspection_header=None):
+def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False, inspection_header=None, batch=None):
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
@@ -6450,6 +6525,13 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         ]
         commands.append(b"Q")
 
+    if batch is not None:
+        batch.append((pages,photo_pages))
+        return
+    return assemble_pdf(pages, photo_pages, photo_links, company_logo, resistance_report, executive, fundida, signature_image, border)
+
+
+def assemble_pdf(pages, photo_pages, photo_links, company_logo, resistance_report, executive, fundida, signature_image, border):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"",
@@ -7817,7 +7899,7 @@ class AppHandler(BaseHTTPRequestHandler):
         user = accounts.current_user(token)
         if target and not can_build_concrete_report(user):
             target = ""
-        landing = {"concreto":"/concreto","obra":"/obra","equipos":"/equipos"}.get(role_of(user),"/")
+        landing = {"concreto":"/concreto","obra":"/obra","equipos":"/equipos","sst":"/sst"}.get(role_of(user),"/")
         self.redirect(target or landing, token)
 
     def respond(self, include_body):
@@ -7922,6 +8004,26 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 status = 403
                 content = '<p>Esta pantalla está reservada para el administrador.</p><a href="/">Volver al inicio</a>'
+        elif path in ("/sst","/sst/pdf") and "/sst" in allowed:
+            day=parse_qs(urlsplit(self.path).query).get("fecha",[""])[0]
+            if (day or path.endswith("/pdf")) and not valid_fundida_day(day):
+                self.send_error(400,"Fecha invalida")
+                return
+            if path.endswith("/pdf"):
+                pdf=sst_pdf(day)
+                if not pdf:
+                    self.send_error(404,"Sin inspecciones para esta fecha")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Disposition",f'attachment; filename="Preoperacionales-SST-{day}.pdf"')
+                self.send_header("Cache-Control","private, no-store")
+                self.send_header("Content-Length",str(len(pdf)))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(pdf)
+                return
+            title,content="Seguimiento SST",sst_page(day)
         elif path == "/equipos" and path in allowed:
             title, content = "Equipos", equipment_overview(None if username == ADMIN_USERNAME else self.server.accounts.assigned_machine(username))
         elif path.startswith("/equipos/") and "/equipos" in allowed:
