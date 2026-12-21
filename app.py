@@ -5706,6 +5706,12 @@ def equipment_icon(key):
     <g fill="#f78722" stroke-linejoin="round" stroke-linecap="round">{art}</g></svg>'''
 
 
+def inspection_code(key):
+    if key == "domat":
+        return "LOC-FM-117-V01"
+    return PRE_FORMATS[key][0] + " · V01" if key in PRE_FORMATS else ""
+
+
 def check_answers(data):
     for answer in json.loads(data):
         label, state = answer[:2]
@@ -5831,10 +5837,13 @@ def inspection_document(key, identifier, row, batch=None):
         ("Cargo", job or "Sin consignar"),
     )
     compact = True
+    header_fields = dict(pre.get("fields", {}))
+    if key == "domat":
+        header_fields.setdefault("Formato", inspection_code(key))
     return checklist_pdf(machine, identifier, sections, matrix_sections=grouped.keys(),
                          compact=compact, inspection_signature=signature,
                          signature_image=pdf_jpeg(signature_photo) if user == ADMIN_USERNAME and signed_at and signature_photo else None,
-                         single_page=key in ("domat",HAND), inspection_header=pre.get("fields", {}), batch=batch)
+                         single_page=key in ("domat",HAND), inspection_header=header_fields, batch=batch)
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
@@ -6726,7 +6735,10 @@ def inspection_answers(form, items):
 
 def save_inspection(key, form, username):
     _, items = EQUIPMENT[key]
-    metadata = json.dumps(dict(fields={"Proyecto / obra": WORK_SITE}, groups=[g for g,*_ in equipment_points(items)]))
+    base_fields = {"Proyecto / obra": WORK_SITE}
+    if key == "domat":
+        base_fields["Formato"] = inspection_code(key)
+    metadata = json.dumps(dict(fields=base_fields, groups=[g for g,*_ in equipment_points(items)]))
     if key == HAND:
         fields_data = {"Proyecto / obra": WORK_SITE}
         for field, title in (("herramienta","Herramienta"),("inventario","Identificación"),("frente","Frente")):
@@ -6852,7 +6864,7 @@ def equipment_overview(assigned):
             cards.append(
                 f'<a class="card interactive-card" data-alert="{str(bool(active)).lower()}" href="/equipos/{key}">'
                 f'<span class="card-art">{equipment_icon(key)}</span><strong>{name}</strong>'
-                f'<small>{PRE_FORMATS[key][0]+" · V01" if key in PRE_FORMATS else ""}</small>'
+                f'<small>{inspection_code(key)}</small>'
                 f'<span class="equipment-state {style}">{label}</span>'
                 '<span class="card-action">Abrir ficha</span></a>'
             )
@@ -7083,7 +7095,7 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 <a class="back" href="/equipos">Volver a Equipos</a>
 {message}{''.join(alerts)}
 <section class="module equipment-checklist">
-{f'<div style="text-align:right;color:#984000"><small>CONTROL DE CALIDAD</small><br><strong>{PRE_FORMATS[key][0]} · V01</strong></div>' if key in PRE_FORMATS else ''}
+{f'<div style="text-align:right;color:#984000"><small>CONTROL DE CALIDAD</small><br><strong>{inspection_code(key)}</strong></div>' if inspection_code(key) else ''}
 <div class="checklist-brand">
 <h2>{INSPECTION_TITLE} · {escape(name)}</h2>
 {loconstruimos_logo("checklist-logo")}
