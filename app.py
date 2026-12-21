@@ -1589,6 +1589,15 @@ def init_samples():
             db.execute("ALTER TABLE samples ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
 
 
+        db.execute("CREATE INDEX IF NOT EXISTS sample_days ON samples(sample_date,deleted_at)")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_reports'").fetchone():
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
+                day TEXT PRIMARY KEY, revision TEXT, issued TEXT, pdf BLOB)""")
+            db.execute("""INSERT OR IGNORE INTO daily_reports(day)
+                SELECT DISTINCT sample_date FROM samples WHERE deleted_at IS NULL""")
+
+
 def can_build_concrete_report(username):
     return bool(username) and (username == ADMIN_USERNAME or (role_of(username) == "concreto" and assignment(username) == "Jefe de planta"))
 
@@ -3496,6 +3505,7 @@ def concrete_hub(username):
     destinations = (
         ("/concreto/registros", "Registros de asentamientos y muestras",
          "Diligencia un ensayo, consulta el historial y revisa los registros de fundida.", "registros", "Abrir registros"),
+        (DAILY_PATH, "Consolidados de asentamientos", "Consulta las carpetas por día e identifica fechas sin registros.", "registros", "Ver carpetas"),
         ("/concreto/disenos", "Diseños",
          ("Crea diseños de mezcla o registra uno a partir de una foto." if username == ADMIN_USERNAME
           else "Consulta los nombres de los diseños de mezcla disponibles."), "disenos", "Abrir diseños"),
@@ -3503,6 +3513,7 @@ def concrete_hub(username):
          "Elige la muestra de obra, registra los fallos y consulta su evolución.", "resistencias", "Abrir resistencias"),
     )
     if can_build_concrete_report(username):
+        destinations+=((DAILY_PDF,"Informes generales","Revisa los PDF por fecha y las jornadas pendientes.","reclamo","Ver informes"),)
         destinations+=((ALBUM_PATH,ALBUM_ROOT,"Consulta las fotos por fecha, tipo de concreto y remisión.","fotos","Abrir carpetas"),)
         destinations+=((CLAIM_ROUTE,CLAIM_TITLE,"Contrasta el registro de cargue con el diseño y analiza las resistencias.","reclamo","Preparar reclamación"),)
     cards = "".join(
@@ -3520,6 +3531,80 @@ def concrete_design_catalog():
     listing = f"<ul>{designs}</ul>" if designs else "<p>Aún no hay diseños registrados.</p>"
     return ('<a class="back" href="/concreto">Volver a Concreto</a>'
             f'<section class="module"><h2>Diseños disponibles</h2>{listing}</section>')
+
+
+DAILY_PATH = "/concreto/carpetas"
+DAILY_PDF = "/concreto/informes-diarios"
+
+
+def daily_revision(db, day):
+    return json.dumps(db.execute("""SELECT id,revision FROM samples
+        WHERE sample_date=? AND deleted_at IS NULL ORDER BY id""",(day,)).fetchall())
+
+
+def daily_folders(month, reports, manager):
+    from calendar import monthrange
+    first = date.fromisoformat(month+"-01")
+    last = first.replace(day=monthrange(first.year,first.month)[1])
+    today = concrete_today()
+    path = DAILY_PDF if reports else DAILY_PATH
+    with connect(SAMPLES_DB) as db:
+        days = dict(db.execute("""SELECT sample_date,count(*) FROM samples
+            WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL GROUP BY sample_date""",
+            (str(first),str(last))))
+        issued = {d:(rev,stamp) for d,rev,stamp in db.execute(
+            "SELECT day,revision,issued FROM daily_reports WHERE day BETWEEN ? AND ?",
+            (str(first),str(last)))} if manager else {}
+        links = []
+        for number in range(last.day,0,-1):
+            d = first.replace(day=number)
+            day = d.isoformat()
+            count = days.get(day,0)
+            rev, stamp = issued.get(day,(None,None))
+            if day > today and not (count or stamp):
+                continue
+            state = "Sin registros"
+            if stamp:
+                state = ("Generado" if rev==daily_revision(db,day) else "Por actualizar") if count else "Solo archivo"
+            elif count:
+                state = "Sin constancia" if day in issued else "Pendiente"
+            status = f'<span>Informe · {state}</span>' if manager and (count or stamp) else ''
+            download = ""
+            if stamp:
+                download = f'<a href="{DAILY_PDF}/pdf?fecha={day}">Descargar PDF del {stamp[8:10]}/{stamp[5:7]}/{stamp[:4]} · {stamp[11:16]}</a>'
+            generate = ""
+            if manager and count and state != "Generado":
+                generate = f'<a href="/concreto/fundida/pdf?fecha={day}">{"Actualizar" if stamp else "Generar"} informe</a>'
+            weekday = ("Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo")[d.weekday()]
+            amount = ("1 registro" if count==1 else f"{count} registros") if count else "Sin registros"
+            marker = state if reports else ("Con registros" if count else "Sin registros")
+            links.append(f"""<div data-folder="{marker}" class="day-folder {'empty' if not count else ''}">
+            <a href="/concreto/registros?fecha={day}"><strong>📁 {weekday} · {d:%d/%m/%Y}</strong>
+            <span>{amount} · Ver consolidado →</span></a>{status}{download}{generate}</div>""")
+    filters = ("Generado","Pendiente","Por actualizar","Sin constancia","Solo archivo","Sin registros") if reports else ("Con registros","Sin registros")
+    adjacent = "".join(f'<a class="back" href="{path}?mes={d:%Y-%m}">{label}</a>' for d,label in (
+        (first-timedelta(days=1),"← Anterior"),(last+timedelta(days=1),"Siguiente →")))
+    switch = f'<a class="back" href="{DAILY_PATH if reports else DAILY_PDF}?mes={month}">{"Consolidados" if reports else "Informes generales"}</a>' if manager else ""
+    note = ("Se conserva el último PDF generado de cada día. «Sin constancia» indica que los registros ya existían al activar el archivo. "
+            "Si cambias una jornada, actualiza el PDF y recarga esta página." if reports else
+            "Cada carpeta reúne los ensayos de la fecha. «Sin registros» indica que no hay ensayos guardados en el aplicativo.")
+    return f"""<a class="back" href="/concreto">← Concreto</a> {switch}
+    <section class="module"><h2>{month[5:]}/{month[:4]} · {len(days)} días con registros · {sum(days.values())} ensayos</h2>
+    <p>{note}</p><form class="report-actions" method="get" action="{path}">{adjacent}
+    <label>Mes<input type="month" name="mes" value="{month}" required></label><button>Consultar</button>
+    <label>Mostrar<select id="day-filter"><option value="">Todos los días</option>
+    {''.join(f'<option>{f}</option>' for f in filters)}</select></label></form>
+    <style>.day-list{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:12px;margin-top:16px}}
+    .day-folder{{border:1px solid #f3c598;border-radius:16px;padding:16px;background:#fffaf4}}
+    .day-folder.empty{{background:white;border-color:#ddd}}
+    .day-folder a,.day-folder span{{display:block;margin:6px 0;color:#883a00}}
+    .day-folder span{{color:#563e2d}}.day-folder[data-folder="Generado"]>span{{color:#126035}}
+    </style><div class="day-list">{''.join(links)}</div>
+    <p id="no-days" {'hidden' if links else ''}>No hay fechas para esta selección.</p></section>
+    <script>const filterDays=document.getElementById('day-filter');
+    filterDays.onchange=()=>{{let n=0;for(const item of document.querySelectorAll('[data-folder]')){{
+    item.hidden=!!filterDays.value && item.dataset.folder!==filterDays.value;if(!item.hidden)n++;
+    }}document.getElementById('no-days').hidden=n>0;}};</script>"""
 
 
 def concrete_history(day, saved=False, token="", username="", deleted=False):
@@ -3610,6 +3695,8 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
 <button class="concrete-primary" type="submit">Registrar Asentamiento Nuevo</button>
 </form>
 <section class="module"><h2>Historial de pruebas y muestras</h2>
+<a class="back" href="{DAILY_PATH}?mes={day[:7]}">📁 Consolidados por día</a>
+{('<a class="back" href="'+DAILY_PDF+'?mes='+day[:7]+'">📁 Informes generales</a>') if can_report else ""}
 {status}
 <form method="get" action="/concreto/registros" class="report-actions">
 <label for="fecha-fundida">Fecha de la fundida</label>
@@ -8475,6 +8562,37 @@ class AppHandler(BaseHTTPRequestHandler):
             {"fecha", "guardado", "eliminado"} & parse_qs(urlsplit(self.path).query).keys()
         ):
             title, content = "Concreto", concrete_hub(username)
+        elif path in (DAILY_PATH, DAILY_PDF, DAILY_PDF+"/pdf") and "/concreto" in allowed:
+            manager = can_build_concrete_report(username)
+            if path != DAILY_PATH and not manager:
+                self.send_error(403)
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            if path == DAILY_PDF+"/pdf":
+                day = query.get("fecha",[""])[0]
+                if not valid_fundida_day(day):
+                    self.send_error(400)
+                    return
+                with connect(SAMPLES_DB) as db:
+                    row = db.execute("SELECT pdf FROM daily_reports WHERE day=? AND issued IS NOT NULL",(day,)).fetchone()
+                if not row:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Disposition",f'attachment; filename="fundida-{day}.pdf"')
+                self.send_header("Cache-Control","private, no-store")
+                self.send_header("Content-Length",str(len(row[0])))
+                self.end_headers()
+                if include_body:
+                    self.wfile.write(row[0])
+                return
+            month = query.get("mes",[concrete_today()[:7]])[0]
+            if not valid_fundida_day(month+"-01") or month in ("0001-01","9999-12"):
+                self.send_error(400)
+                return
+            title = "Informes generales" if path==DAILY_PDF else "Consolidados de asentamientos"
+            content = daily_folders(month,path==DAILY_PDF,manager)
         elif path in ("/concreto", "/concreto/registros", "/concreto/registrar", "/concreto/fundida/pdf") and "/concreto" in allowed:
             query = parse_qs(urlsplit(self.path).query)
             day = query.get("fecha", [concrete_today()])[0]
@@ -8487,7 +8605,17 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 host, port = self.server.server_address
                 origin = PUBLIC_ORIGIN or f"http://{host}:{port}"
+                with connect(SAMPLES_DB) as db:
+                    version = daily_revision(db,day)
                 report = fundida_report(day, username, origin)
+                if report and include_body:
+                    with connect(SAMPLES_DB) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if version != daily_revision(db,day):
+                            self.send_error(409,"Los registros cambiaron. Genera de nuevo el informe.")
+                            return
+                        db.execute("INSERT OR REPLACE INTO daily_reports(day,revision,issued,pdf) VALUES(?,?,?,?)",
+                                   (day,version,local_timestamp(),report))
                 if report is None:
                     title = "Informe diario de fundida"
                     content = f'<p>No hay registros para {day}.</p><a href="/concreto/registros?fecha={day}">Volver al historial</a>'
