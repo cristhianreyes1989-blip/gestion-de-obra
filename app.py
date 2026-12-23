@@ -2409,7 +2409,30 @@ PHOTO_SCRIPT = """
   const region=document.getElementById('photo-region');
   const geoStatus=document.getElementById('geo-status');
   const retryGeo=document.getElementById('geo-retry');
-  let locating=null;
+  let locating=null, lastPlace=null;
+  async function streetAddress(lat,lon){
+    if(lastPlace && Date.now()-lastPlace.time<300000 &&
+       Math.hypot(lat-lastPlace.lat,lon-lastPlace.lon)<0.00012)return lastPlace.text;
+    const controller=new AbortController();
+    const cancel=setTimeout(()=>controller.abort(),6500);
+    try{
+      const params=new URLSearchParams({lat:lat.toFixed(5),lon:lon.toFixed(5),limit:'5',radius:'0.08'});
+      const response=await fetch('https://photon.komoot.io/reverse?'+params,{
+        signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
+      if(!response.ok)throw Error();
+      const {features}=await response.json();
+      for(const feature of features){
+        const p=feature.properties||{};
+        const road=p.street || (p.osm_key==='highway'?p.name:'');
+        if(!road)continue;
+        const number=p.housenumber? ' # '+String(p.housenumber).replace(/^# +/,''):'';
+        const text=[road+number,p.city||p.locality,p.state].filter(Boolean).join(', ');
+        lastPlace={lat,lon,text,time:Date.now()};
+        return text;
+      }
+      throw Error();
+    }finally{clearTimeout(cancel)}
+  }
   function locate(){
     if(locating)return locating;
     retryGeo.disabled=true;
@@ -2426,21 +2449,27 @@ PHOTO_SCRIPT = """
       const fail=err=>finish('',err?.code===1?
         'Permiso denegado. Permite la ubicación en el navegador y reintenta.':
         'Sin ubicación automática. Activa la ubicación y reintenta o agrega la dirección manualmente.');
-      const timer=setTimeout(()=>fail(),12000);
+      const timer=setTimeout(()=>fail(),18000);
       try{
         if(!navigator.geolocation)return fail();
-        navigator.geolocation.getCurrentPosition(({coords})=>{
+        navigator.geolocation.getCurrentPosition(async ({coords})=>{
           const {latitude,longitude,accuracy}=coords;
           if(!Number.isFinite(latitude)||!Number.isFinite(longitude))return fail();
-          const value=latitude.toFixed(6)+', '+longitude.toFixed(6)+
-            (Number.isFinite(accuracy)?' · ±'+Math.ceil(accuracy)+' m':'');
-          finish(value,'Ubicación del dispositivo · '+value);
+          if(done)return;
+          if(accuracy>100)return finish('','Ubicación imprecisa. Reintenta o ingresa la dirección del predio.');
+          geoStatus.textContent='Buscando la dirección del predio…';
+          try{
+            const value=await streetAddress(latitude,longitude);
+            finish(value,'Dirección aproximada · '+value);
+          }catch{
+            finish('','No se encontró una dirección. Reintenta o escribe la dirección del predio.');
+          }
         },fail,{enableHighAccuracy:true,timeout:10000,maximumAge:15000});
       }catch{fail()}
     }).finally(()=>{locating=null;retryGeo.disabled=false});
     return locating;
   }
-  retryGeo.addEventListener('click',locate);
+  retryGeo.addEventListener('click',()=>{lastPlace=null;locate()});
   locate();
   const submit = document.getElementById('guardar');
   const pending = new Set();
@@ -2478,8 +2507,10 @@ PHOTO_SCRIPT = """
       const location=document.getElementById('identificacion-elemento').value.trim();
       const title=card.querySelector('legend').textContent.replace(/^Foto de /i,'');
       const label=[f.mezcla.value,type,title,location].filter(Boolean).join(' · ').toLocaleUpperCase('es');
-      return [instant,position ? (fromGallery?'Ubicación de carga · ':'')+position : '',
-              address.value.trim(),[city.value.trim(),region.value.trim()].filter(Boolean).join(', '),label,
+      const manual=address.value.trim();
+      const street=manual||position;
+      return [instant,street ? (fromGallery && !manual?'Lugar de carga · ':'')+street : '',
+              manual||!street ? [city.value.trim(),region.value.trim()].filter(Boolean).join(', ') : '', '',label,
               site.toLocaleUpperCase('es'),'Número de índice: '+index];
     }
     function refresh(){
@@ -2490,6 +2521,7 @@ PHOTO_SCRIPT = """
       timer=setTimeout(()=>render(original,false),300);
     }
     form.addEventListener('identificationchange',refresh);
+    for(const field of [address,city,region])field.addEventListener('input',refresh);
     remove.addEventListener('click', () => {
       automatic=false;download.hidden=info.hidden=true;
       version++;clearTimeout(timer);original=null;previous='';
@@ -2510,7 +2542,7 @@ PHOTO_SCRIPT = """
       original=file;
       fromGallery=!input.hasAttribute('capture');
       position='';
-      geoTask=locate();
+      geoTask=address.value.trim()?Promise.resolve(''):locate();
       automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
@@ -2543,7 +2575,7 @@ PHOTO_SCRIPT = """
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (position?'':' · Sin coordenadas. Vuelve a tomar la foto si necesitas ubicación.');
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1]?'':' · Sin dirección. Completa la dirección antes de guardar.');
       } catch {
         if (attempt === version) {
           remove.click();
@@ -4997,8 +5029,8 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
-<p>Las fotos nuevas incluyen las coordenadas del dispositivo. Para imágenes de galería se indica el lugar de carga. Actualizar la ubicación no modifica las fotos anteriores.</p>
-<details><summary>Agregar dirección manual (opcional)</summary>
+<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección manual tiene prioridad. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<details><summary>Corregir dirección del predio (opcional)</summary>
 <label>Dirección<input id="photo-address" maxlength="90" placeholder="Dirección de la obra (opcional)"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
 <label>Departamento<input id="photo-region" maxlength="60"></label>
