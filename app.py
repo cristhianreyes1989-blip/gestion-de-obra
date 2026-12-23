@@ -2370,7 +2370,7 @@ PHOTO_SCRIPT = """
     ctx.fillRect(w-width,0,width,width*.29);
     ctx.drawImage(logo,w-width*.96,width*.01,width*.92,width*.27);
     const size=Math.min(w*.031,h*.036);
-    const margin=w*.014;
+    const margin=w*.007;
     ctx.font=size+'px Arial, sans-serif';
     ctx.textAlign='right';
     const rows=data.slice(0,4).filter(Boolean);
@@ -2392,7 +2392,7 @@ PHOTO_SCRIPT = """
     ctx.shadowColor='rgba(0,0,0,.95)';
     ctx.shadowBlur=size*.11;ctx.shadowOffsetY=size*.045;
     ctx.fillStyle='white';
-    rows.forEach((line,i)=>ctx.fillText(line,w-margin,h-step*(rows.length-i-.7),w-2*margin));
+    rows.forEach((line,i)=>ctx.fillText(line,w-margin,h-step*(rows.length-i-.75),w-2*margin));
     ctx.restore();
   }
   let counter=0;
@@ -2409,6 +2409,23 @@ PHOTO_SCRIPT = """
   const region=document.getElementById('photo-region');
   const geoStatus=document.getElementById('geo-status');
   const retryGeo=document.getElementById('geo-retry');
+  function propertyLine(road,number=''){
+    road=road.trim();
+    const hash=road.indexOf('#');
+    if(!number && hash>0){
+      number=road.slice(hash+1);
+      road=road.slice(0,hash).trim();
+    }
+    const plate=String(number).replace(/^ *# */,'').trim().replace(/ *- */g,'-').toLocaleUpperCase('es');
+    return plate?'# '+plate+' '+road:road;
+  }
+  function stampTime(moment){
+    const t=new Date(moment.getTime()-5*3600000);
+    const month='ene feb mar abr may jun jul ago sep oct nov dic'.split(' ')[t.getUTCMonth()];
+    const h=t.getUTCHours();
+    return t.getUTCDate()+' '+month+' '+t.getUTCFullYear()+' '+(h%12||12)+
+      t.toISOString().slice(13,19)+(h<12?' a.m.':' p.m.');
+  }
   let locating=null, lastPlace=null;
   async function streetAddress(lat,lon){
     if(lastPlace && Date.now()-lastPlace.time<300000 &&
@@ -2425,8 +2442,7 @@ PHOTO_SCRIPT = """
         const p=feature.properties||{};
         const road=p.street || (p.osm_key==='highway'?p.name:'');
         if(!road)continue;
-        const number=p.housenumber? ' # '+String(p.housenumber).replace(/^# +/,''):'';
-        const text=[road+number,p.city||p.locality,p.state].filter(Boolean).join(', ');
+        const text=[propertyLine(road,p.housenumber||''),p.city||p.locality||'',p.state||''];
         lastPlace={lat,lon,text,time:Date.now()};
         return text;
       }
@@ -2460,7 +2476,7 @@ PHOTO_SCRIPT = """
           geoStatus.textContent='Buscando la dirección del predio…';
           try{
             const value=await streetAddress(latitude,longitude);
-            finish(value,'Dirección aproximada · '+value);
+            finish(value,'Dirección aproximada · '+value.filter(Boolean).join(', '));
           }catch{
             finish('','No se encontró una dirección. Reintenta o escribe la dirección del predio.');
           }
@@ -2508,9 +2524,9 @@ PHOTO_SCRIPT = """
       const title=card.querySelector('legend').textContent.replace(/^Foto de /i,'');
       const label=[f.mezcla.value,type,title,location].filter(Boolean).join(' · ').toLocaleUpperCase('es');
       const manual=address.value.trim();
-      const street=manual||position;
-      return [instant,street ? (fromGallery && !manual?'Lugar de carga · ':'')+street : '',
-              manual||!street ? [city.value.trim(),region.value.trim()].filter(Boolean).join(', ') : '', '',label,
+      const [street,town,department]=position||['','',''];
+      const line=manual?propertyLine(manual):(street && fromGallery?'Lugar de carga · ':'')+street;
+      return [instant,line,city.value.trim()||town,region.value.trim()||department,label,
               site.toLocaleUpperCase('es'),'Número de índice: '+index];
     }
     function refresh(){
@@ -2542,12 +2558,12 @@ PHOTO_SCRIPT = """
       original=file;
       fromGallery=!input.hasAttribute('capture');
       position='';
-      geoTask=address.value.trim()?Promise.resolve(''):locate();
+      geoTask=address.value.trim() && city.value.trim() && region.value.trim()?Promise.resolve(''):locate();
       automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
       photoDate=new Date(moment.getTime()-5*3600000).toISOString().slice(0,19).replace(/:/g,'-');
-      instant=(input.hasAttribute('capture')?'':'Carga · ')+moment.toLocaleDateString('es-CO',{timeZone:'America/Bogota',day:'numeric',month:'short',year:'numeric'})+' '+moment.toLocaleTimeString('es-CO',{timeZone:'America/Bogota',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
+      instant=(fromGallery?'Carga · ':'')+stampTime(moment);
       input.value='';
       render(file,true);
     });
@@ -5031,7 +5047,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <button type="button" id="geo-retry">Actualizar ubicación</button>
 <p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección manual tiene prioridad. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Corregir dirección del predio (opcional)</summary>
-<label>Dirección<input id="photo-address" maxlength="90" placeholder="Dirección de la obra (opcional)"></label>
+<label>Dirección<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
 <label>Departamento<input id="photo-region" maxlength="60"></label>
 </details></div>
