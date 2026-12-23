@@ -2407,10 +2407,41 @@ PHOTO_SCRIPT = """
   const address=document.getElementById('photo-address');
   const city=document.getElementById('photo-city');
   const region=document.getElementById('photo-region');
-  for(const input of [address,city,region]){
-    try{input.value=localStorage.getItem('obra.'+input.id)??input.value;}catch{}
-    input.addEventListener('change',()=>{try{localStorage.setItem('obra.'+input.id,input.value.trim());}catch{}});
+  const geoStatus=document.getElementById('geo-status');
+  const retryGeo=document.getElementById('geo-retry');
+  let locating=null;
+  function locate(){
+    if(locating)return locating;
+    retryGeo.disabled=true;
+    geoStatus.textContent='Obteniendo ubicación del dispositivo…';
+    locating=new Promise(resolve=>{
+      let done=false;
+      const finish=(value,message)=>{
+        if(done)return;
+        done=true;
+        clearTimeout(timer);
+        geoStatus.textContent=message;
+        resolve(value);
+      };
+      const fail=err=>finish('',err?.code===1?
+        'Permiso denegado. Permite la ubicación en el navegador y reintenta.':
+        'Sin ubicación automática. Activa la ubicación y reintenta o agrega la dirección manualmente.');
+      const timer=setTimeout(()=>fail(),12000);
+      try{
+        if(!navigator.geolocation)return fail();
+        navigator.geolocation.getCurrentPosition(({coords})=>{
+          const {latitude,longitude,accuracy}=coords;
+          if(!Number.isFinite(latitude)||!Number.isFinite(longitude))return fail();
+          const value=latitude.toFixed(6)+', '+longitude.toFixed(6)+
+            (Number.isFinite(accuracy)?' · ±'+Math.ceil(accuracy)+' m':'');
+          finish(value,'Ubicación del dispositivo · '+value);
+        },fail,{enableHighAccuracy:true,timeout:10000,maximumAge:15000});
+      }catch{fail()}
+    }).finally(()=>{locating=null;retryGeo.disabled=false});
+    return locating;
   }
+  retryGeo.addEventListener('click',locate);
+  locate();
   const submit = document.getElementById('guardar');
   const pending = new Set();
   for (const card of document.querySelectorAll('[data-photo]')) {
@@ -2439,6 +2470,7 @@ PHOTO_SCRIPT = """
     download.addEventListener('click',saveLocal);
     let version = 0, original=null, instant='', index=0, previous='', timer;
     const form=submit.form;
+    let position='',geoTask=null,fromGallery=false;
     function details(){
       const f=form.elements;
       const type=f.tipo_concreto.selectedOptions[0]?.textContent || 'Concreto';
@@ -2446,7 +2478,8 @@ PHOTO_SCRIPT = """
       const location=document.getElementById('identificacion-elemento').value.trim();
       const title=card.querySelector('legend').textContent.replace(/^Foto de /i,'');
       const label=[f.mezcla.value,type,title,location].filter(Boolean).join(' · ').toLocaleUpperCase('es');
-      return [instant,address.value.trim(),city.value.trim(),region.value.trim(),label,
+      return [instant,position ? (fromGallery?'Ubicación de carga · ':'')+position : '',
+              address.value.trim(),[city.value.trim(),region.value.trim()].filter(Boolean).join(', '),label,
               site.toLocaleUpperCase('es'),'Número de índice: '+index];
     }
     function refresh(){
@@ -2475,6 +2508,9 @@ PHOTO_SCRIPT = """
       if (!file) return;
       clearTimeout(timer);
       original=file;
+      fromGallery=!input.hasAttribute('capture');
+      position='';
+      geoTask=locate();
       automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
@@ -2486,11 +2522,19 @@ PHOTO_SCRIPT = """
     async function render(file, fresh){
       clearTimeout(timer);
       const attempt = ++version;
-      const lines=details();
       pending.add(card);
       submit.disabled = true;
       status.textContent = 'Preparando fotografía…';
       try {
+        if(geoTask){
+          status.textContent='Obteniendo ubicación para la foto…';
+          const result=await geoTask;
+          if(attempt!==version)return;
+          position=result;
+          geoTask=null;
+        }
+        status.textContent='Preparando fotografía…';
+        const lines=details();
         const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines);
         if (attempt !== version) return;
         encoded.value = data;
@@ -2499,7 +2543,7 @@ PHOTO_SCRIPT = """
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB';
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (position?'':' · Sin coordenadas. Vuelve a tomar la foto si necesitas ubicación.');
       } catch {
         if (attempt === version) {
           remove.click();
@@ -4950,12 +4994,15 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <input type="hidden" name="tolerancia" value="{escape(shown_tolerance, quote=True)}"></label>
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 
-<details class="wide sample-group"><summary>Marca de agua automática · Ubicación de la obra</summary>
-<p>Verifica la ubicación antes de fotografiar. Se guarda en este navegador junto con el consecutivo de fotos. En fotos de galería se indica la hora de carga.</p>
+<div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
+<p id="geo-status" role="status">Solicitando ubicación…</p>
+<button type="button" id="geo-retry">Actualizar ubicación</button>
+<p>Las fotos nuevas incluyen las coordenadas del dispositivo. Para imágenes de galería se indica el lugar de carga. Actualizar la ubicación no modifica las fotos anteriores.</p>
+<details><summary>Agregar dirección manual (opcional)</summary>
 <label>Dirección<input id="photo-address" maxlength="90" placeholder="Dirección de la obra (opcional)"></label>
-<label>Ciudad<input id="photo-city" maxlength="60" value="Ibagué"></label>
-<label>Departamento<input id="photo-region" maxlength="60" value="Tolima"></label>
-</details>
+<label>Ciudad<input id="photo-city" maxlength="60"></label>
+<label>Departamento<input id="photo-region" maxlength="60"></label>
+</details></div>
 {photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
 {diameter_editor(1,values)}
 <div class="wide" id="foto-segunda" hidden>
