@@ -2433,24 +2433,20 @@ PHOTO_SCRIPT = """
     const controller=new AbortController();
     const cancel=setTimeout(()=>controller.abort(),6500);
     try{
-      const params=new URLSearchParams({lat:lat.toFixed(5),lon:lon.toFixed(5),limit:'5',radius:'0.08'});
-      const response=await fetch('https://photon.komoot.io/reverse?'+params,{
-        signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
+      const body=new URLSearchParams({lat:String(lat),lon:String(lon),
+        sesion:document.getElementById('guardar').form.elements.sesion.value});
+      const response=await fetch('/concreto/ubicacion',{method:'POST',signal:controller.signal,body});
       if(!response.ok)throw Error();
-      const {features}=await response.json();
-      for(const feature of features){
-        const p=feature.properties||{};
-        const road=p.street || (p.osm_key==='highway'?p.name:'');
-        if(!road)continue;
-        const text=[propertyLine(road,p.housenumber||''),p.city||p.locality||'',p.state||''];
-        lastPlace={lat,lon,text,time:Date.now()};
-        return text;
-      }
-      throw Error();
+      const text=await response.json();
+      if(!text[0])throw Error();
+      lastPlace={lat,lon,text,time:Date.now()};
+      return text;
     }finally{clearTimeout(cancel)}
   }
   function locate(){
     if(locating)return locating;
+    const maps=document.getElementById('maps-link');
+    maps.hidden=true;
     retryGeo.disabled=true;
     geoStatus.textContent='Obteniendo ubicación del dispositivo…';
     locating=new Promise(resolve=>{
@@ -2472,11 +2468,14 @@ PHOTO_SCRIPT = """
           const {latitude,longitude,accuracy}=coords;
           if(!Number.isFinite(latitude)||!Number.isFinite(longitude))return fail();
           if(done)return;
+          maps.href='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(latitude+','+longitude);
+          maps.hidden=false;
+          if(maps.dataset.enabled!=='1')return finish('','Abre Google Maps para verificar la dirección e ingrésala en el formulario.');
           if(accuracy>100)return finish('','Ubicación imprecisa. Reintenta o ingresa la dirección del predio.');
           geoStatus.textContent='Buscando la dirección del predio…';
           try{
             const value=await streetAddress(latitude,longitude);
-            finish(value,'Dirección aproximada · '+value.filter(Boolean).join(', '));
+            finish(value,'Google Maps · '+value.filter(Boolean).join(', '));
           }catch{
             finish('','No se encontró una dirección. Reintenta o escribe la dirección del predio.');
           }
@@ -5045,8 +5044,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
-<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección manual tiene prioridad. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
-<details><summary>Corregir dirección del predio (opcional)</summary>
+<a class="back" id="maps-link" hidden target="_blank" rel="noopener noreferrer" data-enabled="{int(bool(environ.get('GOOGLE_MAPS_API_KEY')))}">Ver ubicación en Google Maps ↗</a>
+<p>Comprueba la dirección del predio. En galería se usa el lugar de carga. La dirección manual tiene prioridad.</p>
+<details {'open' if not environ.get('GOOGLE_MAPS_API_KEY') else ''}><summary>Confirmar o corregir dirección del predio</summary>
 <label>Dirección<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
 <label>Departamento<input id="photo-region" maxlength="60"></label>
@@ -8226,6 +8226,25 @@ CLAIM_ASSET = script_asset(CLAIM_JS)
 CHART_ASSET = script_asset(STRENGTH_CHART_SCRIPT)
 
 
+def google_address(lat,lon):
+    from urllib.request import urlopen
+    key=environ.get("GOOGLE_MAPS_API_KEY")
+    if not key:
+        return []
+    query=urlencode(dict(latlng=f"{lat},{lon}", language="es", key=key))
+    with urlopen("https://maps.googleapis.com/maps/api/geocode/json?"+query,timeout=5) as reply:
+        data=json.load(reply)
+    for result in data.get("results",[]):
+        parts={kind:item["long_name"] for item in result.get("address_components",[]) for kind in item["types"]}
+        if "route" not in parts:
+            continue
+        street=result.get("formatted_address","").split(",")[0].strip()
+        if not street or "plus_code" in result.get("types",[]):
+            continue
+        return [street,parts.get("locality") or parts.get("administrative_area_level_2",""),parts.get("administrative_area_level_1","")]
+    return []
+
+
 class AppHandler(BaseHTTPRequestHandler):
     def accepts_gzip(self):
         encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
@@ -8376,7 +8395,7 @@ class AppHandler(BaseHTTPRequestHandler):
         strength = path == "/concreto/resistencias"
         work_action = fullmatch(r"/obra/(actividad|corte|novedad|acabados)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar|editar|eliminar)", path)
-        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE, MOISTURE) and not recording and not equipment_action and not work_action and not strength:
+        if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE, MOISTURE, "/concreto/ubicacion") and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -8407,6 +8426,29 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         previous_token = self.session_token()
         accounts = self.server.accounts
+        if path == "/concreto/ubicacion":
+            user=accounts.current_user(previous_token)
+            if not user or "/concreto" not in allowed_modules(user) or not compare_digest(previous_token.encode(),form.get("sesion",[""])[0].encode()):
+                self.send_error(403)
+                return
+            try:
+                lat,lon=(float(form[k][0]) for k in ("lat","lon"))
+                if not (-90<=lat<=90 and -180<=lon<=180):
+                    raise ValueError
+            except (ValueError,KeyError):
+                self.send_error(400)
+                return
+            try:
+                payload=json.dumps(google_address(lat,lon)).encode()
+            except (OSError,ValueError,KeyError,TypeError):
+                payload=b"[]"
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if path == MOISTURE:
             username = accounts.current_user(previous_token)
             if not username or "/concreto" not in allowed_modules(username) or not compare_digest(previous_token.encode(),form.get("sesion",[""])[0].encode()):
