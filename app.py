@@ -3706,7 +3706,7 @@ AGGREGATES = ("Arena","Grava")
 
 def moisture_slots(fields):
     # Preserve historical slot indices when opening older records.
-    last=max([1]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
+    last=max([3]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
     return range(1,min(last,1440)+1)
 
 
@@ -3763,8 +3763,8 @@ def save_moisture(form, user):
         previous=json.loads(row[1]) if row else {}
         old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
         current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
-        if any(i>6 for i in current_slots-old_slots) or len(current_slots)>max(6,len(old_slots)):
-            raise ValueError("El máximo es de seis tomas por jornada.")
+        if any(i>3 for i in current_slots-old_slots) or len(current_slots)>max(3,len(old_slots)):
+            raise ValueError("El máximo es de tres tomas por jornada.")
         for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
@@ -3790,11 +3790,11 @@ def moisture_pdf(day):
     image=admin_report_signature(ADMIN_USERNAME)
     fingerprint=sha256(image.encode()).hexdigest() if image else ""
     pages,photos=[],{}
-    groups=[i for i in moisture_slots(data) if data.get(f"hora{i}")]
-    capacity=6
+    groups=[i for i in moisture_slots(data) if i<=3 or data.get(f"hora{i}")]
+    capacity=3
     for offset in range(0,max(1,len(groups)),capacity):
         takes=groups[offset:offset+capacity]
-        cmds=[b"q 1 0 0 1 0 396 cm 0.55 w 0 0 0 RG"]
+        cmds=[b"q 0.55 w 0 0 0 RG"]
         pages.append(cmds)
         def box(x,y,w,h,gray=False):
             cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
@@ -3824,9 +3824,8 @@ def moisture_pdf(day):
             x+=w
         for n,i in enumerate(takes):
             top=136+54*n
-            measured=[m for m in AGGREGATES if data.get(f"wh{i}{m}") and data.get(f"ws{i}{m}")]
-            height=54//max(1,len(measured))
-            for j,m in enumerate(measured):
+            height=27
+            for j,m in enumerate(AGGREGATES):
                 k=str(i)+m
                 wet,dry=data.get("wh"+k,""),data.get("ws"+k,"")
                 vals=[date.fromisoformat(day).strftime("%d/%m/%Y"),data.get("hora"+str(i),""),m,
@@ -3928,18 +3927,13 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div class="formula"><strong>% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2</strong><b>DONDE:</b>
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
-    <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=6 else ''}>＋ Agregar toma de humedad</button>
-    <span id="take-status" role="status">{len(blocks)} de 6 · Arena y grava</span></div>
     <div class="report-actions controls">
-    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Solo tomas guardadas</a></div></form>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Media carta horizontal</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
 MOISTURE_UI = """
 <style>
-#weights .add-take{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:14px 0;padding:12px;border:1px dashed #dc8b3d;background:#fff7ed;border-radius:12px}
-#weights #add-hour{background:#a84600;color:white;font-weight:bold;min-height:46px;border:0;border-radius:9px;padding:10px 16px;cursor:pointer}
-#weights #add-hour:disabled{opacity:.6;cursor:default}
 #weights .sheet{background:white;color:#111;font:12px Arial,sans-serif;border:1px solid #111}
 #weights .mast,#weights .formula,#weights .by{display:grid;grid-template-columns:15% 71% 14%;align-items:stretch;font-weight:bold}
 #weights .mast>div,#weights .formula>*,#weights .by label{display:block;margin:0;padding:6px;border:1px solid #111;align-content:center;color:#111;font-size:inherit}
@@ -3974,21 +3968,15 @@ MOISTURE_UI = """
 #weights td:nth-child(6),#weights td:nth-child(10),#weights td:last-child{grid-column:1/-1}
 #weights input:not([type=hidden]){font-size:16px}
 #weights .formula,#weights .by{display:block}}
-@page{size:letter portrait;margin:8mm}
+@page{size:8.5in 5.5in;margin:5mm}
 @media print{
 body:has(#weights),body:has(#weights) main,#moisture,#weights{padding:0!important;margin:0!important;max-width:none!important;width:100%!important;display:block!important;background:white!important}
 header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{display:none!important}
 #weights .sheet{font:8pt Arial,sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
 #weights tbody[hidden]{display:none!important} #weights tbody{break-inside:avoid} #weights .mast>div{padding:3px} #weights .mast{line-height:1.05} #weights table{min-width:0!important} #weights .sheet{break-inside:avoid}
-#weights tbody:not(:has(.used)){display:none!important}
-#weights tr:not(.used):last-child{display:none!important}
-#weights tr:not(.used):first-child:has(+ .used) td:not(.eng){display:none!important}
-#weights tr:not(.used) td:not(.eng){color:transparent!important}
-#weights tr:not(.used) td:not(.eng)>*{visibility:hidden}
 #weights .eng img{height:7mm}
 #weights .eng small{font-size:5.7pt}
 #weights .eng time{font-size:5pt}
-#weights tbody:not(:has(.used)) .ink{display:none}
 #weights th{font-size:7pt}
 #weights .reading-row td{height:8mm;padding:0 1px}
 #weights .paper{display:inline!important}
@@ -4035,29 +4023,6 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
  form.querySelectorAll('tr.reading-row').forEach(bindReading);
  document.getElementById('half-pdf').onclick=e=>{
    if(dirty){e.preventDefault();alert('Guarda la jornada antes de abrir el PDF.')}
- };
- const add=document.getElementById('add-hour');
- add.onclick=()=>{
-   const table=form.querySelector('table'),n=table.tBodies.length+1;
-   if(n>6)return;
-   const pair=table.tBodies[0].cloneNode(true);
-   pair.querySelector('.signed')?.remove();
-   pair.querySelectorAll('input').forEach(input=>{
-     input.name=input.name.replace(/[0-9]+/,String(n));
-     if(input.type==='checkbox'){
-       input.checked=input.defaultChecked=false;
-       input.parentElement.lastChild.textContent=' Firmar toma '+n+' al guardar';
-     }else{
-       input.defaultValue=input.value='';
-       input.setAttribute('aria-label',input.getAttribute('aria-label').replace(/[0-9]+$/,String(n)));
-     }
-   });
-   table.appendChild(pair);
-   pair.querySelectorAll('tr.reading-row').forEach(bindReading);
-   document.getElementById('take-status').textContent='Toma '+n+' de 6 · Arena y grava';
-   add.disabled=n>=6;
-   pair.querySelector('input[type=time]').focus({preventScroll:true});
-   pair.scrollIntoView({block:'center'});
  };
  form.querySelectorAll('.by input').forEach(x=>{const sync=()=>x.nextElementSibling.textContent=x.value;x.oninput=sync;sync()});
  form.addEventListener('input',()=>{dirty=true;document.querySelector('#moisture [role=status]').textContent='Cambios sin guardar'});
@@ -7374,7 +7339,7 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 792' if moisture_letter else '595 842'}] {annotations} "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 396' if moisture_letter else '595 842'}] {annotations} "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
