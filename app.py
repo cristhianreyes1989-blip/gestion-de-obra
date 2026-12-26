@@ -2434,19 +2434,21 @@ PHOTO_SCRIPT = """
     const margin=w*.007;
     ctx.font=size+'px Arial, sans-serif';
     ctx.textAlign='right';
-    const rows=data.slice(0,4).filter(Boolean);
+    const rows=[];
+    for(const part of data.filter(Boolean)){
     let text='';
-    for(const word of data[4].split(' ')){
+    for(const word of part.split(' ')){
       if(text && ctx.measureText(text+' '+word).width>w-2*margin){
         rows.push(text);text='';
       }
       text+=(text?' ':'')+word;
     }
-    rows.push(text,data[5],data[6]);
+    rows.push(text);
+    }
     const step=Math.min(size*1.16,h*.34/rows.length);
     const gradient=ctx.createLinearGradient(0,h-step*(rows.length+1.4),0,h);
     gradient.addColorStop(0,'rgba(0,0,0,0)');
-    gradient.addColorStop(1,'rgba(0,0,0,.29)');
+    gradient.addColorStop(1,'rgba(0,0,0,.58)');
     ctx.fillStyle=gradient;
     ctx.fillRect(0,h-step*(rows.length+1.4),w,step*(rows.length+1.4));
     ctx.font=(step/1.16)+'px Arial, sans-serif';
@@ -2508,57 +2510,88 @@ PHOTO_SCRIPT = """
   async function streetAddress(lat,lon){
     if(lastPlace && Date.now()-lastPlace.time<300000 &&
        Math.hypot(lat-lastPlace.lat,lon-lastPlace.lon)<0.00012)return lastPlace.text;
-    const controller=new AbortController();
-    const cancel=setTimeout(()=>controller.abort(),6500);
-    try{
-      const params=new URLSearchParams({lat:lat.toFixed(5),lon:lon.toFixed(5),limit:'12',radius:'0.08',lang:'es'});
-      const response=await fetch('https://photon.komoot.io/reverse?'+params,{
-        signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
-      if(!response.ok)throw Error();
-      const {features}=await response.json();
-      const text=placeLines(features);
-      lastPlace={lat,lon,text,time:Date.now()};
-      return text;
-    }finally{clearTimeout(cancel)}
+    let best=null;
+    for(const radius of ['0.08','0.25']){
+      const controller=new AbortController();
+      const cancel=setTimeout(()=>controller.abort(),4500);
+      try{
+        const params=new URLSearchParams({lat:lat.toFixed(5),lon:lon.toFixed(5),limit:'12',radius});
+        const response=await fetch('https://photon.komoot.io/reverse?'+params,{
+          signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer'});
+        if(response.status===429||response.status===403)break;
+        if(!response.ok)continue;
+        const {features}=await response.json();
+        const text=placeLines(features);
+        if(radius==='0.25'){
+          // Only use the wider search for administrative areas.
+          text[0]='';
+          text[1]='';
+        }
+        best=best?best.map((v,i)=>v||text[i]):text;
+        if(best[0]||best[2])break;
+      }catch{}finally{clearTimeout(cancel)}
+    }
+    if(!best?.some(Boolean))throw Error();
+    if(best[0])lastPlace={lat,lon,text:best,time:Date.now()};
+    return best;
+  }
+  function bestFix(){
+    return new Promise((resolve,reject)=>{
+      const geo=navigator.geolocation;
+      let best=null,id,done=false;
+      const finish=err=>{
+        if(done)return;
+        done=true;
+        clearTimeout(timer);
+        if(id!==undefined)geo.clearWatch(id);
+        if(best && err?.code!==1)resolve(best);else reject(err);
+      };
+      const timer=setTimeout(()=>finish(),12000);
+      const read=({coords})=>{
+        if(done||![coords.latitude,coords.longitude,coords.accuracy].every(Number.isFinite))return;
+        if(!best||coords.accuracy<best.accuracy)best=coords;
+        if(best.accuracy<=25)finish();
+        else geoStatus.textContent='Afinando ubicación GPS · ±'+Math.ceil(best.accuracy)+' m…';
+      };
+      try{
+        const options={enableHighAccuracy:true,timeout:11500,maximumAge:0};
+        if(geo.watchPosition)id=geo.watchPosition(read,e=>{if(e.code===1)finish(e)},options);
+        else geo.getCurrentPosition(p=>{read(p);finish()},finish,options);
+      }catch(e){finish(e)}
+    });
   }
   function locate(){
     if(locating)return locating;
     retryGeo.disabled=true;
     geoStatus.textContent='Obteniendo ubicación del dispositivo…';
-    locating=new Promise(resolve=>{
-      let done=false;
-      const finish=(value,message)=>{
-        if(done)return;
-        done=true;
-        clearTimeout(timer);
-        geoStatus.textContent=message;
-        resolve(value);
-      };
-      const fail=err=>finish('',err?.code===1?
-        'Permiso denegado. Permite la ubicación en el navegador y reintenta.':
-        'Sin ubicación automática. Activa la ubicación y reintenta o agrega la dirección manualmente.');
-      const timer=setTimeout(()=>fail(),18000);
+    locating=(async()=>{
       try{
-        if(!navigator.geolocation)return fail();
-        navigator.geolocation.getCurrentPosition(async ({coords})=>{
-          const {latitude,longitude,accuracy}=coords;
-          if(!Number.isFinite(latitude)||!Number.isFinite(longitude))return fail();
-          if(done)return;
-          if(accuracy>60)return finish('','Ubicación imprecisa. Reintenta o ingresa la dirección del predio.');
-          geoStatus.textContent='Buscando la dirección del predio…';
-          try{
-            const value=await streetAddress(latitude,longitude);
-            finish(value,'Ubicación aproximada (±'+Math.ceil(accuracy)+' m) · '+value.filter(Boolean).join(', ')+
-              (value[1]?'':' · Falta barrio')+(value[0]?'':' · Falta dirección'));
-          }catch{
-            finish('','No se encontró una dirección. Reintenta o escribe la dirección del predio.');
-          }
-        },fail,{enableHighAccuracy:true,timeout:10000,maximumAge:15000});
-      }catch{fail()}
-    }).finally(()=>{locating=null;retryGeo.disabled=false});
+        const {latitude,longitude,accuracy}=await bestFix();
+        if(accuracy>500)throw Error();
+        geoStatus.textContent='Buscando la dirección del predio…';
+        const value=[...await streetAddress(latitude,longitude)];
+        if(accuracy>60)value[0]='';
+        if(accuracy>150)value[1]='';
+        if(!value.some(Boolean))throw Error();
+        geoStatus.textContent='Ubicación aproximada (±'+Math.ceil(accuracy)+' m) · '+value.filter(Boolean).join(', ')+
+          (value[0]?'':' · Completa la dirección del predio.')+(value[1]?'':' · Falta barrio.');
+        if(!value[0])address.closest('details').open=true;
+        return value;
+      }catch(e){
+        geoStatus.textContent=e?.code===1?'Permite la ubicación en el navegador y pulsa Actualizar ubicación.':
+          'No se pudo determinar la dirección. Activa el GPS y reintenta o completa los datos manualmente.';
+        address.closest('details').open=true;
+        return '';
+      }
+    })().finally(()=>{locating=null;retryGeo.disabled=false});
     return locating;
   }
-  retryGeo.addEventListener('click',()=>{lastPlace=null;locate()});
+  const pendingLocations=new Set();
+  retryGeo.addEventListener('click',async()=>{
+    lastPlace=null;
+    const value=await locate();
+    if(value)for(const apply of pendingLocations)apply(value);
+  });
   locate();
   const submit = document.getElementById('guardar');
   const pending = new Set();
@@ -2611,6 +2644,12 @@ PHOTO_SCRIPT = """
       pending.add(card);submit.disabled=true;
       timer=setTimeout(()=>render(original,false),300);
     }
+    pendingLocations.add(value=>{
+      if(!original||geoTask||position?.[0]||address.value.trim())return;
+      if(!confirm('¿Estás en el mismo lugar? Aplicar la ubicación actual a '+card.querySelector('legend').textContent+' y descargar la foto corregida.'))return;
+      position=value;
+      if(JSON.stringify(details())!==previous){automatic=true;refresh()}
+    });
     form.addEventListener('identificationchange',refresh);
     for(const field of [address,district,city,region])field.addEventListener('input',refresh);
     remove.addEventListener('click', () => {
@@ -5349,6 +5388,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
+<small>Si falta la dirección en una foto nueva, actualiza la ubicación desde el mismo predio antes de guardar.</small>
 <p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección manual tiene prioridad. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Corregir dirección del predio (opcional)</summary>
 <label>Dirección<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
