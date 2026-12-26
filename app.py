@@ -698,7 +698,7 @@ button.concrete-delete { background:#fde9e7; color:#8e261b; border:1px solid #e9
 
 .work-shortcuts a { display:inline-block; padding:.55rem .8rem; border-radius:.65rem; background:#ffe6cb; color:#542900; font-weight:750; text-decoration:none; }
 .work-gantt-wrap { overflow:auto; margin-top:.85rem; }
-.work-gantt { min-width:660px; }
+.work-gantt { min-width:1020px; padding-right:3rem; }
 .gantt-row { display:grid; grid-template-columns:12rem minmax(0,1fr); align-items:center; gap:1.3rem; padding:.5rem 2.6rem .5rem .3rem; border-bottom:1px solid var(--line); }
 .gantt-row small { display:block; color:#763400; }
 .gantt-axis,.gantt-track { position:relative; }
@@ -931,6 +931,82 @@ def loconstruimos_logo(css_class):
     return f'<img class="{css_class} format-logo" src="{BRAND_URL}" alt="Loconstruimos.co">'
 
 
+MONTHS_CO = "Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre".split()
+DATE_CO = re.compile(r"(?<![\w-])(?:(20\d\d)-(\d\d)-(\d\d)|(\d\d)[/-](\d\d)[/-](20\d\d))(?!\d)")
+TIME_CO = re.compile(r"(?<![\d:])([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d:]|\s*[ap]\.m)",re.I)
+
+
+def display_co(value):
+    def calendar_day(m):
+        y,month,d,dd,mm,yy=m.groups()
+        try:
+            day=date(int(y or yy),int(month or mm),int(d or dd))
+        except ValueError:
+            return m[0]
+        return f"{day.day} de {MONTHS_CO[day.month-1]} de {day.year}"
+    def clock(m):
+        h=int(m[1])
+        return f"{h%12 or 12:02}:{m[2]} {'a.m' if h<12 else 'p.m'}"
+    value=re.sub(r"(?<![\w-])(20\d\d-\d\d-\d\d) (\d\d:\d\d)",r"\1    Hora: \2",value)
+    return TIME_CO.sub(clock,DATE_CO.sub(calendar_day,value))
+
+
+DATE_UI = r"""
+<script>
+function displayCO(text){
+  const months="Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre".split(" ");
+  return text.replace(/(^|[^\w-])(20\d\d-\d\d-\d\d) (\d\d:\d\d)/g,'$1$2  Hora: $3').replace(/(^|[^\w-])(?:(20\d\d)-(\d\d)-(\d\d)|(\d\d)[/-](\d\d)[/-](20\d\d))(?!\d)/g,
+    (v,p,y,m,d,dd,mm,yy)=>{
+      const dt=new Date(Date.UTC(+(y||yy),+(m||mm)-1,+(d||dd)));
+      return dt.getUTCDate()===+(d||dd)&&months[+(m||mm)-1]?p+(+(d||dd))+' de '+months[+(m||mm)-1]+' de '+(y||yy):v;
+    }).replace(/(^|[^\d:])([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d:]|\s*[ap]\.m)/gi,
+      (_,p,h,m)=>p+String(+h%12||12).padStart(2,'0')+':'+m+(+h<12?' a.m':' p.m'));
+}
+document.addEventListener('DOMContentLoaded',()=>{
+  function formatNode(node){
+    if(node.nodeType===3){
+      if(!/[0-9][:\/-][0-9]/.test(node.data)||node.parentElement?.closest('script,style,textarea,option,code,svg,[contenteditable]'))return;
+      const result=displayCO(node.data);
+      if(result!==node.data)node.data=result;
+    }else if(node.nodeType===1){
+      const walk=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);
+      while(walk.nextNode())formatNode(walk.currentNode);
+    }
+  }
+  formatNode(document.body);
+  document.title=displayCO(document.title);
+  new MutationObserver(changes=>{
+    for(const change of changes){
+      if(change.type==='characterData')formatNode(change.target);
+      else change.addedNodes.forEach(formatNode);
+    }
+  }).observe(document.body,{childList:true,subtree:true,characterData:true});
+  for(const input of document.querySelectorAll('input[type=date],input[type=time]')){
+    const view=document.createElement('span');
+    view.className='co-display';
+    const container=document.createElement('span');
+    container.className='co-picker';
+    input.before(container);container.append(input,view);
+    const update=()=>{view.textContent=displayCO(input.value);container.classList.toggle('has-date',!!input.value)};
+    input.addEventListener('input',update);
+    input.addEventListener('change',update);
+    input.form?.addEventListener('reset',()=>requestAnimationFrame(update));
+    update();
+  }
+});
+</script>
+<style>
+.co-picker{position:relative;display:block;min-width:0}
+.co-display{display:none;pointer-events:none}
+@media screen{
+.co-picker.has-date:not(:focus-within) input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:pointer}
+.co-picker.has-date:not(:focus-within) .co-display{display:block;background:white;border:1px solid #dec8ae;padding:.56em;border-radius:.45em;color:#422909;line-height:1.3}
+}
+@media print{.co-picker.has-date input{display:none!important}.co-picker.has-date .co-display{display:block}}
+</style>
+"""
+
+
 def page(title, content, navigation="", account="", login=False, concrete=False):
     logo = loconstruimos_logo("site-logo")
     brand = logo + "<span>Gestión de Obra</span>"
@@ -949,6 +1025,7 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{DATE_UI}
 <title>{title} | Gestión de Obra</title>
 <link rel="icon" type="image/webp" href="{CTR_URL}">
 <link rel="stylesheet" href="{STYLE_URL}">
@@ -2524,8 +2601,8 @@ PHOTO_SCRIPT = """
     const t=new Date(moment.getTime()-5*3600000);
     const month='Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre'.split(' ')[t.getUTCMonth()];
     const h=t.getUTCHours(),pad=n=>String(n).padStart(2,'0');
-    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+'   Hora:'+pad(h%12||12)+
-      t.toISOString().slice(13,19)+(h<12?' am':' pm');
+    return 'Fecha: '+t.getUTCDate()+' de '+month+' de '+t.getUTCFullYear()+'   Hora: '+pad(h%12||12)+
+      t.toISOString().slice(13,16)+(h<12?' a.m':' p.m');
   }
   function zoneLabel(zone,manual,number){
     const match=zone.match(/comuna *([0-9]+)/i);
@@ -2960,7 +3037,7 @@ def strength_csv(design):
     def number(value):
         return "" if value is None else f"{value:.3f}".replace(".", ",")
     for _, d, specimen, remision, day, readings, _, details in records:
-        row = [cell(v) for v in (d, specimen, remision, day, *(details.get(key, "") for key, _, _ in STRENGTH_DETAILS))]
+        row = [cell(v) for v in (d, specimen, remision, display_co(day), *(display_co(details.get(key, "")) for key, _, _ in STRENGTH_DETAILS))]
         for age in ages:
             show = age != 56 or strength_needs_56(readings, details)
             raw = readings.get(str(age))
@@ -3630,7 +3707,7 @@ def asc_samples_workbook(day):
             if name=="xl/worksheets/sheet1.xml":
                 xml=data.decode()
                 xml=xml[:xml.index('<row r="4"')]+''.join(rows)+xml[xml.index('</sheetData>'):]
-                data=xml.replace('FECHA_OBRA',escape(day)).replace('A1:T5',f'A1:T{3+len(rows)}').encode()
+                data=xml.replace('FECHA_OBRA',escape(display_co(day))).replace('A1:T5',f'A1:T{3+len(rows)}').encode()
             dst.writestr(name,data)
     return out.getvalue()
 
@@ -3912,7 +3989,7 @@ def moisture_pdf(day):
             cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
         def label(x,y,w,h,text,size=6,bold=False,left=False):
             if not text:return
-            text=str(text)
+            text=display_co(str(text))
             while True:
                 lines=[v for line in text.splitlines() for v in wrap(line,max(1,int((w-3)/(.57*size))))]
                 if len(lines)*size*1.14<=h-1 or size<3:break
@@ -3957,7 +4034,7 @@ def moisture_pdf(day):
                 scale=min(72/iw,signature_height/ih)
                 cmds.append(f"q {iw*scale:.2f} 0 0 {ih*scale:.2f} {x+(83-iw*scale)/2:.2f} {396-top-signature_height-1} cm /Engineer Do Q".encode())
                 label(x,top+group_height-17,83,10,FUNDIDA_ENGINEER,5.3)
-                label(x,top+group_height-7,83,7,approval["stamp"],5.5)
+                label(x,top+group_height-8,83,8,approval["stamp"].replace(" ","\n",1),4)
             else:
                 cmds.append(f"{x+6} {396-top-group_height+9} m {x+77} {396-top-group_height+9} l S".encode())
             top+=group_height
@@ -4123,8 +4200,8 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
      const w=grams(wet.value),s=grams(dry.value);
      group.classList.toggle('used',Array.from(group.querySelectorAll('input:not([type=time]):not([type=checkbox])')).some(x=>x.value.trim()));
      const pair=group.closest('tbody');
-     pair.querySelectorAll('.hour-copy').forEach(x=>x.textContent=pair.querySelector('input[type=time]').value);
-     group.querySelectorAll('input:not([type=checkbox])').forEach(x=>x.nextElementSibling.textContent=x.value);
+     pair.querySelectorAll('.hour-copy').forEach(x=>x.textContent=displayCO(pair.querySelector('input[type=time]').value));
+     group.querySelectorAll('input:not([type=checkbox])').forEach(x=>{if(x.type!=='time')x.nextElementSibling.textContent=x.value});
      dry.setCustomValidity('');
      if(w===null||s===null){out.value='';return}
      if(!s||w<s){out.value='Revisar';dry.setCustomValidity(!s?'M2 debe ser mayor que cero':'M1 debe ser mayor o igual a M2');return}
@@ -5201,7 +5278,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         for row, metadata in group:
             identifier, hour, remision, element, reading, notes, photo, username = row
             metric, unit, _, _ = measurement_settings(metadata)
-            title = f"Sector {sector:02d}  |  {hour}  |  Registro {identifier:05d}"
+            title = f"Sector {sector:02d}  |  Hora: {display_co(hour)}  |  Registro {identifier:05d}"
             classification = concrete_comparison(reading, metadata)
             card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto") or {
                 f"Extensión · Diámetro {i}": (metadata.get(f"linea{i}"),diameter_label(metadata,i)) for i in (1,2)})
@@ -5301,7 +5378,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     ])
     photo = admin_report_signature(issued_by)
     signature = pdf_jpeg(photo) if photo else None
-    return checklist_pdf(f"Fecha de fundida: {day} · Informe GO-{day.replace('-', '')}", None,
+    return checklist_pdf(f"Fecha: {day} · Informe GO-{day.replace('-', '')}", None,
                          sections, cards=cards, signature_image=signature, card_statuses=card_statuses, diagrams=diagrams,
                          overview=(("Mediciones", len(entries)), ("Dentro del intervalo", inside),
                                    ("Fuera del intervalo", outside), ("Sin criterio", missing)))
@@ -5439,8 +5516,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {revision_input}
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 {feedback}
-<label>Fecha del ensayo<input readonly name="fecha" value="{escape(stamp[:10])}"></label>
-<label>Hora del ensayo · Colombia<input readonly name="hora" value="{escape(stamp[11:])}"></label>
+<input type="hidden" name="fecha" value="{escape(stamp[:10])}">
+<input type="hidden" name="hora" value="{escape(stamp[11:])}">
+<strong class="wide" id="sample-clock">Fecha: {display_co(stamp[:10])} &nbsp; Hora: {display_co(stamp[11:])}</strong>
 <p class="wide sample-tip">{"Se conserva la fecha y hora del registro original." if identifier is not None else "La fecha y la hora del asentamiento y de la muestra se asignan automáticamente al guardar."}</p>
 <script>
 (() => {{
@@ -5452,6 +5530,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
    const local=new Date(base+performance.now()-start).toISOString();
    fields.fecha.value=local.slice(0,10);
    fields.hora.value=local.slice(11,19);
+   document.getElementById('sample-clock').textContent='Fecha: '+displayCO(fields.fecha.value)+'  Hora: '+displayCO(fields.hora.value);
  }}
  tick();
  setInterval(tick,1000);
@@ -6032,7 +6111,7 @@ def sample_report(sample_id, issued_by=""):
 <div class="report-heading"><div>
 <h2>Informe individual de {escape(method.lower())}</h2>
 <p>{escape(metadata.get('obra') or 'Obra sin consignar')}</p>
-<p>{escape(day)} · {escape(hour)} · Remisión {escape(remision)}</p>
+<p>Fecha: {display_co(day)} &nbsp; Hora: {display_co(hour)} · Remisión {escape(remision)}</p>
 </div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
 {element_silhouette(metadata["tipo_elemento"]) if metadata.get("tipo_elemento") in ("cimentacion", "columna_pantalla") else ""}
@@ -6711,7 +6790,7 @@ def inspection_document(key, identifier, row, batch=None):
     sections = [
         ("Datos de la inspección", [
             ("Equipo", "", machine),
-            ("Fecha y hora", "", when),
+            ("Fecha", "", when),
             *[(k, "", v) for k, v in pre.get("fields", {}).items() if v and k != "Formato" and (k != "Proyecto / obra" or len(v)>57)],
             ("Estado al registrar", INSPECTION_STATES[severity][0], f"{len(rows)} componentes registrados"),
         ]),
@@ -6745,7 +6824,7 @@ def inspection_document(key, identifier, row, batch=None):
 
 
 def pdf_text(x, y, value, size=9, font="F1", color="0.27 0.13 0.03"):
-    encoded = value.encode("cp1252", errors="replace")
+    encoded = display_co(value).encode("cp1252", errors="replace")
     safe = encoded.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
     return f"{color} rg BT /{font} {size} Tf {x} {y} Td (".encode() + safe + b") Tj ET"
 
@@ -7006,6 +7085,8 @@ def location_drawing(top, height_pt, kind, letters, numbers, rows, cols, points)
 
 
 def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(), executive=False, compact=False, inspection_signature=(), signature_image=None, single_page=False, overview=(), card_statuses=None, resistance_chart=None, diagrams=None, claim=False, inspection_header=None, batch=None):
+    equipment=display_co(equipment)
+    sections=[(title,[tuple(display_co(v) if isinstance(v,str) else v for v in row) for row in rows]) for title,rows in sections]
     cards = cards or {}
     card_statuses = card_statuses or {}
     fundida = identifier is None
@@ -7044,7 +7125,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             *([pdf_text(40, 742, ("Obra · " + inspection_header["Proyecto / obra"])[:64], 9, "F2")] if inspection_header and "Proyecto / obra" in inspection_header else []),
             pdf_text(40, 812, "GESTIÓN DE OBRA", 10, "F2", "0.48 0.22 0.03"),
             pdf_text(40, 783, report_title, 16 if claim else 23, "F2", "0.27 0.13 0.03"),
-            pdf_text(40, 758, equipment, 12, "F1", "0.27 0.13 0.03"),
+            pdf_text(40, 758, equipment, min(12,round(650/max(1,len(equipment)),2)), "F1", "0.27 0.13 0.03"),
             *([pdf_text(40, 743, f"Responsable técnico: {FUNDIDA_ENGINEER}", 9, "F1", "0.48 0.22 0.03")] if fundida and not executive else []),
             pdf_text(250 if inspection_header and "Formato" in inspection_header else 359, 810, "CONCRETO" if resistance_report else "OBRA" if executive else "CONCRETO" if fundida else f"REGISTRO {identifier:05d}", 9, "F2", "0.27 0.13 0.03"),
             b"q 58 0 0 58 495 745 cm /CRLogo Do Q" if REPORT_CTR.get() else f"q 120 0 0 {120 * LOCONSTRUIMOS_LOGO_SIZE[1] / LOCONSTRUIMOS_LOGO_SIZE[0]:.2f} 435 761 cm /CRLogo Do Q".encode(),
@@ -8025,8 +8106,8 @@ def equipment_detail(key, token, username, feedback="", error=False, day="", val
 <input type="hidden" name="solicitud" value="{attr('solicitud',token_urlsafe(18))}">
 <div class="sample-form inspection-meta">
 <label>Equipo<input value="{escape(name, quote=True)}" readonly></label>
-<div>Hora de Colombia · <strong id="clock">{now}</strong><br>Al firmar se registra la hora del servidor. Solo el administrador puede corregir o eliminar el registro.</div>
-<script>(()=>{{const start=performance.now(),base=Date.parse("{now.replace(' ','T')}-05:00");setInterval(()=>document.getElementById('clock').textContent=new Date(base+performance.now()-start).toLocaleString('es-CO',{{timeZone:'America/Bogota'}}),1000)}})()</script>
+<div>Fecha: <strong id="clock">{display_co(now[:10])}  Hora: {display_co(now[11:])}</strong><br>Al firmar se registra la hora del servidor. Solo el administrador puede corregir o eliminar el registro.</div>
+<script>(()=>{{const start=performance.now(),base=Date.parse("{now.replace(' ','T')}-05:00");setInterval(()=>document.getElementById('clock').textContent=displayCO(new Date(base+performance.now()-start-18000000).toISOString().slice(0,16).replace('T','  Hora: ')),1000)}})()</script>
 <label>Proyecto / obra<input readonly value="{WORK_SITE}"></label>{extras}</div>
 {grouped_checklist}
 <label>Novedades<textarea name="novedades" maxlength="2000" rows="3" placeholder="Agrega novedades generales del turno.">{attr("novedades")}</textarea></label>
@@ -8430,10 +8511,10 @@ def work_gantt(activities, cuts_by_activity, current):
     def track(start, end, cls, caption):
         offset = (date.fromisoformat(start) - first).days / span * 100
         width = ((date.fromisoformat(end) - date.fromisoformat(start)).days + 1) / span * 100
-        return f'<span class="gantt-bar {cls}" style="left:{offset:.5f}%;width:{width:.5f}%" title="{escape(caption, quote=True)}"></span>'
+        return f'<span class="gantt-bar {cls}" style="left:{offset:.5f}%;width:{width:.5f}%" title="{escape(display_co(caption), quote=True)}"></span>'
     ticks = sorted({round((span - 1) * i / 4) for i in range(5)})
     labels = "".join(
-        f'<span style="left:{offset/max(span-1,1)*100:.5f}%">{(first+timedelta(days=offset)):%d/%m/%y}</span>'
+        f'<span style="left:{offset/max(span-1,1)*100:.5f}%">{(first+timedelta(days=offset)):%d/%m/%Y}</span>'
         for offset in ticks
     )
     rows = []
