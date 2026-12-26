@@ -2451,7 +2451,9 @@ PHOTO_SCRIPT = """
     ctx.font=size+'px Arial, sans-serif';
     ctx.textAlign='right';
     const rows=[];
-    for(const part of data.filter(Boolean)){
+    for(const [index,part] of data.entries()){
+    if(!part)continue;
+    if(index===1){rows.push(part);continue;}
     let text='';
     for(const word of part.split(' ')){
       if(text && ctx.measureText(text+' '+word).width>w-2*margin){
@@ -2471,7 +2473,14 @@ PHOTO_SCRIPT = """
     ctx.shadowColor='rgba(0,0,0,.95)';
     ctx.shadowBlur=size*.11;ctx.shadowOffsetY=size*.045;
     ctx.fillStyle='white';
-    rows.forEach((line,i)=>ctx.fillText(line,w-margin,h-step*(rows.length-i-.75),w-2*margin));
+    rows.forEach((line,i)=>{
+      ctx.font=(i===1 && data[1]?'bold ':'')+(step/1.16)+'px Arial, sans-serif';
+      if(i===1 && data[1]){
+        const fit=Math.min(1,(w-2*margin)/ctx.measureText(line).width);
+        ctx.font='bold '+(fit*step/1.16)+'px Arial, sans-serif';
+      }
+      ctx.fillText(line,w-margin,h-step*(rows.length-i-.75),w-2*margin);
+    });
     ctx.restore();
   }
   let counter=0;
@@ -2521,7 +2530,7 @@ PHOTO_SCRIPT = """
     const t=new Date(moment.getTime()-5*3600000);
     const month='Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre'.split(' ')[t.getUTCMonth()];
     const h=t.getUTCHours(),pad=n=>String(n).padStart(2,'0');
-    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+' Hora:'+pad(h%12||12)+
+    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+'   Hora:'+pad(h%12||12)+
       t.toISOString().slice(13,19)+(h<12?' am':' pm');
   }
   function zoneLabel(zone,manual,number){
@@ -2652,7 +2661,7 @@ PHOTO_SCRIPT = """
       const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
       const title=card.querySelector('legend').textContent.trim().replace(/^Foto de /i,'');
       const [,zone,town,department]=position||['','','',''];
-      return [instant,address.value.trim(),zoneLabel(zone,district.value.trim(),comuna.value.trim()),
+      return [instant,[address.value.trim(),zoneLabel(zone,district.value.trim(),comuna.value.trim())].filter(Boolean).join(', '),
               [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join('-'),
               type.trim()+'- '+title,
               document.getElementById('identificacion-elemento').value.trim(),
@@ -2727,7 +2736,7 @@ PHOTO_SCRIPT = """
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[2].startsWith('Barrio ') && lines[2].includes('Comuna ') && lines[3]?'':' · Revisa el barrio, la comuna y la ciudad antes de guardar.');
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1].includes('Barrio ') && lines[1].includes('Comuna ') && lines[2]?'':' · Revisa el barrio, la comuna y la ciudad antes de guardar.');
       } catch {
         if (attempt === version) {
           remove.click();
@@ -5453,7 +5462,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
 <small>Si falta la dirección en una foto nueva, actualiza la ubicación desde el mismo predio antes de guardar.</small>
-<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección de la obra se imprime antes del barrio. El GPS estima barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección y el barrio se imprimen juntos en una sola línea. El GPS estima barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Corregir dirección del predio (opcional)</summary>
 <label>Dirección de la obra en la foto<input id="photo-address" maxlength="90" value="Calle 114 # 21 SUR-34"></label>
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
