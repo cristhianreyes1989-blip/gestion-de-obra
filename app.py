@@ -2365,7 +2365,7 @@ MARK_SCRIPT = """
 
 
 COMPACT_SCRIPT = """
-  async function compactEvidence(file, limit, stamp=null) {
+  async function compactEvidence(file, limit, stamp=null, slump=false) {
     let source;
     let objectUrl;
     try {
@@ -2393,7 +2393,7 @@ COMPACT_SCRIPT = """
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.imageSmoothingQuality = 'high';
         context.drawImage(source, 0, 0, canvas.width, imageHeight);
-        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp,await stampLogo());
+        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp,await stampLogo(slump));
         const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
         if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
         if (blob.size > limit) {
@@ -2419,17 +2419,18 @@ PHOTO_SCRIPT = """
 <script>
 (() => {
 """ + COMPACT_SCRIPT + """
-  async function stampLogo(){
-    const logo=document.querySelector('img.site-logo');
+  async function stampLogo(slump){
+    const logo=slump ? document.getElementById("slump-logo") : document.querySelector('img.site-logo');
     if(!logo.complete || !logo.naturalWidth) await logo.decode();
     return logo;
   }
   function drawEvidenceStamp(ctx,w,h,data,logo){
     ctx.save();
-    const width=Math.min(w*.23,h*.23);
+    const width=logo.id==="slump-logo"?Math.min(w*.34,h*.52):Math.min(w*.23,h*.23);
+    const logoHeight=width*logo.naturalHeight/logo.naturalWidth;
     ctx.fillStyle='#fff';
-    ctx.fillRect(w-width,0,width,width);
-    ctx.drawImage(logo,w-width,0,width,width);
+    ctx.fillRect(w-width,0,width,logoHeight);
+    ctx.drawImage(logo,w-width,0,width,logoHeight);
     const size=Math.min(w*.031,h*.036);
     const margin=w*.007;
     ctx.font=size+'px Arial, sans-serif';
@@ -2703,7 +2704,7 @@ PHOTO_SCRIPT = """
         }
         status.textContent='Preparando fotografía…';
         const lines=details();
-        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines);
+        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines, card.querySelector("legend").dataset.method==="slump");
         if (attempt !== version) return;
         encoded.value = data;
         previous=JSON.stringify(lines);
@@ -5478,6 +5479,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide"><button id="guardar" type="submit">Guardar registro</button></div>
 </form>
 </section>
+<img hidden id="slump-logo" src="{BRAND_URL}" alt="Loconstruimos.co">
 {PHOTO_JS}
 <script>
 (() => {{
@@ -5652,6 +5654,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     const shownTolerance = type.value ? tolerance : config.historicalTolerance;
     concreteForm.elements.tolerancia.value = shownTolerance;
     document.getElementById('tolerancia-visible').value = shownTolerance ? '±' + shownTolerance + ' ' + unit : 'Sin consignar';
+    document.getElementById("foto-titulo-foto").dataset.method = method;
     document.getElementById('foto-titulo-foto').textContent = method === 'expansion' ? 'Foto de extensión · Diámetro 1' : 'Foto de ' + label;
     updateAverage();
     document.getElementById('medicion-etiqueta').textContent = label + ' · valor medido (' + unit + ')';
