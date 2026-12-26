@@ -3763,8 +3763,8 @@ def save_moisture(form, user):
         previous=json.loads(row[1]) if row else {}
         old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
         current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
-        if any(i>3 for i in current_slots-old_slots) or len(current_slots)>max(3,len(old_slots)):
-            raise ValueError("El máximo es de tres tomas por jornada.")
+        if any(i>6 for i in current_slots-old_slots) or len(current_slots)>max(6,len(old_slots)):
+            raise ValueError("Máximo 12 registros diarios en 6 tomas de arena y grava.")
         for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
@@ -3790,11 +3790,14 @@ def moisture_pdf(day):
     image=admin_report_signature(ADMIN_USERNAME)
     fingerprint=sha256(image.encode()).hexdigest() if image else ""
     pages,photos=[],{}
-    groups=[i for i in moisture_slots(data) if i<=3 or data.get(f"hora{i}")]
-    capacity=3
+    measured={i:[m for m in AGGREGATES if data.get(f"wh{i}{m}") and data.get(f"ws{i}{m}")]
+              for i in moisture_slots(data) if data.get(f"hora{i}")}
+    groups=[i for i in measured if measured[i]]
+    full=sum(map(len,measured.values()))>8
+    capacity=6
     for offset in range(0,max(1,len(groups)),capacity):
         takes=groups[offset:offset+capacity]
-        cmds=[b"q 0.55 w 0 0 0 RG"]
+        cmds=[b"q 1 0 0 1 0 396 cm 0.55 w 0 0 0 RG" if full else b"q 0.55 w 0 0 0 RG"]
         pages.append(cmds)
         def box(x,y,w,h,gray=False):
             cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
@@ -3822,10 +3825,11 @@ def moisture_pdf(day):
             box(x,104,w,32,True)
             label(x,104,w,32,t,5.8)
             x+=w
-        for n,i in enumerate(takes):
-            top=136+54*n
-            height=27
-            for j,m in enumerate(AGGREGATES):
+        top=136
+        group_height=min(92 if full else 56,(548 if full else 174)//max(len(takes),1))
+        for i in takes:
+            height=group_height/len(measured[i])
+            for j,m in enumerate(measured[i]):
                 k=str(i)+m
                 wet,dry=data.get("wh"+k,""),data.get("ws"+k,"")
                 vals=[date.fromisoformat(day).strftime("%d/%m/%Y"),data.get("hora"+str(i),""),m,
@@ -3835,21 +3839,23 @@ def moisture_pdf(day):
                     box(x,top+j*height,w,height)
                     label(x,top+j*height,w,height,v,6.3,col==8)
                     x+=w
-            box(x,top,83,54)
+            box(x,top,83,group_height)
             approval=data.get(f"aval{i}",{})
             if image and approval.get("user")==ADMIN_USERNAME and approval.get("image")==fingerprint:
                 if len(pages) not in photos:photos[len(pages)]=[("Engineer",pdf_jpeg(image))]
                 _,iw,ih,_=photos[len(pages)][0][1]
-                scale=min(72/iw,27/ih)
-                cmds.append(f"q {iw*scale:.2f} 0 0 {ih*scale:.2f} {x+(83-iw*scale)/2:.2f} {396-top-29} cm /Engineer Do Q".encode())
-                label(x,top+29,83,15,FUNDIDA_ENGINEER,5.3)
-                label(x,top+43,83,9,approval["stamp"],5.5)
+                signature_height=group_height-18
+                scale=min(72/iw,signature_height/ih)
+                cmds.append(f"q {iw*scale:.2f} 0 0 {ih*scale:.2f} {x+(83-iw*scale)/2:.2f} {396-top-signature_height-1} cm /Engineer Do Q".encode())
+                label(x,top+group_height-17,83,10,FUNDIDA_ENGINEER,5.3)
+                label(x,top+group_height-7,83,7,approval["stamp"],5.5)
             else:
-                cmds.append(f"{x+6} {396-top-41} m {x+77} {396-top-41} l S".encode())
+                cmds.append(f"{x+6} {396-top-group_height+9} m {x+77} {396-top-group_height+9} l S".encode())
+            top+=group_height
         if offset+len(takes)<len(groups):
             cmds.append(b"Q")
             continue
-        footer=136+54*len(takes)
+        footer=top
         baseline=396-footer-55
         for x,w in [(12,282),(294,59),(353,247)]:box(x,footer,w,34)
         label(12,footer,282,34,"% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2".replace("−","-"),7,True)
@@ -3861,7 +3867,7 @@ def moisture_pdf(day):
             label(x+60,footer+34,w-72,20,data.get(key,""),7,True)
             cmds.append(f"{x+60} {baseline} m {x+w-12} {baseline} l S".encode())
         cmds.append(b"Q")
-    return assemble_pdf(pages,photos,{},False,False,False,False,"",moisture_letter=True)
+    return assemble_pdf(pages,photos,{},False,False,False,False,"",moisture_letter=792 if full else 396)
 
 
 def moisture_page(token, day, saved=False, form=None, error="",username=""):
@@ -3887,7 +3893,9 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
         return f'<td rowspan="2" class="eng">{mark}{control}<span class="ink"></span></td>'
     def field(key,label,limit,attrs=""):
         return f'<input name="{key}" aria-label="{label}" maxlength="{limit}" value="{value(key)}" {attrs}><span class="paper">{value(key)}</span>'
-    for i in moisture_slots(form if form is not None else values):
+    count=max(moisture_slots(form if form is not None else values))
+    expanded=count>3
+    for i in range(1,max(count,6)+1):
         rows=[]
         for m in AGGREGATES:
             k=f"{i}{m}"
@@ -3906,7 +3914,8 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
             {cell("wh","M1 húmeda (g)",14,mass)}{cell("ws","M2 seca (g)",14,mass)}
             <td data-title="Humedad total"><output aria-live="polite">{wt}</output></td>
             {cell("firma","Firma del despachador",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
-        blocks.append(f'<tbody>{"".join(rows)}</tbody>')
+        hidden=" hidden" if i>3 and not expanded else ""
+        blocks.append(f'<tbody{hidden}>{"".join(rows)}</tbody>')
     links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
     stamp=f"Último guardado · {escape(row[2])} · {escape(row[3])}" if row else "Jornada sin guardar"
     return f"""<div id="moisture"><div class="controls"><a class="back" href="/concreto">← Concreto</a>
@@ -3928,12 +3937,15 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
     <div class="report-actions controls">
-    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Media carta horizontal</a></div></form>
+    <button type="button" id="add-six" {'hidden' if expanded else ''}>＋ Agregar 6 registros</button>
+    <span id="total-rows" aria-live="polite"></span>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">Descargar PDF</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
 MOISTURE_UI = """
 <style>
+#weights #add-six{background:#aa4600;color:white;min-height:46px;border-radius:10px}
 #weights .sheet{background:white;color:#111;font:12px Arial,sans-serif;border:1px solid #111}
 #weights .mast,#weights .formula,#weights .by{display:grid;grid-template-columns:15% 71% 14%;align-items:stretch;font-weight:bold}
 #weights .mast>div,#weights .formula>*,#weights .by label{display:block;margin:0;padding:6px;border:1px solid #111;align-content:center;color:#111;font-size:inherit}
@@ -4021,6 +4033,19 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
    });calc();
  }
  form.querySelectorAll('tr.reading-row').forEach(bindReading);
+ const extra=document.getElementById('add-six');
+ const more=Array.from(form.querySelectorAll('tbody[hidden]'));
+ more.forEach(pair=>pair.querySelectorAll('input').forEach(x=>x.disabled=true));
+ extra.onclick=()=>{
+   more.forEach(pair=>{pair.hidden=false;pair.querySelectorAll('input').forEach(x=>x.disabled=false)});
+   extra.hidden=true;
+   more[0].querySelector('input[type=time]').focus();
+ };
+ function updateTotal(){
+   const total=Array.from(form.querySelectorAll('output')).filter(o=>o.value.endsWith('%')).length;
+   document.getElementById('total-rows').textContent=total+' de 12 registros · '+(total>8?'Carta':'Media carta');
+ }
+ form.addEventListener('input',updateTotal);updateTotal();
  document.getElementById('half-pdf').onclick=e=>{
    if(dirty){e.preventDefault();alert('Guarda la jornada antes de abrir el PDF.')}
  };
@@ -7339,7 +7364,7 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 396' if moisture_letter else '595 842'}] {annotations} "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 '+str(moisture_letter) if moisture_letter else '595 842'}] {annotations} "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
