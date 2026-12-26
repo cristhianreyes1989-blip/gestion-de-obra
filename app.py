@@ -3223,7 +3223,7 @@ def site_report(key,group,user):
             pct=sample_percent(m,age)
             rows.append((f"Cilindros · {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"+(f" · {pct} %" if pct is not None else "")))
         total=sample_total(m)
-        rows.append(("Promedio de porcentajes","",f"{total} %" if total is not None else "Pendiente"))
+        rows.append(("Resistencia total de la muestra","",f"{total} %" if total is not None else "Pendiente"))
         rows.extend(("Alerta","",a) for a in sample_alerts(m))
     sections.append(("Seguimiento por diseño" if group else "Resultados de la muestra",rows))
     if points:
@@ -3523,9 +3523,7 @@ def sample_percent(meta,age):
 def sample_total(meta):
     if needs_witnesses(meta) and sample_sum(meta,56) is not None:
         return sample_percent(meta,56)
-    rates=[sample_percent(meta,age) for age in SAMPLE_AGES]
-    if None not in rates:
-        return (sum(rates)/len(rates)).quantize(Decimal("1"),rounding="ROUND_HALF_UP")
+    return sample_percent(meta,28)
 
 
 def needs_witnesses(meta):
@@ -3648,7 +3646,7 @@ PERCENT_SCRIPT = """
       if(rate!==null) rates.push(rate);
       document.getElementById('pct-'+age).textContent=rate===null?'Pendiente':rate+' %';
     }
-    let total=rates.length===3?Math.round(rates.reduce((a,b)=>a+b,0)/3):null;
+    let total=means[28]!==undefined && target>0 ? Math.round(means[28]*1000000/target):null;
     document.getElementById('pct-total').textContent=total===null?'Pendiente':total+' %';
     const group=document.getElementById('witnesses');
     group.hidden=group.disabled=!allow56;
@@ -3658,6 +3656,9 @@ PERCENT_SCRIPT = """
       total=Math.round(witnesses.reduce((a,b)=>a+b,0)*100/(3*target));
       document.getElementById('pct-total').textContent=total+' %';
     }
+    const totalPanel=document.getElementById('pct-total').parentElement;
+    const finalMean=means[56]!==undefined?means[56]:means[28];
+    totalPanel.style.background=total===null?'#993b00':finalMean*10000>=target?'#166534':'#b91c1c';
     const fmt=v=>v.toLocaleString('es-CO',{maximumFractionDigits:6});
     for(const [a,b] of [[3,7],[7,28],[28,56]]){
       if(means[b]<means[a])alerts.push('Involución de '+a+' a '+b+' días. El promedio bajó de '+fmt(means[a])+' a '+fmt(means[b])+' MPa.');
@@ -3718,7 +3719,7 @@ def asc_samples_workbook(day):
             group=f"{cols[0]}{r}:{cols[2]}{r}"
             percent(cols[3],f'IF(AND(COUNT({group})=3,MIN({group})>0,ISNUMBER(F{r}),F{r}>0),ROUND(AVERAGE({group})*100/F{r},0)/100,"")',sample_percent(m,age))
         refs=f"O{r},S{r},W{r}"
-        percent("X",f'IF(AND(COUNT(Y{r}:AA{r})=3,MIN(Y{r}:AA{r})>0,F{r}>0),ROUND(AVERAGE(Y{r}:AA{r})*100/F{r},0)/100,IF(COUNT({refs})=3,ROUND(AVERAGE({refs})*100,0)/100,""))',sample_total(m))
+        percent("X",f'IF(AND(COUNT(Y{r}:AA{r})=3,MIN(Y{r}:AA{r})>0,F{r}>0),ROUND(AVERAGE(Y{r}:AA{r})*100/F{r},0)/100,IF(ISNUMBER(W{r}),W{r},""))',sample_total(m))
         for c,k in zip(("Y","Z","AA"),WITNESSES):
             cell(c,m.get(k) if needs_witnesses(m) else "",True)
         rows.append(f'<row r="{r}" ht="42" customHeight="1">{"".join(cells)}</row>')
