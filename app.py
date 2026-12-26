@@ -1087,7 +1087,14 @@ def column_codes(raw, strict=False):
     return sorted(codes,key=COLUMN_ORDER.get)
 
 
-SAMPLE_LOCATION_FIELDS = ("eje_alfabetico", "eje_numerico", "columna")
+def beam_axes(raw):
+    axes = list(dict.fromkeys(code.strip().upper() for code in raw.split(",") if code.strip()))
+    if any(not fullmatch("[A-Z][1-9][0-9]?", code) for code in axes):
+        raise ValueError("Selecciona ejes de viga entre A1 y Z99.")
+    return axes
+
+
+SAMPLE_LOCATION_FIELDS = ("ejes_viga", "eje_alfabetico", "eje_numerico", "columna")
 COMMON_SAMPLE = {*SAMPLE_LOCATION_FIELDS, "mezcla", "objetivo", "tolerancia"}
 
 
@@ -1323,6 +1330,9 @@ def element_identification(element, metadata):
     kind=metadata.get("tipo_elemento")
     codes=column_codes(metadata.get("columna",""))
     axes=[metadata[k].removeprefix("Eje ") for k in ("eje_alfabetico","eje_numerico") if metadata.get(k)]
+    if kind=="viga" and metadata.get("ejes_viga"):
+        axes=["-".join(beam_axes(metadata["ejes_viga"]))]
+        codes=[]
     if codes:
         axes.append("-".join(codes))
     if kind in ("columna","columna_pantalla"):
@@ -1863,7 +1873,7 @@ def save_sample(form, user, identifier=None):
             metadata[key]=raw
     if choice == "si":
         metadata["hora_muestreo"] = prior.get("hora_muestreo") or hour
-    metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key != "columna"})
+    metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key not in ("columna","ejes_viga")})
     metadata["columna"] = ", ".join(column_codes(form.get("columna", [""])[0],strict=True))
     for key, options in (
         ("eje_alfabetico", AXES_ALPHA),
@@ -1898,6 +1908,11 @@ def save_sample(form, user, identifier=None):
     if choice == "si":
         norms.append(SPECIMEN_NORM)
     metadata["tipo_elemento"] = element_type
+    if element_type=="viga":
+        beam=beam_axes(form.get("ejes_viga",[""])[0])
+        if beam:
+            metadata["ejes_viga"]=", ".join(beam)
+            metadata["columna"]=metadata["eje_numerico"]=metadata["eje_alfabetico"]=""
     if element_type in ("pantalla","columna_pantalla"):
         wall=field("pantalla_codigo",8,False).upper()
         if wall and not fullmatch("W[0-9]{1,6}",wall):
@@ -2436,7 +2451,9 @@ PHOTO_SCRIPT = """
     ctx.font=size+'px Arial, sans-serif';
     ctx.textAlign='right';
     const rows=[];
-    for(const part of data.filter(Boolean)){
+    for(const [index,part] of data.entries()){
+    if(!part)continue;
+    if(index===1){rows.push(part);continue;}
     let text='';
     for(const word of part.split(' ')){
       if(text && ctx.measureText(text+' '+word).width>w-2*margin){
@@ -2456,7 +2473,14 @@ PHOTO_SCRIPT = """
     ctx.shadowColor='rgba(0,0,0,.95)';
     ctx.shadowBlur=size*.11;ctx.shadowOffsetY=size*.045;
     ctx.fillStyle='white';
-    rows.forEach((line,i)=>ctx.fillText(line,w-margin,h-step*(rows.length-i-.75),w-2*margin));
+    rows.forEach((line,i)=>{
+      ctx.font=(i===1 && data[1]?'bold ':'')+(step/1.16)+'px Arial, sans-serif';
+      if(i===1 && data[1]){
+        const fit=Math.min(1,(w-2*margin)/ctx.measureText(line).width);
+        ctx.font='bold '+(fit*step/1.16)+'px Arial, sans-serif';
+      }
+      ctx.fillText(line,w-margin,h-step*(rows.length-i-.75),w-2*margin);
+    });
     ctx.restore();
   }
   let counter=0;
@@ -2506,7 +2530,7 @@ PHOTO_SCRIPT = """
     const t=new Date(moment.getTime()-5*3600000);
     const month='Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre'.split(' ')[t.getUTCMonth()];
     const h=t.getUTCHours(),pad=n=>String(n).padStart(2,'0');
-    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+' Hora:'+pad(h%12||12)+
+    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+'   Hora:'+pad(h%12||12)+
       t.toISOString().slice(13,19)+(h<12?' am':' pm');
   }
   function zoneLabel(zone,manual,number){
@@ -2637,7 +2661,7 @@ PHOTO_SCRIPT = """
       const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
       const title=card.querySelector('legend').textContent.trim().replace(/^Foto de /i,'');
       const [,zone,town,department]=position||['','','',''];
-      return [instant,zoneLabel(zone,district.value.trim(),comuna.value.trim()),
+      return [instant,[address.value.trim(),zoneLabel(zone,district.value.trim(),comuna.value.trim())].filter(Boolean).join(', '),
               [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join('-'),
               type.trim()+'- '+title,
               document.getElementById('identificacion-elemento').value.trim(),
@@ -2712,7 +2736,7 @@ PHOTO_SCRIPT = """
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1].startsWith('Barrio ') && lines[1].includes('Comuna ') && lines[2]?'':' · Revisa el barrio, la comuna y la ciudad antes de guardar.');
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1].includes('Barrio ') && lines[1].includes('Comuna ') && lines[2]?'':' · Revisa el barrio, la comuna y la ciudad antes de guardar.');
       } catch {
         if (attempt === version) {
           remove.click();
@@ -4661,13 +4685,13 @@ def claim_unit(key):
 
 def claim_page(token,selected,reference=""):
     with connect(SAMPLES_DB) as db:
-        def claim_element(element,kind,columns,alpha,numeric,wall,level):
-            return element_identification(element,dict(tipo_elemento=kind,columna=columns or "",
+        def claim_element(element,kind,columns,alpha,numeric,wall,level,beam):
+            return element_identification(element,dict(tipo_elemento=kind,ejes_viga=beam,columna=columns or "",
                 eje_alfabetico=alpha,eje_numerico=numeric,pantalla_codigo=wall,nivel_muestra=level))
-        db.create_function("claim_element",7,claim_element)
+        db.create_function("claim_element",8,claim_element)
         rows=db.execute("""SELECT id,sample_date,remision,claim_element(elemento,json_extract(metadata,'$.tipo_elemento'),
             json_extract(metadata,'$.columna'),json_extract(metadata,'$.eje_alfabetico'),json_extract(metadata,'$.eje_numerico'),
-            json_extract(metadata,'$.pantalla_codigo'),json_extract(metadata,'$.nivel_muestra')),json_extract(metadata,'$.mezcla'),
+            json_extract(metadata,'$.pantalla_codigo'),json_extract(metadata,'$.nivel_muestra'),json_extract(metadata,'$.ejes_viga')),json_extract(metadata,'$.mezcla'),
             json_extract(metadata,'$.codigo_muestra') FROM samples WHERE deleted_at IS NULL
             ORDER BY sample_date DESC,id DESC""").fetchall()
         designs=db.execute("SELECT name,resistance,doses FROM concrete_designs ORDER BY name COLLATE NOCASE").fetchall()
@@ -5396,6 +5420,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 </script>
 <label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'Se asigna al guardar, según el año de la fundida'}"></label>
 {concrete_element_picker(values)}
+<fieldset class="wide column-picker" id="beam-picker" hidden><legend>Ejes de la viga</legend>
+<input type="hidden" name="ejes_viga" value="{attr('ejes_viga')}">
+<div><select aria-label="Letra del eje de viga" id="beam-letter">{''.join(f'<option>{x}</option>' for x in COLUMN_LETTERS)}</select>
+<select aria-label="Número del eje de viga" id="beam-number">{''.join(f'<option>{x}</option>' for x in range(1,100))}</select>
+<button type="button" id="beam-add">+ Agregar eje</button></div>
+<div id="beam-list" aria-live="polite"></div></fieldset>
 {common_select("eje_alfabetico", "Eje alfabético", AXES_ALPHA)}
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
 <fieldset class="wide column-picker"><legend>Columnas</legend>
@@ -5432,9 +5462,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
 <small>Si falta la dirección en una foto nueva, actualiza la ubicación desde el mismo predio antes de guardar.</small>
-<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La foto muestra barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección y el barrio se imprimen juntos en una sola línea. El GPS estima barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Corregir dirección del predio (opcional)</summary>
-<label>Dirección de referencia (no se imprime)<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
+<label>Dirección de la obra en la foto<input id="photo-address" maxlength="90" value="Calle 114 # 21 SUR-34"></label>
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
 <label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
@@ -5531,6 +5561,28 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     renderColumns();
     columnSelect.focus();
   }};
+  const beamBox=document.getElementById('beam-picker');
+  const beamField=concreteForm.elements.ejes_viga;
+  const letter=document.getElementById('beam-letter'), number=document.getElementById('beam-number');
+  const beamAdd=document.getElementById('beam-add'), beamList=document.getElementById('beam-list');
+  const beam=new Set(beamField.value.split(',').map(v=>v.trim()).filter(Boolean));
+  function drawBeam() {{
+    beamField.value=[...beam].join(', ');
+    beamList.replaceChildren();
+    for(const code of beam) {{
+      const btn=document.createElement('button');
+      btn.type='button';btn.textContent=code+' ×';btn.setAttribute('aria-label','Quitar eje '+code);
+      btn.onclick=()=>{{ beam.delete(code);drawBeam();updateIdentification(); }};
+      beamList.append(btn);
+    }}
+  }}
+  function advanceBeam() {{
+    while(beam.has(letter.value+number.value)&&Number(number.value)<99) number.value=String(Number(number.value)+1);
+  }}
+  beamAdd.onclick=()=>{{
+    beam.add(letter.value+number.value);advanceBeam();drawBeam();updateIdentification();
+  }};
+  drawBeam();advanceBeam();
   function updateIdentification() {{
     const pending = columnSelect.value;
     addColumn.disabled = !pending || codes.has(pending);
@@ -5544,10 +5596,24 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     otherInput.required = selected?.value === 'otro';
     const name = manual ? otherInput.value.trim() : selected?.dataset.elementLabel;
     const kind=selected?.value;
+    const isBeam=kind==='viga';
+    beamBox.hidden=beamBox.disabled=!isBeam;
+    beamAdd.disabled=beam.has(letter.value+number.value);
+    const legacy={str(bool(identifier and chosen_type=="viga" and not attr("ejes_viga"))).lower()} && !beam.size;
+    for(const key of ['eje_alfabetico','eje_numerico']) {{
+      const control=concreteForm.elements[key];
+      control.disabled=control.closest('label').hidden=isBeam&&!legacy;
+    }}
+    const oldPicker=columnField.closest('fieldset');
+    oldPicker.disabled=oldPicker.hidden=isBeam&&!legacy;
     const wall=concreteForm.elements.pantalla_codigo;
     wall.disabled=document.getElementById('wall-code').hidden=!['pantalla','columna_pantalla'].includes(kind);
     const axes=['eje_alfabetico','eje_numerico'].map(key=>concreteForm.elements[key].value.replace(/^Eje /,'')).filter(Boolean);
     if(columnField.value) axes.push(columnField.value.split(', ').join('-'));
+    if(isBeam&&!legacy) {{
+      axes.length=0;
+      if(beam.size)axes.push([...beam].join('-'));
+    }}
     const parts=[['columna','columna_pantalla'].includes(kind)?(selectedCodes.size>1?'Columnas':'Columna'):name];
     if(axes.length)parts.push((axes.length===1 && !axes[0].includes("-")?"Eje ":"Ejes ")+axes.join(' / '));
     if(kind==='columna_pantalla')parts.push('Pantalla');
@@ -6668,6 +6734,22 @@ def plan_axes(indices, limit):
 
 def location_panels(meta):
     kind = meta.get("tipo_elemento") or "otro"
+    if kind=="viga" and meta.get("ejes_viga"):
+        points=[(ord(c[0]),int(c[1:])) for c in beam_axes(meta["ejes_viga"])]
+        panels=[]
+        start=0
+        while start<len(points):
+            stop=start+1
+            while stop<len(points):
+                test=points[start:stop+1]
+                if len({a for a,n in test})>5 or len({n for a,n in test})>11:
+                    break
+                stop+=1
+            path=points[start:stop]
+            panels.append((kind,plan_axes({a for a,n in path},5),plan_axes({n for a,n in path},11),set(),set(),path))
+            if stop==len(points): break
+            start=stop-1
+        return panels
     letters = meta.get("eje_alfabetico", "").removeprefix("Eje ").split("-")
     numbers = meta.get("eje_numerico", "").removeprefix("Eje ").split("-")
     rows = {ord(a) for a in letters if len(a)==1 and a in COLUMN_LETTERS}
@@ -6868,6 +6950,13 @@ def location_drawing(top, height_pt, kind, letters, numbers, rows, cols, points)
                 mid = (pos+coordinates[previous])//2
                 yield pdf_text(mid-4 if vertical else left-4, high-2 if vertical else mid-2, "...", 8)
             previous = key
+    if kind=="viga" and isinstance(points,list):
+        caption="Ejes de la viga"
+        for (a,n),(b,m) in zip(points,points[1:]):
+            yield f"q {PLAN_ORANGE} RG 5 w {xs[n]} {ys[a]} m {xs[m]} {ys[b]} l S Q".encode()
+        for a,n in points:
+            yield f"q {PLAN_INK} rg {plan_circle(xs[n],ys[a],3)} f Q".encode()
+        points=[]
     for a, n in sorted(points):
         marker = kind if kind in ("zapata", "pilote", "cimentacion", "columna_pantalla", "escalera") else "columna"
         yield from plan_symbol(marker, xs[n], ys[a])
