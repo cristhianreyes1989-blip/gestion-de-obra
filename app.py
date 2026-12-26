@@ -1187,7 +1187,7 @@ def mix_resistance(name):
     return row[0] if row else ""
 
 
-DOSIS = {"cemento":"Cemento", "arena":"Arena", "grava":"Grava", "agua":"Agua",
+DOSIS = {"cemento":"Cemento", "arena":"Arena", "grava":"Grava común 1 pulgada", "grava_fina":"Grava fina ½ pulgada", "agua":"Agua",
          "adiflow":"Adiflow H264", "adicontrol":"Adicontrol 142"}
 
 
@@ -1195,14 +1195,24 @@ def dose_fields(values):
     fields = []
     for key, label in DOSIS.items():
         raw = escape(values.get(key, [""])[0], quote=True)
-        unit = "kg/m³" if key in ("cemento", "arena", "grava") else "L/m³"
+        unit = "kg/m³" if key in ("cemento", "arena", "grava", "grava_fina") else "L/m³"
         fields.append(f'<label>{label} ({unit})<input inputmode="decimal" name="{key}" maxlength="11" value="{raw}" placeholder="0,00"></label>')
-    return '<fieldset class="wide sample-form sample-group"><legend>Dosificación por m³</legend>' + "".join(fields) + '</fieldset>'
+    return '<fieldset class="wide sample-form sample-group"><legend>Dosificación por m³</legend>' + "".join(fields) + """<label>Modo de cálculo<select data-mode><option value="mass">Ingresar cantidades</option><option value="ratio">Ajustar relaciones</option></select></label>
+<label>Agregado total kg/m³<input data-r="total" type="number" min="0" step="any"></label>
+<label>Agua/cemento<input data-r="wc" type="number" min="0" step="any"></label>
+<label>Grava fina/agregado total<input data-r="fine" type="number" min="0" max="1" step="any"></label>
+<label>Arena/agregado total<input data-r="sand" type="number" min="0" max="1" step="any"></label>
+<label>Densidad Adiflow kg/L<input data-r="d1" type="number" min="0.001" step="any"></label>
+<label>Adiflow % masa cemento<input data-r="p1" type="number" min="0" step="any"></label>
+<label>Densidad Adicontrol kg/L<input data-r="d2" type="number" min="0.001" step="any"></label>
+<label>Adicontrol % masa cemento<input data-r="p2" type="number" min="0" step="any"></label>
+<p class="wide" data-status role="status"></p>
+<script>(function(){const b=document.currentScript.closest('fieldset'),f=b.closest('form'),e=f.elements,m=b.querySelector('[data-mode]'),q=k=>b.querySelector('[data-r="'+k+'"]'),n=x=>Number(String(x.value).replace(',','.')),put=(x,v)=>x.value=Number.isFinite(v)?String(Math.round(v*10000)/10000):'',status=b.querySelector('[data-status]');const keys=['arena','grava','grava_fina','agua','adiflow','adicontrol'];function run(){const ratio=m.value==='ratio',c=n(e.cemento);keys.forEach(k=>e[k].readOnly=ratio);['total','wc','fine','sand','p1','p2'].forEach(k=>q(k).readOnly=!ratio);let a=n(e.arena),g=n(e.grava),h=n(e.grava_fina),t=a+g+h;let err='';if(ratio){t=n(q('total'));a=t*n(q('sand'));h=t*n(q('fine'));g=t-a-h;if(g< -0.00001||t<0||n(q('sand'))<0||n(q('fine'))<0){err='Las proporciones de arena y grava fina no pueden sumar más de 100%.';}else{put(e.arena,a);put(e.grava_fina,h);put(e.grava,Math.max(0,g));put(e.agua,c*n(q('wc')));}for(const [k,d,p] of [['adiflow','d1','p1'],['adicontrol','d2','p2']]){if(n(q(d))>0)put(e[k],c*n(q(p))/100/n(q(d)));else if(n(q(p))>0||n(e[k])>0)err='Ingresa la densidad real de los aditivos para calcular litros.';}}else{put(q('total'),t);put(q('wc'),c>0?n(e.agua)/c:NaN);put(q('sand'),t>0?a/t:NaN);put(q('fine'),t>0?h/t:NaN);for(const [k,d,p] of [['adiflow','d1','p1'],['adicontrol','d2','p2']])put(q(p),c>0&&n(q(d))>0?n(e[k])*n(q(d))*100/c:NaN);}status.textContent=err||(t>0?'Arena '+(a/t*100).toFixed(2)+'% · Grava común '+(g/t*100).toFixed(2)+'% · Grava fina '+(h/t*100).toFixed(2)+'%':'');q('sand').setCustomValidity(err);return !err;}b.addEventListener('input',run);b.addEventListener('change',run);f.addEventListener('submit',ev=>{if(!run()){ev.preventDefault();status.scrollIntoView();}});run();})();</script></fieldset>"""
 
 
 def dose_summary(raw):
     items = json.loads(raw)
-    return "".join(f'<div>{label} · {escape(items[key])} {"kg/m³" if key in ("cemento","arena","grava") else "L/m³"}</div>'
+    return "".join(f'<div>{label} · {escape(items[key])} {"kg/m³" if key in ("cemento","arena","grava","grava_fina") else "L/m³"}</div>'
                    for key,label in DOSIS.items() if key in items)
 
 
@@ -4857,7 +4867,7 @@ def claim_case(identifier,reference=""):
 
 
 def claim_unit(key):
-    return "kg" if key in ("cemento","arena","grava") else "L"
+    return "kg" if key in ("cemento","arena","grava","grava_fina") else "L"
 
 
 def claim_page(token,selected,reference=""):
