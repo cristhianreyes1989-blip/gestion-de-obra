@@ -3704,6 +3704,12 @@ def moisture_result(wh, ws):
 AGGREGATES = ("Arena","Grava")
 
 
+def moisture_slots(fields):
+    # One distinct time per minute of the selected day.
+    last=max([3]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
+    return range(1,min(last,1440)+1)
+
+
 def moisture_take(values,i):
     keys=[f"hora{i}"]+[f"{key}{i}{m}" for m in AGGREGATES for key in ("wh","ws","temp","proveedor","hallazgo","firma")]
     return tuple(values.get(k,"") for k in keys)
@@ -3713,7 +3719,7 @@ def save_moisture(form, user):
     day = work_date(form,"fecha")
     data = {}
     hours = set()
-    for i in range(1,10):
+    for i in moisture_slots(form):
         hour = work_field(form,f"hora{i}",5,False)
         for material in AGGREGATES:
             wet,dry = (work_field(form,f"{prefix}{i}{material}",16,False) for prefix in ("wh","ws"))
@@ -3755,7 +3761,7 @@ def save_moisture(form, user):
         if row and any(k.startswith(("wh","ws","hora")) and k not in data for k in json.loads(row[1])):
             raise ValueError("No dejes en blanco mediciones ya guardadas. Corrige los pesos en sus campos.")
         previous=json.loads(row[1]) if row else {}
-        for i in range(1,10):
+        for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
                 if user!=ADMIN_USERNAME or form[key]!=["1"]:
@@ -3780,7 +3786,7 @@ def moisture_pdf(day):
     image=admin_report_signature(ADMIN_USERNAME)
     fingerprint=sha256(image.encode()).hexdigest() if image else ""
     pages,photos=[],{}
-    groups=[i for i in range(1,10) if data.get(f"hora{i}")]
+    groups=[i for i in moisture_slots(data) if data.get(f"hora{i}")]
     if all(i<=3 for i in groups):
         groups=[1,2,3]
     for offset in range(0,len(groups),3):
@@ -3871,7 +3877,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
         return f'<td rowspan="2" class="eng">{mark}{control}<span class="ink"></span></td>'
     def field(key,label,limit,attrs=""):
         return f'<input name="{key}" aria-label="{label}" maxlength="{limit}" value="{value(key)}" {attrs}><span class="paper">{value(key)}</span>'
-    for i in range(1,10):
+    for i in moisture_slots(form if form is not None else values):
         rows=[]
         for m in AGGREGATES:
             k=f"{i}{m}"
@@ -3890,8 +3896,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
             {cell("wh","M1 húmeda (g)",14,mass)}{cell("ws","M2 seca (g)",14,mass)}
             <td data-title="Humedad total"><output aria-live="polite">{wt}</output></td>
             {cell("firma","Firma del despachador",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
-        hidden=' hidden' if i>3 and not value(f"hora{i}") and not any(value(f"{p}{i}{m}") for m in AGGREGATES for p in ("wh","ws","proveedor","temp","hallazgo","firma")) else ''
-        blocks.append(f'<tbody{hidden}>{"".join(rows)}</tbody>')
+        blocks.append(f'<tbody>{"".join(rows)}</tbody>')
     links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
     stamp=f"Último guardado · {escape(row[2])} · {escape(row[3])}" if row else "Jornada sin guardar"
     return f"""<div id="moisture"><div class="controls"><a class="back" href="/concreto">← Concreto</a>
@@ -3912,13 +3917,18 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div class="formula"><strong>% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2</strong><b>DONDE:</b>
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
-    <div class="report-actions controls"><button id="add-hour" type="button" {'' if any('tbody hidden' in x for x in blocks) else 'hidden'}>Agregar toma</button>
+    <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=1440 else ''}>＋ Agregar toma de humedad</button>
+    <span id="take-status" role="status">{len(blocks)} espacios · Arena y grava</span></div>
+    <div class="report-actions controls">
     <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Media carta</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
 MOISTURE_UI = """
 <style>
+#weights .add-take{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:14px 0;padding:12px;border:1px dashed #dc8b3d;background:#fff7ed;border-radius:12px}
+#weights #add-hour{background:#a84600;color:white;font-weight:bold;min-height:46px;border:0;border-radius:9px;padding:10px 16px;cursor:pointer}
+#weights #add-hour:disabled{opacity:.6;cursor:default}
 #weights .sheet{background:white;color:#111;font:12px Arial,sans-serif;border:1px solid #111}
 #weights .mast,#weights .formula,#weights .by{display:grid;grid-template-columns:15% 71% 14%;align-items:stretch;font-weight:bold}
 #weights .mast>div,#weights .formula>*,#weights .by label{display:block;margin:0;padding:6px;border:1px solid #111;align-content:center;color:#111;font-size:inherit}
@@ -3984,7 +3994,7 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
    const [a,b='']=v.split('.');
    return BigInt(a+b.padEnd(4,'0'));
  };
- for(const group of form.querySelectorAll('tr.reading-row')){
+ function bindReading(group){
    const [wet,dry]=group.querySelectorAll('.mass'),out=group.querySelector('output');
    function calc(){
      const w=grams(wet.value),s=grams(dry.value);
@@ -4008,11 +4018,33 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
      calc();
    });calc();
  }
+ form.querySelectorAll('tr.reading-row').forEach(bindReading);
  document.getElementById('half-pdf').onclick=e=>{
    if(dirty){e.preventDefault();alert('Guarda la jornada antes de abrir el PDF.')}
  };
  const add=document.getElementById('add-hour');
- add.onclick=()=>{const pair=form.querySelector('tbody[hidden]');if(pair){pair.hidden=false;pair.querySelector('input').focus()}add.hidden=!form.querySelector('tbody[hidden]')};
+ add.onclick=()=>{
+   const table=form.querySelector('table'),n=table.tBodies.length+1;
+   if(n>1440)return;
+   const pair=table.tBodies[0].cloneNode(true);
+   pair.querySelector('.signed')?.remove();
+   pair.querySelectorAll('input').forEach(input=>{
+     input.name=input.name.replace(/[0-9]+/,String(n));
+     if(input.type==='checkbox'){
+       input.checked=input.defaultChecked=false;
+       input.parentElement.lastChild.textContent=' Firmar toma '+n+' al guardar';
+     }else{
+       input.defaultValue=input.value='';
+       input.setAttribute('aria-label',input.getAttribute('aria-label').replace(/[0-9]+$/,String(n)));
+     }
+   });
+   table.appendChild(pair);
+   pair.querySelectorAll('tr.reading-row').forEach(bindReading);
+   document.getElementById('take-status').textContent='Toma '+n+' añadida · Arena y grava';
+   add.disabled=n>=1440;
+   pair.querySelector('input[type=time]').focus({preventScroll:true});
+   pair.scrollIntoView({block:'center'});
+ };
  form.querySelectorAll('.by input').forEach(x=>{const sync=()=>x.nextElementSibling.textContent=x.value;x.oninput=sync;sync()});
  form.addEventListener('input',()=>{dirty=true;document.querySelector('#moisture [role=status]').textContent='Cambios sin guardar'});
  form.onsubmit=()=>{dirty=false};
@@ -8695,7 +8727,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if not length.isascii() or not length.isdecimal() or len(length) > 8:
             self.send_error(400)
             return
-        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 1_600_000 if path == FINISH_PATH else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 50000 if path == MOISTURE else 16384):
+        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 1_600_000 if path == FINISH_PATH else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 8_000_000 if path == MOISTURE else 16384):
             self.send_error(413)
             return
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
@@ -8704,7 +8736,7 @@ class AppHandler(BaseHTTPRequestHandler):
         try:
             # El diseño incluye sesión, nombre, resistencia y una entrada por material.
             # El formulario de administración añade el campo de acción.
-            limits = {MOISTURE: 131, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
+            limits = {MOISTURE: 1440*14+5, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
             limit = (180 if equipment_action else 160 if recording or path == CLAIM_ROUTE
                      else 40 if strength else 16 if work_action else limits.get(path, 4))
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=limit)
