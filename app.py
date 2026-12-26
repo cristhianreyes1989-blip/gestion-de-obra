@@ -2898,7 +2898,7 @@ def concrete_record_type(metadata):
     return "Solo asentamiento"
 
 
-STRENGTH_AGES = (1, 3, 7, 14, 28, 56)
+STRENGTH_AGES = (3, 7, 28, 56)
 STRENGTH_DETAILS = (
     ("cliente", "Cliente", "text"), ("obra", "Obra", "text"),
     ("objetivo_mpa", "Resistencia de diseño (MPa)", "text"), ("elemento", "Elemento", "text"),
@@ -2932,7 +2932,7 @@ def strength_percent(readings, details, age):
 
 def strength_needs_56(readings, details):
     percent = strength_percent(readings, details, 28)
-    return percent is not None and percent < 100
+    return percent is not None and percent <= 100
 
 
 def visible_strength_result(readings, details, age):
@@ -2974,11 +2974,11 @@ def save_strength_record(form, username):
                 raise ValueError("El registro ya no está disponible.")
             old_readings = json.loads(old[1])
             for age, result in old_readings.items():
-                if isinstance(result, str):
+                if isinstance(result, str) or age in ("1","14"):
                     readings.setdefault(age, result)
         if not strength_needs_56(readings, details):
             if isinstance(readings.get("56"), list):
-                raise ValueError("Los cilindros a 56 días se registran cuando el promedio a 28 días está por debajo del objetivo.")
+                raise ValueError("Los cilindros a 56 días se registran cuando el promedio a 28 días no supera el objetivo.")
             if "56" in old_readings:
                 readings["56"] = old_readings["56"]
         registered = db.execute("SELECT 1 FROM concrete_designs WHERE name = ? COLLATE BINARY", (design,)).fetchone()
@@ -3098,7 +3098,7 @@ def strength_report(design, selected, issued_by):
              f"{low} quedaron por debajo y {len(records)-met-low} carecen de evaluación con tres cilindros y objetivo."),
             ("Alertas de evolución", "", f"{sum(bool(items) for items in declines.values())} registros presentan al menos una disminución entre edades comparables."),
             ("Criterio de lectura", "", "La comparación a 28 días se realiza frente a la resistencia de diseño consignada "
-             "en cada registro. El seguimiento a 56 días se habilita cuando el promedio registrado a 28 días queda por debajo del objetivo."),
+             "en cada registro. El seguimiento a 56 días se habilita cuando el promedio registrado a 28 días no supera el objetivo."),
         ])
     ]
     if not selected:
@@ -3131,7 +3131,7 @@ def strength_report(design, selected, issued_by):
         percent_28 = strength_percent(readings, details, 28)
         if percent_28 is None:
             concept = "Evaluación a 28 días pendiente. Se requiere el promedio de tres cilindros y la resistencia de diseño."
-        elif percent_28 < 100:
+        elif percent_28 <= 100:
             concept = f"El promedio a 28 días equivale al {percent_28:.3f} % del objetivo. Revisar el ensayo y su trazabilidad."
             value_56 = visible_strength_result(readings, details, 56)
             concept += (" Seguimiento a 56 días pendiente." if value_56 is None else
@@ -3141,7 +3141,7 @@ def strength_report(design, selected, issued_by):
         rows.append(("Concepto técnico", "", concept))
         for decline in declines[identifier]:
             rows.append(("Alerta · Disminución de resistencia", "", strength_decline_description(decline)))
-        if declines[identifier] or (percent_28 is not None and percent_28 < 100):
+        if declines[identifier] or (percent_28 is not None and percent_28 <= 100):
             rows.append(("Verificación del hallazgo", "", "Contrastar códigos y edades de ensayo, condiciones de curado y transporte, "
                          "y registros de laboratorio. Documentar la revisión y la decisión del responsable de calidad."))
         sections.append((f"Testigo o serie {specimen} · registro {identifier:05d}", rows))
@@ -3197,7 +3197,10 @@ def site_summary(row):
     i,day,hour,rem,element,reading,revision,m=row
     return [(k,"",v) for k,v in [
         ("Muestra", " · ".join(filter(None,(m.get("codigo_muestra"),rem,day,hour)))),
-        ("Obra"," · ".join(filter(None,(m.get("cliente_muestra"),m.get("obra"))))),
+        ("Cliente",m.get("cliente_muestra")),
+        ("Obra",m.get("obra")),
+        ("Volumen (m³)",m.get("volumen")),
+        ("Cemento (kg/m³)",m.get("cementante_kg_m3")) ,
         ("Elemento y ejes",element_identification(element,m)),
         ("Diseño"," · ".join(filter(None,(m.get("mezcla"),m.get("fc_mpa","")+" MPa" if m.get("fc_mpa") else m.get("resistencia"))))),
         (measurement_settings(m)[0],measured_label(reading,m)),
@@ -3216,8 +3219,8 @@ def site_report(key,group,user):
         sections.append(("Muestra de obra",site_summary(row)))
         for age in (*SAMPLE_AGES,56):
             if age==56 and not needs_witnesses(m):continue
-            keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
-            pct=sample_percent(m,age) if age!=56 else None
+            keys=sample_keys(age)
+            pct=sample_percent(m,age)
             rows.append((f"Cilindros · {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"+(f" · {pct} %" if pct is not None else "")))
         total=sample_total(m)
         rows.append(("Promedio de porcentajes","",f"{total} %" if total is not None else "Pendiente"))
@@ -3409,7 +3412,7 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
 <p class="wide">Cumplimiento = promedio de los tres cilindros de la edad ÷ resistencia de diseño × 100.</p>
 <div class="wide table-wrap"><table><thead><tr><th>Edad</th><th>Cilindro 1 (MPa)</th><th>Cilindro 2 (MPa)</th>
 <th>Cilindro 3 (MPa)</th><th>Promedio (MPa)</th><th>Cumplimiento</th></tr></thead><tbody>{''.join(inputs)}</tbody></table></div>
-<p class="wide strength-alert" id="strength-56-alert" role="alert" hidden>El promedio a 28 días está por debajo del objetivo. Se habilita el registro de los tres cilindros a 56 días.</p>
+<p class="wide strength-alert" id="strength-56-alert" role="alert" hidden>El promedio a 28 días no supera el objetivo. Se habilita el registro de los tres cilindros a 56 días.</p>
 <div class="wide"><button type="submit">Guardar resistencias (MPa)</button></div>
 </form></section>
 {CHART_ASSET}
@@ -3441,7 +3444,7 @@ if (strengthForm) {
       const sum = complete ? values.reduce((a, b) => a + b, 0) : null;
       const percent = target && sum !== null ? 100 * sum / (3 * target) : null;
       const below = percent !== null && sum < 3 * target;
-      if (age === 28) testAt56 = below;
+      if (age === 28) testAt56 = percent !== null && sum <= 3 * target;
       row.querySelector('[data-mean]').textContent = sum === null ? '—' : (sum / 3000).toFixed(3);
       const cell = row.querySelector('[data-percent]');
       cell.textContent = percent === null ? '—' : percent.toFixed(3) + ' %';
@@ -3458,7 +3461,7 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
   const ctx = canvas.getContext('2d');
   if (!ctx) continue;
   const lastAge = Number(canvas.dataset.lastAge);
-  const ages = (canvas.dataset.site?[0,3,7,28,56]:[0,1,3,7,14,28,56]).filter(age => age <= lastAge);
+  const ages = [0,3,7,28,56].filter(age => age <= lastAge);
   const points = [[0, 0], ...JSON.parse(canvas.dataset.strength).map(([age, value]) => [age, Number(value)])];
   const max = Math.max(5, Math.ceil(Math.max(...points.map(p => p[1])) / 5) * 5);
   const x = age => 64 + age * 616 / lastAge;
@@ -3493,18 +3496,28 @@ for (const canvas of document.querySelectorAll('.strength-chart')) {
 
 
 SAMPLE_AGES = (3,7,28)
-CYLINDERS = tuple(f"mpa_{age}_{n}" for age in SAMPLE_AGES for n in (1,2))
+CYLINDERS = tuple(f"mpa_{age}_{n}" for age in SAMPLE_AGES for n in (1,2,3))
 WITNESSES = ("testigo56_1","testigo56_2","testigo56_3")
 SAMPLE_NUMBERS = ("volumen","cementante_kg_m3","fc_mpa",*CYLINDERS)
 
 
+def sample_keys(age):
+    return WITNESSES if age==56 else tuple(f"mpa_{age}_{i}" for i in (1,2,3))
+
+
+def sample_sum(meta,age):
+    keys=sample_keys(age)
+    if all(meta.get(k) for k in keys):
+        values=[Decimal(meta[k]) for k in keys]
+        if min(values)>0:
+            return sum(values)
+
+
 def sample_percent(meta,age):
-    keys=("fc_mpa",f"mpa_{age}_1",f"mpa_{age}_2")
-    if not all(meta.get(k) for k in keys):
-        return None
-    target,a,b=(Decimal(meta[k]) for k in keys)
-    if min(target,a,b)>0:
-        return ((a+b)*50/target).quantize(Decimal("1"),rounding="ROUND_HALF_UP")
+    total=sample_sum(meta,age)
+    target=Decimal(meta.get("fc_mpa") or 0)
+    if total is not None and target>0:
+        return (total*100/(3*target)).quantize(Decimal("1"),rounding="ROUND_HALF_UP")
 
 
 def sample_total(meta):
@@ -3514,8 +3527,9 @@ def sample_total(meta):
 
 
 def needs_witnesses(meta):
-    total=sample_total(meta)
-    return total is not None and total<=99
+    total=sample_sum(meta,28)
+    target=Decimal(meta.get("fc_mpa") or 0)
+    return total is not None and target>0 and total<=3*target
 
 
 def sample_alerts(meta):
@@ -3523,7 +3537,7 @@ def sample_alerts(meta):
     for age in SAMPLE_AGES+(56,):
         if age==56 and not needs_witnesses(meta):
             continue
-        keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+        keys=sample_keys(age)
         if all(meta.get(k) for k in keys):
             means[age]=sum(Decimal(meta[k]) for k in keys)/len(keys)
     messages=[]
@@ -3531,7 +3545,7 @@ def sample_alerts(meta):
         if early in means and late in means and means[late]<means[early]:
             messages.append(f"Involución de {early} a {late} días. El promedio bajó de {means[early].normalize():f} a {means[late].normalize():f} MPa.")
     if needs_witnesses(meta):
-        messages.append(f"Total de {sample_total(meta)} %. No supera el límite del 99 %.")
+        messages.append("El promedio de los tres cilindros a 28 días no supera el 100 % de la resistencia de diseño. Se habilita el seguimiento a 56 días.")
     return messages
 
 
@@ -3541,7 +3555,7 @@ def sample_inputs(values,results_only=False):
         attrs='inputmode="decimal" maxlength="14"' if key in (*SAMPLE_NUMBERS,*WITNESSES) else 'maxlength="160"'
         return f'<label>{label}<input {attrs} name="{key}" value="{v}"></label>'
     tests="".join(f'<fieldset class="wide sample-group sample-form"><legend>Fallo a {age} días</legend>'
-                  + "".join(control(f"mpa_{age}_{n}",f"Cilindro {n} (MPa)") for n in (1,2))
+                  + "".join(control(f"mpa_{age}_{n}",f"Cilindro {n} (MPa)") for n in (1,2,3))
                   + f'<div class="wide sample-tip">% de resistencia · <strong id="pct-{age}" aria-live="polite">Pendiente</strong></div></fieldset>' 
                   for age in SAMPLE_AGES)
     intro=f"""
@@ -3555,6 +3569,7 @@ def sample_inputs(values,results_only=False):
                control("fc_mpa","Resistencia de diseño (MPa)"))
     return f"""
     {intro}
+    <p class="wide sample-tip">El porcentaje de cada edad se calcula al completar los tres cilindros. Los testigos de 56 días se habilitan si el promedio a 28 días es menor o igual a la resistencia de diseño.</p>
     {tests}
     <div class="wide sample-tip" style="background:#993b00;color:white">% total de la muestra · <strong id="pct-total" aria-live="polite">Pendiente</strong></div>
     <div class="wide" id="sample-alerts" role="alert" style="white-space:pre-line;color:#a12400;background:#fff0ea;border-left:4px solid #c43100;padding:1rem;font-weight:bold" hidden></div>
@@ -3620,17 +3635,21 @@ PERCENT_SCRIPT = """
   function percentages(){
     const read=k=>Math.round(Number(sampleBox.querySelector('[name="'+k+'"]').value.trim().replace(',','.'))*10000);
     const target=read('fc_mpa'), rates=[], means={}, alerts=[];
+    let allow56=false;
     for(const age of [3,7,28]){
-      const a=read('mpa_'+age+'_1'), b=read('mpa_'+age+'_2');
-      const rate=[a,b,target].every(x=>Number.isFinite(x)&&x>0) ? Math.round((a+b)*50/target) : null;
-      if([a,b].every(x=>Number.isFinite(x)&&x>0))means[age]=(a+b)/20000;
+      const tests=[1,2,3].map(n=>read('mpa_'+age+'_'+n));
+      const complete=tests.every(x=>Number.isFinite(x)&&x>0);
+      const sum=tests.reduce((x,y)=>x+y,0);
+      const rate=complete && Number.isFinite(target) && target>0 ? Math.round(sum*100/(3*target)) : null;
+      if(complete)means[age]=sum/30000;
+      if(age===28)allow56=rate!==null && sum<=3*target;
       if(rate!==null) rates.push(rate);
       document.getElementById('pct-'+age).textContent=rate===null?'Pendiente':rate+' %';
     }
     const total=rates.length===3?Math.round(rates.reduce((a,b)=>a+b,0)/3):null;
     document.getElementById('pct-total').textContent=total===null?'Pendiente':total+' %';
     const group=document.getElementById('witnesses');
-    group.hidden=group.disabled=total===null || total>99;
+    group.hidden=group.disabled=!allow56;
     const witnesses=[1,2,3].map(i=>read('testigo56_'+i));
     if(!group.hidden && witnesses.every(x=>Number.isFinite(x)&&x>0))
       means[56]=witnesses.reduce((a,b)=>a+b,0)/30000;
@@ -3638,13 +3657,13 @@ PERCENT_SCRIPT = """
     for(const [a,b] of [[3,7],[7,28],[28,56]]){
       if(means[b]<means[a])alerts.push('Involución de '+a+' a '+b+' días. El promedio bajó de '+fmt(means[a])+' a '+fmt(means[b])+' MPa.');
     }
-    if(!group.hidden)alerts.push('Total de '+total+' %. No supera el límite del 99 %.');
+    if(!group.hidden)alerts.push('El promedio a 28 días no supera el 100 % de la resistencia de diseño.');
     const panel=document.getElementById('sample-alerts');
     panel.hidden=!alerts.length;
     panel.textContent=alerts.join(String.fromCharCode(10));
     const missing=Array.from(group.querySelectorAll('input')).filter(el=>!(read(el.name)>0)).length;
     document.getElementById('witness-alert').textContent=group.hidden?'':missing
-      ? 'Alerta · Total '+total+' %. Ensaya los tres testigos a los 56 días. Resultados pendientes: '+missing+'. Puedes guardar y completar después.'
+      ? 'Ensaya los tres testigos a los 56 días. Resultados pendientes: '+missing+'. Puedes guardar y completar después.'
       : 'Tres resultados ingresados. Se registran por separado del promedio.';
   }
   sampleBox.addEventListener('input',percentages);
@@ -3659,48 +3678,45 @@ SAMPLE_SCRIPT = """
 """ + PERCENT_SCRIPT
 
 
-ASC_TEMPLATE_XLSX = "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"
+ASC_TEMPLATE_XLSX = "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"
 
 
 def asc_samples_workbook(day):
     from io import BytesIO
     from zipfile import ZIP_DEFLATED, ZipFile
     with connect(SAMPLES_DB) as db:
-        records=db.execute("SELECT metadata,elemento FROM samples WHERE sample_date=? AND deleted_at IS NULL ORDER BY sample_time,id",(day,))
-        samples=[(m,element) for raw,element in records if concrete_record_type(m:=json.loads(raw))=="Asentamiento y muestra"]
+        records=db.execute("SELECT metadata,elemento,remision,sample_time,slump,username FROM samples WHERE sample_date=? AND deleted_at IS NULL ORDER BY sample_time,id",(day,)).fetchall()
     rows=[]
-    for r,(m,element) in enumerate(samples,4):
+    for raw,element,rem,hour,reading,username in records:
+        m=json.loads(raw)
+        if concrete_record_type(m)!="Asentamiento y muestra":
+            continue
+        r=4+len(rows)
+        style=4 if r%2==0 else 6
         cells=[]
-        for col,key in zip("ABCDEFGHJKMN",("cliente_muestra","obra","mezcla",*SAMPLE_NUMBERS)):
-            v=str(m.get(key) or "")
-            style=4 if r%2==0 else 6
-            attrs=f'r="{col}{r}" s="{style}"'
-            if key in SAMPLE_NUMBERS and fullmatch(r"[0-9]+(?:[.,][0-9]+)?",v):
-                cells.append(f'<c {attrs}><v>{v.replace(",",".")}</v></c>')
+        def cell(col,v,numeric=False):
+            text=str(v or "")
+            if numeric and fullmatch(r"[0-9]+(?:[.,][0-9]+)?",text):
+                cells.append(f'<c r="{col}{r}" s="{style}"><v>{text.replace(",",".")}</v></c>')
             else:
-                cells.append(f'<c {attrs} t="inlineStr"><is><t>{escape(v)}</t></is></c>')
-            if col in "HKN":
-                age,start,end={"H":(3,"G","I"),"K":(7,"J","L"),"N":(28,"M","O")}[col]
-                pair=f"{start}{r}:{col}{r}"
-                formula=(f'IF(AND(COUNT(F{r},{pair})=3,MIN(F{r},{pair})&gt;0),'
-                         f'ROUND(AVERAGE({pair})*100/F{r},0)/100,"")')
-                pct=sample_percent(m,age)
-                cache=f'<v>{pct/100}</v>' if pct is not None else ''
-                cells.append(f'<c r="{end}{r}" s="5"><f>{formula}</f>{cache}</c>')
-        total=sample_total(m)
-        refs=f"I{r},L{r},O{r}"
-        formula=f'IF(COUNT({refs})=3,ROUND(AVERAGE({refs})*100,0)/100,"")'
-        cache=f'<v>{total/100}</v>' if total is not None else ''
-        cells.append(f'<c r="P{r}" s="5"><f>{formula}</f>{cache}</c>')
-        for col,key in zip("QRS",WITNESSES):
-            if needs_witnesses(m):
-                value=f'<v>{m[key]}</v>' if m.get(key) else ''
-                cells.append(f'<c r="{col}{r}" s="{style}">{value}</c>')
-            else:
-                cells.append(f'<c r="{col}{r}" t="inlineStr"><is><t>—</t></is></c>')
-        label=element_identification(element,m)
-        cells.append(f'<c r="T{r}" s="{style}" t="inlineStr"><is><t>{escape(label)}</t></is></c>')
-        rows.append(f'<row r="{r}" ht="40" customHeight="1">{"".join(cells)}</row>')
+                cells.append(f'<c r="{col}{r}" s="{style}" t="inlineStr"><is><t>{escape(text)}</t></is></c>')
+        def percent(col,formula,rate):
+            cache=f'<v>{rate/100}</v>' if rate is not None else ''
+            cells.append(f'<c r="{col}{r}" s="5"><f>{escape(formula)}</f>{cache}</c>')
+        for c,k in zip("ABCDEF",("cliente_muestra","obra","mezcla","volumen","cementante_kg_m3","fc_mpa")):
+            cell(c,m.get(k),c in "DEF")
+        for c,v in zip("GHIJK",(" · ".join(filter(None,(rem,m.get("codigo_muestra")))),display_co(m.get("hora_muestreo") or hour),element_identification(element,m),measured_label(reading,m),username)):
+            cell(c,v)
+        for age,cols in zip(SAMPLE_AGES,("LMNO","PQRS","TUVW")):
+            for c,k in zip(cols,sample_keys(age)):
+                cell(c,m.get(k),True)
+            group=f"{cols[0]}{r}:{cols[2]}{r}"
+            percent(cols[3],f'IF(AND(COUNT({group})=3,MIN({group})>0,ISNUMBER(F{r}),F{r}>0),ROUND(AVERAGE({group})*100/F{r},0)/100,"")',sample_percent(m,age))
+        refs=f"O{r},S{r},W{r}"
+        percent("X",f'IF(COUNT({refs})=3,ROUND(AVERAGE({refs})*100,0)/100,"")',sample_total(m))
+        for c,k in zip(("Y","Z","AA"),WITNESSES):
+            cell(c,m.get(k) if needs_witnesses(m) else "",True)
+        rows.append(f'<row r="{r}" ht="42" customHeight="1">{"".join(cells)}</row>')
     out=BytesIO()
     with ZipFile(BytesIO(b64decode(ASC_TEMPLATE_XLSX))) as src, ZipFile(out,"w",ZIP_DEFLATED,compresslevel=9) as dst:
         for name in src.namelist():
@@ -3708,7 +3724,7 @@ def asc_samples_workbook(day):
             if name=="xl/worksheets/sheet1.xml":
                 xml=data.decode()
                 xml=xml[:xml.index('<row r="4"')]+''.join(rows)+xml[xml.index('</sheetData>'):]
-                data=xml.replace('FECHA_OBRA',escape(display_co(day))).replace('A1:T5',f'A1:T{3+len(rows)}').encode()
+                data=xml.replace('FECHA_OBRA',escape(display_co(day))).replace('A1:AA5',f'A1:AA{3+len(rows)}').encode()
             dst.writestr(name,data)
     return out.getvalue()
 
@@ -4922,7 +4938,7 @@ def claim_curve(m,rem,scope):
         for sample in samples:
             values={}
             for age in (*SAMPLE_AGES,56):
-                keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+                keys=sample_keys(age)
                 if age==56 and not needs_witnesses(sample):
                     continue
                 if all(sample.get(k) for k in keys):
@@ -5030,7 +5046,8 @@ def claim_report(form,user):
     if sample_total(m) is not None:
         results.append(("Indicador de seguimiento","",f"Promedio de los tres porcentajes: {sample_total(m)} %. No sustituye la evaluación por edad."))
     for age in (*SAMPLE_AGES,56):
-        keys=WITNESSES if age==56 else (f"mpa_{age}_1",f"mpa_{age}_2")
+        keys=sample_keys(age)
+        if age==56 and not needs_witnesses(m):continue
         if any(m.get(k) for k in keys):
             results.append((f"Cilindros a {age} días",""," / ".join(m.get(k) or "Pendiente" for k in keys)+" MPa"))
     concept=[("Dosificación","",finding)]
