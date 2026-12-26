@@ -1207,7 +1207,8 @@ def dose_summary(raw):
 
 
 
-DESIGN_FAMILIES = {"GRF":"Grouting fino","FC":"Fluido común","CN":"Convencional","PC":"Plástico común","OPC":"Outinord placa común","OMF":"Outinord muro fino","MR":"MR común"}
+DESIGN_FAMILIES = {"GRF":"Grouting fino","FC":"Fluido común","CN":"Convencional","PC":"Plástico común","OPC":"Outinord placa común","OMF":"Outinord muro fino","MR":"MR común","PL":"Plástico","OT":"Outinord","GR":"Grouting","CP":"Pobre o de limpieza","ES":"Estructural","NE":"No estructural","BO":"Bombeable","VD":"Vaciado directo","FL":"Fluido por slump","AR":"Alta resistencia","AD":"Alto desempeño","RT":"Resistencia temprana","BC":"Bajo calor de hidratación","MS":"Masivo","PV":"Pavimento","PF":"Prefabricados","RF":"Reforzado con fibras","AI":"Aire incorporado","LV":"Liviano","PS":"Pesado","RC":"Agregado reciclado","PH":"Proyectado vía húmeda","TS":"Tremie por slump","DP":"Decorativo o pigmentado","BP":"Baja permeabilidad","OS":"Otro por slump","AN":"Autonivelante","AC":"Autocompactante","AF":"Autocompactante con fibras","AL":"Autocompactante liviano","AA":"Autocompactante alta resistencia","TE":"Tremie por expansión","OE":"Otro por expansión"}
+DESIGN_EXPANSION = ("AN","AC","AF","AL","AA","TE","OE")
 DESIGN_AGES = {"28D":"28 días","A3D":"Acelerado a 3 días","A7D":"Acelerado a 7 días"}
 DESIGN_ADDITIONS = {"MIC":"Microfibra","MAC":"Macrofibra","PIG":"Pigmento"}
 
@@ -1222,11 +1223,11 @@ def design_code_fields(values):
         +'<label>Resistencia (PSI)<input name="design_psi" type="number" min="1" max="99999" step="1" value="'+psi+'" required></label>'
         +'<label>Edad'+pick("design_age",DESIGN_AGES,"28D")+'</label>'
         +'<label>Grava'+pick("design_stone",{"1":"Común 1 pulgada","2":"Fina ½ pulgada"},"1")+'</label>'
-        +'<label>Asentamiento (pulgadas)<input name="design_slump" type="number" min="0" max="12" step="0.25" value="'+slump+'" required></label>'
+        +'<label><span data-consistency>Asentamiento (pulgadas)</span><input name="design_slump" type="number" min="0" max="12" step="0.25" value="'+slump+'" required></label>'
         +'<fieldset class="wide"><legend>Adiciones opcionales</legend>'+additions+'</fieldset>'
         +'<label class="wide">Código automático<input name="nombre_diseno" readonly></label>'
         +'<input type="hidden" name="resistencia_diseno">'
-        +"""<script>(function(){const f=document.currentScript.closest('form');function refresh(){const e=f.elements;const p=e.design_psi.value;const a=e.design_slump.value; e.nombre_diseno.value=[e.design_family.value,p,e.design_age.value,e.design_stone.value,a===''?'':String(Number(a)),...['MIC','MAC','PIG'].filter(k=>e['design_'+k].checked)].join('-');e.resistencia_diseno.value=p+' psi';}f.addEventListener('input',refresh);f.addEventListener('change',refresh);f.addEventListener('submit',refresh);refresh();})();</script>""")
+        +"""<script>(function(){const f=document.currentScript.closest('form');function refresh(){const e=f.elements;const p=e.design_psi.value;const expansion=['AN','AC','AF','AL','AA','TE','OE'].includes(e.design_family.value);const a=e.design_slump.value; e.design_slump.min=expansion?30:0;e.design_slump.max=expansion?80:12;e.design_slump.step=expansion?1:0.25;f.querySelector('[data-consistency]').textContent=expansion?'Expansión (cm)':'Asentamiento (pulgadas)'; e.nombre_diseno.value=[e.design_family.value,p,e.design_age.value,e.design_stone.value,a===''?'':String(Number(a)),...['MIC','MAC','PIG'].filter(k=>e['design_'+k].checked)].join('-');e.resistencia_diseno.value=p+' psi';}f.addEventListener('input',refresh);f.addEventListener('change',refresh);f.addEventListener('submit',refresh);refresh();})();</script>""")
 
 def generated_design_code(form):
     def v(key): return form.get(key,[""])[0].strip()
@@ -1234,7 +1235,10 @@ def generated_design_code(form):
     if family not in DESIGN_FAMILIES or age not in DESIGN_AGES or stone not in ("1","2") or not fullmatch(r"[1-9][0-9]{0,4}",psi) or not fullmatch(r"[0-9]{1,2}(?:[.][0-9]{1,2})?",slump):
         raise ValueError("Completa los datos válidos de la nomenclatura.")
     n=float(slump)
-    if not 0<=n<=12 or n*4!=int(n*4):
+    if family in DESIGN_EXPANSION:
+        if not 30<=n<=80 or n!=int(n):
+            raise ValueError("La expansión debe estar entre 30 y 80 cm enteros.")
+    elif not 0<=n<=12 or n*4!=int(n*4):
         raise ValueError("El asentamiento debe estar entre 0 y 12 pulgadas, en cuartos de pulgada.")
     return "-".join([family,psi,age,stone,format(n,"g")]+[k for k in DESIGN_ADDITIONS if v("design_"+k)=="1"]),psi+" psi"
 
@@ -4770,7 +4774,7 @@ MIX_PHOTO_SCRIPT = r"""
       const { names, strengths } = extract(data.text);
       listOptions('mix-name-options', names);
       listOptions('mix-strength-options', strengths);
-      const code = names.map(n=>n.toUpperCase().trim()).find(n=>/^(GRF|FC|CN|PC|OPC|OMF|MR)-[0-9]+-(28D|A3D|A7D)-[12]-[0-9.]+(?:-(?:MIC|MAC|PIG))*$/.test(n));
+      const code = names.map(n=>n.toUpperCase().trim()).find(n=>/^([A-Z]{2,3})-[0-9]+-(28D|A3D|A7D)-[12]-[0-9.]+(?:-(?:MIC|MAC|PIG))*$/.test(n));
       if(code){const [family,psi,age,stone,slump,...adds]=code.split('-');const e=form.elements;e.design_family.value=family;e.design_psi.value=psi;e.design_age.value=age;e.design_stone.value=stone;e.design_slump.value=slump;for(const k of ['MIC','MAC','PIG'])e['design_'+k].checked=adds.includes(k);}
       else {const found=strengths.map(x=>x.match(/([0-9]{3,5})\s*psi/i)).find(Boolean);if(found)form.elements.design_psi.value=found[1];}
       form.elements.design_psi.dispatchEvent(new Event('input',{bubbles:true}));
