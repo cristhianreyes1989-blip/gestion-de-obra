@@ -3858,7 +3858,7 @@ def moisture_pdf(day):
         label(101,35,415,37,"SISTEMA DE GESTIÓN DE LA CALIDAD\nASEGURAMIENTO DE CALIDAD\nREGISTRO DE DATOS DE HUMEDAD EN AGREGADOS\nAÑO DE VIGENCIA: 2027",7,True,True)
         label(101,73,415,30,"CÓDIGO: LOC-FM-118\nVERSIÓN: 01\nFECHA: ____/____/________",7,True,True)
         widths=[47,41,47,59,59,76,35,35,47,59,83]
-        headers=["FECHA","HORA","TIPO DE\nAGREGADO","PROVEEDOR","TEMPERATURA EN\nACOPIO (°C)","HALLAZGOS SEGÚN\nINSPECCIÓN VISUAL","M1\n(g)","M2\n(g)","HUMEDAD\nTOTAL (%)","FIRMA\nDESPACHADOR","FIRMA DEL INGENIERO DE\nPRODUCCIÓN Y CONTROL\nDE CALIDAD"]
+        headers=["FECHA","HORA","TIPO DE\nAGREGADO","PROVEEDOR","TEMPERATURA EN\nACOPIO (°C)","HALLAZGOS SEGÚN\nINSPECCIÓN VISUAL","M1\n(g)","M2\n(g)","HUMEDAD\nTOTAL (%)","FIRMA DEL\nLABORATORISTA","FIRMA DEL INGENIERO DE\nPRODUCCIÓN Y CONTROL\nDE CALIDAD"]
         x=12
         for w,t in zip(widths,headers):
             box(x,104,w,32,True)
@@ -3952,7 +3952,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
             {cell("hallazgo","Hallazgos según inspección visual",90,'list="findings"')}
             {cell("wh","M1 húmeda (g)",14,mass)}{cell("ws","M2 seca (g)",14,mass)}
             <td data-title="Humedad total"><output aria-live="polite">{wt}</output></td>
-            {cell("firma","Firma del despachador",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
+            {cell("firma","Firma del laboratorista",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
         hidden=" hidden" if i>count else ""
         blocks.append(f'<tbody{hidden}>{"".join(rows)}</tbody>')
     links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
@@ -3970,7 +3970,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div>SISTEMA DE GESTIÓN DE LA CALIDAD<br>ASEGURAMIENTO DE CALIDAD<br>REGISTRO DE DATOS DE HUMEDAD EN AGREGADOS<br>AÑO DE VIGENCIA: 2027
     <div class="code">CÓDIGO: LOC-FM-118<br>VERSIÓN: 01<br>FECHA: ____/____/________</div></div><div class="empty"></div></div>
     <table aria-label="Registro de datos de humedad en agregados"><colgroup>{''.join(f'<col style="width:{x}%">' for x in [8,7,8,10,10,13,6,6,8,10,14])}</colgroup>
-    <thead><tr><th>Fecha</th><th>Hora</th><th>Tipo de agregado</th><th>Proveedor</th><th>Temperatura en acopio (°C)</th><th>Hallazgos según inspección visual</th><th>M1<br>(g)</th><th>M2<br>(g)</th><th>Humedad total (%)</th><th>Firma despachador</th><th>Firma del ingeniero de producción y control de calidad</th></tr></thead>
+    <thead><tr><th>Fecha</th><th>Hora</th><th>Tipo de agregado</th><th>Proveedor</th><th>Temperatura en acopio (°C)</th><th>Hallazgos según inspección visual</th><th>M1<br>(g)</th><th>M2<br>(g)</th><th>Humedad total (%)</th><th>Firma del laboratorista</th><th>Firma del ingeniero de producción y control de calidad</th></tr></thead>
     {''.join(blocks)}</table>
     <div class="formula"><strong>% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2</strong><b>DONDE:</b>
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
