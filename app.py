@@ -3705,8 +3705,8 @@ AGGREGATES = ("Arena","Grava")
 
 
 def moisture_slots(fields):
-    # One distinct time per minute of the selected day.
-    last=max([3]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
+    # Preserve historical slot indices when opening older records.
+    last=max([1]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
     return range(1,min(last,1440)+1)
 
 
@@ -3761,6 +3761,10 @@ def save_moisture(form, user):
         if row and any(k.startswith(("wh","ws","hora")) and k not in data for k in json.loads(row[1])):
             raise ValueError("No dejes en blanco mediciones ya guardadas. Corrige los pesos en sus campos.")
         previous=json.loads(row[1]) if row else {}
+        old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
+        current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
+        if any(i>6 for i in current_slots-old_slots) or len(current_slots)>max(6,len(old_slots)):
+            raise ValueError("El máximo es de seis tomas por jornada.")
         for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
@@ -3787,10 +3791,8 @@ def moisture_pdf(day):
     fingerprint=sha256(image.encode()).hexdigest() if image else ""
     pages,photos=[],{}
     groups=[i for i in moisture_slots(data) if data.get(f"hora{i}")]
-    if all(i<=3 for i in groups):
-        groups=[1,2,3]
-    capacity=10
-    for offset in range(0,len(groups),capacity):
+    capacity=6
+    for offset in range(0,max(1,len(groups)),capacity):
         takes=groups[offset:offset+capacity]
         cmds=[b"q 1 0 0 1 0 396 cm 0.55 w 0 0 0 RG"]
         pages.append(cmds)
@@ -3822,15 +3824,17 @@ def moisture_pdf(day):
             x+=w
         for n,i in enumerate(takes):
             top=136+54*n
-            for j,m in enumerate(AGGREGATES):
+            measured=[m for m in AGGREGATES if data.get(f"wh{i}{m}") and data.get(f"ws{i}{m}")]
+            height=54//max(1,len(measured))
+            for j,m in enumerate(measured):
                 k=str(i)+m
                 wet,dry=data.get("wh"+k,""),data.get("ws"+k,"")
                 vals=[date.fromisoformat(day).strftime("%d/%m/%Y"),data.get("hora"+str(i),""),m,
                       *[data.get(p+k,"") for p in ("proveedor","temp","hallazgo")],wet,dry,moisture_result(wet,dry),data.get("firma"+k,"")]
                 x=12
                 for col,(w,v) in enumerate(zip(widths,vals)):
-                    box(x,top+j*27,w,27)
-                    label(x,top+j*27,w,27,v,6.3,col==8)
+                    box(x,top+j*height,w,height)
+                    label(x,top+j*height,w,height,v,6.3,col==8)
                     x+=w
             box(x,top,83,54)
             approval=data.get(f"aval{i}",{})
@@ -3924,10 +3928,10 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div class="formula"><strong>% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2</strong><b>DONDE:</b>
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
-    <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=1440 else ''}>＋ Agregar toma de humedad</button>
-    <span id="take-status" role="status">{len(blocks)} espacios · Arena y grava</span></div>
+    <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=6 else ''}>＋ Agregar toma de humedad</button>
+    <span id="take-status" role="status">{len(blocks)} de 6 · Arena y grava</span></div>
     <div class="report-actions controls">
-    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Tamaño carta</a></div></form>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Solo tomas guardadas</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
@@ -3976,6 +3980,9 @@ body:has(#weights),body:has(#weights) main,#moisture,#weights{padding:0!importan
 header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{display:none!important}
 #weights .sheet{font:8pt Arial,sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
 #weights tbody[hidden]{display:none!important} #weights tbody{break-inside:avoid} #weights .mast>div{padding:3px} #weights .mast{line-height:1.05} #weights table{min-width:0!important} #weights .sheet{break-inside:avoid}
+#weights tbody:not(:has(.used)){display:none!important}
+#weights tr:not(.used):last-child{display:none!important}
+#weights tr:not(.used):first-child:has(+ .used) td:not(.eng){display:none!important}
 #weights tr:not(.used) td:not(.eng){color:transparent!important}
 #weights tr:not(.used) td:not(.eng)>*{visibility:hidden}
 #weights .eng img{height:7mm}
@@ -4032,7 +4039,7 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
  const add=document.getElementById('add-hour');
  add.onclick=()=>{
    const table=form.querySelector('table'),n=table.tBodies.length+1;
-   if(n>1440)return;
+   if(n>6)return;
    const pair=table.tBodies[0].cloneNode(true);
    pair.querySelector('.signed')?.remove();
    pair.querySelectorAll('input').forEach(input=>{
@@ -4047,8 +4054,8 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
    });
    table.appendChild(pair);
    pair.querySelectorAll('tr.reading-row').forEach(bindReading);
-   document.getElementById('take-status').textContent='Toma '+n+' añadida · Arena y grava';
-   add.disabled=n>=1440;
+   document.getElementById('take-status').textContent='Toma '+n+' de 6 · Arena y grava';
+   add.disabled=n>=6;
    pair.querySelector('input[type=time]').focus({preventScroll:true});
    pair.scrollIntoView({block:'center'});
  };
