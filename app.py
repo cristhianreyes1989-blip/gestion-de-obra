@@ -2441,14 +2441,14 @@ PHOTO_SCRIPT = """
   }
   function drawEvidenceStamp(ctx,w,h,data,logo){
     ctx.save();
-    const width=Math.min(w*.18,h*.29);
+    const width=w*.20;
     const logoHeight=width*logo.naturalHeight/logo.naturalWidth;
     ctx.fillStyle='#fff';
     ctx.fillRect(w-width,0,width,logoHeight);
     ctx.drawImage(logo,w-width,0,width,logoHeight);
     const size=Math.min(w*.031,h*.036);
     const margin=w*.007;
-    ctx.font=size+'px Arial, sans-serif';
+    ctx.font='bold '+size+'px Arial, sans-serif';
     ctx.textAlign='right';
     const rows=[];
     for(const [index,part] of data.entries()){
@@ -2469,12 +2469,11 @@ PHOTO_SCRIPT = """
     gradient.addColorStop(1,'rgba(0,0,0,.58)');
     ctx.fillStyle=gradient;
     ctx.fillRect(0,h-step*(rows.length+1.4),w,step*(rows.length+1.4));
-    ctx.font=(step/1.16)+'px Arial, sans-serif';
     ctx.shadowColor='rgba(0,0,0,.95)';
     ctx.shadowBlur=size*.11;ctx.shadowOffsetY=size*.045;
     ctx.fillStyle='white';
     rows.forEach((line,i)=>{
-      ctx.font=(i===1 && data[1]?'bold ':'')+(step/1.16)+'px Arial, sans-serif';
+      ctx.font='bold '+(step/1.16)+'px Arial, sans-serif';
       if(i===1 && data[1]){
         const fit=Math.min(1,(w-2*margin)/ctx.measureText(line).width);
         ctx.font='bold '+(fit*step/1.16)+'px Arial, sans-serif';
