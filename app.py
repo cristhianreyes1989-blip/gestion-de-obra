@@ -3789,12 +3789,11 @@ def moisture_pdf(day):
     groups=[i for i in moisture_slots(data) if data.get(f"hora{i}")]
     if all(i<=3 for i in groups):
         groups=[1,2,3]
-    for offset in range(0,len(groups),3):
-        if offset % 6 == 0:
-            pages.append([])
-        cmds=pages[-1]
-        shift=396 if offset % 6 == 0 else 0
-        cmds.append(f"q 1 0 0 1 0 {shift} cm 0.55 w 0 0 0 RG".encode())
+    capacity=10
+    for offset in range(0,len(groups),capacity):
+        takes=groups[offset:offset+capacity]
+        cmds=[b"q 1 0 0 1 0 396 cm 0.55 w 0 0 0 RG"]
+        pages.append(cmds)
         def box(x,y,w,h,gray=False):
             cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
         def label(x,y,w,h,text,size=6,bold=False,left=False):
@@ -3821,8 +3820,7 @@ def moisture_pdf(day):
             box(x,104,w,32,True)
             label(x,104,w,32,t,5.8)
             x+=w
-        for n in range(3):
-            i=groups[offset+n] if offset+n<len(groups) else 0
+        for n,i in enumerate(takes):
             top=136+54*n
             for j,m in enumerate(AGGREGATES):
                 k=str(i)+m
@@ -3845,15 +3843,20 @@ def moisture_pdf(day):
                 label(x,top+43,83,9,approval["stamp"],5.5)
             else:
                 cmds.append(f"{x+6} {396-top-41} m {x+77} {396-top-41} l S".encode())
-        for x,w in [(12,282),(294,59),(353,247)]:box(x,298,w,34)
-        label(12,298,282,34,"% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2".replace("−","-"),7,True)
-        label(294,298,59,34,"DONDE:",6.5,True)
-        label(353,298,247,34,"W = Contenido de humedad total (%)\nm1 = Masa del material húmedo en condiciones naturales (g)\nm2 = Masa final del material seco (g)",6.4,True,True)
+        if offset+len(takes)<len(groups):
+            cmds.append(b"Q")
+            continue
+        footer=136+54*len(takes)
+        baseline=396-footer-55
+        for x,w in [(12,282),(294,59),(353,247)]:box(x,footer,w,34)
+        label(12,footer,282,34,"% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2".replace("−","-"),7,True)
+        label(294,footer,59,34,"DONDE:",6.5,True)
+        label(353,footer,247,34,"W = Contenido de humedad total (%)\nm1 = Masa del material húmedo en condiciones naturales (g)\nm2 = Masa final del material seco (g)",6.4,True,True)
         for x,w,key,title in [(12,282,"elaboro","Elaboró"),(294,306,"reviso","Revisó")]:
-            box(x,332,w,27)
-            label(x,332,60,27,title+":",7,True)
-            label(x+60,332,w-72,20,data.get(key,""),7,True)
-            cmds.append(f"{x+60} 43 m {x+w-12} 43 l S".encode())
+            box(x,footer+34,w,27)
+            label(x,footer+34,60,27,title+":",7,True)
+            label(x+60,footer+34,w-72,20,data.get(key,""),7,True)
+            cmds.append(f"{x+60} {baseline} m {x+w-12} {baseline} l S".encode())
         cmds.append(b"Q")
     return assemble_pdf(pages,photos,{},False,False,False,False,"",moisture_letter=True)
 
@@ -3924,7 +3927,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=1440 else ''}>＋ Agregar toma de humedad</button>
     <span id="take-status" role="status">{len(blocks)} espacios · Arena y grava</span></div>
     <div class="report-actions controls">
-    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · 3 tomas por media hoja</a></div></form>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Tamaño carta</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
@@ -3967,7 +3970,7 @@ MOISTURE_UI = """
 #weights td:nth-child(6),#weights td:nth-child(10),#weights td:last-child{grid-column:1/-1}
 #weights input:not([type=hidden]){font-size:16px}
 #weights .formula,#weights .by{display:block}}
-@page{size:8.5in 5.5in;margin:5mm}
+@page{size:letter portrait;margin:8mm}
 @media print{
 body:has(#weights),body:has(#weights) main,#moisture,#weights{padding:0!important;margin:0!important;max-width:none!important;width:100%!important;display:block!important;background:white!important}
 header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{display:none!important}
