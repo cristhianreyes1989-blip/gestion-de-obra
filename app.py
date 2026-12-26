@@ -3790,8 +3790,11 @@ def moisture_pdf(day):
     if all(i<=3 for i in groups):
         groups=[1,2,3]
     for offset in range(0,len(groups),3):
-        cmds=[b"0.55 w 0 0 0 RG"]
-        pages.append(cmds)
+        if offset % 6 == 0:
+            pages.append([])
+        cmds=pages[-1]
+        shift=396 if offset % 6 == 0 else 0
+        cmds.append(f"q 1 0 0 1 0 {shift} cm 0.55 w 0 0 0 RG".encode())
         def box(x,y,w,h,gray=False):
             cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
         def label(x,y,w,h,text,size=6,bold=False,left=False):
@@ -3851,7 +3854,8 @@ def moisture_pdf(day):
             label(x,332,60,27,title+":",7,True)
             label(x+60,332,w-72,20,data.get(key,""),7,True)
             cmds.append(f"{x+60} 43 m {x+w-12} 43 l S".encode())
-    return assemble_pdf(pages,photos,{},False,False,False,False,"",half_letter=True)
+        cmds.append(b"Q")
+    return assemble_pdf(pages,photos,{},False,False,False,False,"",moisture_letter=True)
 
 
 def moisture_page(token, day, saved=False, form=None, error="",username=""):
@@ -3920,7 +3924,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div class="controls add-take"><button type="button" id="add-hour" {'disabled' if len(blocks)>=1440 else ''}>＋ Agregar toma de humedad</button>
     <span id="take-status" role="status">{len(blocks)} espacios · Arena y grava</span></div>
     <div class="report-actions controls">
-    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · Media carta</a></div></form>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">PDF · 3 tomas por media hoja</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
@@ -7319,7 +7323,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     return assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border)
 
 
-def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border, half_letter=False):
+def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border, moisture_letter=False):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"",
@@ -7334,7 +7338,7 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
     objects.append(logo_header.encode() + b"\nstream\n" + logo + b"\nendstream")
     page_ids = []
     for page_number, commands in enumerate(pages, 1):
-        if not half_letter:
+        if not moisture_letter:
             commands.append(f"{border} RG 40 49 m 555 49 l S".encode())
             commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento de resistencias" if resistance_report else "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
             commands.append(pdf_text(483, 34, f"Página {page_number} / {len(pages)}", 8))
@@ -7360,7 +7364,7 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 396' if half_letter else '595 842'}] {annotations} "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 792' if moisture_letter else '595 842'}] {annotations} "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
