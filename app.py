@@ -3704,6 +3704,12 @@ def moisture_result(wh, ws):
 AGGREGATES = ("Arena","Grava")
 
 
+def moisture_slots(fields):
+    # Preserve historical slot indices when opening older records.
+    last=max([3]+[int(k[4:]) for k in fields if fullmatch(r"hora[1-9][0-9]{0,3}",k)])
+    return range(1,min(last,1440)+1)
+
+
 def moisture_take(values,i):
     keys=[f"hora{i}"]+[f"{key}{i}{m}" for m in AGGREGATES for key in ("wh","ws","temp","proveedor","hallazgo","firma")]
     return tuple(values.get(k,"") for k in keys)
@@ -3713,7 +3719,7 @@ def save_moisture(form, user):
     day = work_date(form,"fecha")
     data = {}
     hours = set()
-    for i in range(1,10):
+    for i in moisture_slots(form):
         hour = work_field(form,f"hora{i}",5,False)
         for material in AGGREGATES:
             wet,dry = (work_field(form,f"{prefix}{i}{material}",16,False) for prefix in ("wh","ws"))
@@ -3755,7 +3761,11 @@ def save_moisture(form, user):
         if row and any(k.startswith(("wh","ws","hora")) and k not in data for k in json.loads(row[1])):
             raise ValueError("No dejes en blanco mediciones ya guardadas. Corrige los pesos en sus campos.")
         previous=json.loads(row[1]) if row else {}
-        for i in range(1,10):
+        old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
+        current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
+        if any(i>4 for i in current_slots-old_slots) or len(current_slots)>max(4,len(old_slots)):
+            raise ValueError("Máximo 8 registros diarios en 4 tomas de arena y grava.")
+        for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
                 if user!=ADMIN_USERNAME or form[key]!=["1"]:
@@ -3771,6 +3781,93 @@ def save_moisture(form, user):
         db.execute("INSERT OR REPLACE INTO aggregate_moisture VALUES(?,?,?,?,?)",
                    (day,version+1,json.dumps(data),user,local_timestamp()))
     return day
+
+
+def moisture_pdf(day):
+    with connect(SAMPLES_DB) as db:
+        record=db.execute("SELECT readings FROM aggregate_moisture WHERE day=?",(day,)).fetchone()
+    data=json.loads(record[0]) if record else {}
+    image=admin_report_signature(ADMIN_USERNAME)
+    fingerprint=sha256(image.encode()).hexdigest() if image else ""
+    pages,photos=[],{}
+    measured={i:[m for m in AGGREGATES if data.get(f"wh{i}{m}") and data.get(f"ws{i}{m}")]
+              for i in moisture_slots(data) if data.get(f"hora{i}")}
+    groups=[i for i in measured if measured[i]]
+    full=sum(map(len,measured.values()))>8
+    capacity=6
+    for offset in range(0,max(1,len(groups)),capacity):
+        takes=groups[offset:offset+capacity]
+        cmds=[b"q 1 0 0 1 0 396 cm 0.55 w 0 0 0 RG" if full else b"q 0.55 w 0 0 0 RG"]
+        pages.append(cmds)
+        def box(x,y,w,h,gray=False):
+            cmds.append(f"{'0.81 g ' if gray else ''}{x} {396-y-h} {w} {h} re {'B' if gray else 'S'}".encode())
+        def label(x,y,w,h,text,size=6,bold=False,left=False):
+            if not text:return
+            text=str(text)
+            while True:
+                lines=[v for line in text.splitlines() for v in wrap(line,max(1,int((w-3)/(.57*size))))]
+                if len(lines)*size*1.14<=h-1 or size<3:break
+                size-=.25
+            for j,line in enumerate(lines):
+                units=sum(.28 if c in " il.,:|!" else .9 if c in "WmM%" else .68 if c.isupper() else .55 for c in line)
+                fs=min(size,(w-3)/max(units,.1))
+                xx=x+3 if left else x+(w-units*fs)/2
+                yy=396-y-h/2+(len(lines)-1-2*j)*size*.57-fs*.34
+                cmds.append(pdf_text(round(xx,2),round(yy,2),line,round(fs,2),"F2" if bold else "F1","0 0 0"))
+        for x,w in [(12,88),(100,417),(517,83)]:box(x,34,w,70)
+        cmds.append(b"q 58 0 0 58 27 298 cm /CRLogo Do Q" if REPORT_CTR.get() else b"q 72 0 0 21.87 20 316 cm /CRLogo Do Q")
+        label(101,35,415,37,"SISTEMA DE GESTIÓN DE LA CALIDAD\nASEGURAMIENTO DE CALIDAD\nREGISTRO DE DATOS DE HUMEDAD EN AGREGADOS\nAÑO DE VIGENCIA: 2027",7,True,True)
+        label(101,73,415,30,"CÓDIGO: LOC-FM-118\nVERSIÓN: 01\nFECHA: ____/____/________",7,True,True)
+        widths=[47,41,47,59,59,76,35,35,47,59,83]
+        headers=["FECHA","HORA","TIPO DE\nAGREGADO","PROVEEDOR","TEMPERATURA EN\nACOPIO (°C)","HALLAZGOS SEGÚN\nINSPECCIÓN VISUAL","M1\n(g)","M2\n(g)","HUMEDAD\nTOTAL (%)","FIRMA\nDESPACHADOR","FIRMA DEL INGENIERO DE\nPRODUCCIÓN Y CONTROL\nDE CALIDAD"]
+        x=12
+        for w,t in zip(widths,headers):
+            box(x,104,w,32,True)
+            label(x,104,w,32,t,5.8)
+            x+=w
+        top=136
+        group_height=min(92 if full else 56,(548 if full else 174)//max(len(takes),1))
+        for i in takes:
+            height=group_height/len(measured[i])
+            for j,m in enumerate(measured[i]):
+                k=str(i)+m
+                wet,dry=data.get("wh"+k,""),data.get("ws"+k,"")
+                vals=[date.fromisoformat(day).strftime("%d/%m/%Y"),data.get("hora"+str(i),""),m,
+                      *[data.get(p+k,"") for p in ("proveedor","temp","hallazgo")],wet,dry,moisture_result(wet,dry),data.get("firma"+k,"")]
+                x=12
+                for col,(w,v) in enumerate(zip(widths,vals)):
+                    box(x,top+j*height,w,height)
+                    label(x,top+j*height,w,height,v,6.3,col==8)
+                    x+=w
+            box(x,top,83,group_height)
+            approval=data.get(f"aval{i}",{})
+            if image and approval.get("user")==ADMIN_USERNAME and approval.get("image")==fingerprint:
+                if len(pages) not in photos:photos[len(pages)]=[("Engineer",pdf_jpeg(image))]
+                _,iw,ih,_=photos[len(pages)][0][1]
+                signature_height=group_height-18
+                scale=min(72/iw,signature_height/ih)
+                cmds.append(f"q {iw*scale:.2f} 0 0 {ih*scale:.2f} {x+(83-iw*scale)/2:.2f} {396-top-signature_height-1} cm /Engineer Do Q".encode())
+                label(x,top+group_height-17,83,10,FUNDIDA_ENGINEER,5.3)
+                label(x,top+group_height-7,83,7,approval["stamp"],5.5)
+            else:
+                cmds.append(f"{x+6} {396-top-group_height+9} m {x+77} {396-top-group_height+9} l S".encode())
+            top+=group_height
+        if offset+len(takes)<len(groups):
+            cmds.append(b"Q")
+            continue
+        footer=top
+        baseline=396-footer-55
+        for x,w in [(12,282),(294,59),(353,247)]:box(x,footer,w,34)
+        label(12,footer,282,34,"% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2".replace("−","-"),7,True)
+        label(294,footer,59,34,"DONDE:",6.5,True)
+        label(353,footer,247,34,"W = Contenido de humedad total (%)\nm1 = Masa del material húmedo en condiciones naturales (g)\nm2 = Masa final del material seco (g)",6.4,True,True)
+        for x,w,key,title in [(12,282,"elaboro","Elaboró"),(294,306,"reviso","Revisó")]:
+            box(x,footer+34,w,27)
+            label(x,footer+34,60,27,title+":",7,True)
+            label(x+60,footer+34,w-72,20,data.get(key,""),7,True)
+            cmds.append(f"{x+60} {baseline} m {x+w-12} {baseline} l S".encode())
+        cmds.append(b"Q")
+    return assemble_pdf(pages,photos,{},False,False,False,False,"",moisture_letter=792 if full else 396)
 
 
 def moisture_page(token, day, saved=False, form=None, error="",username=""):
@@ -3796,7 +3893,9 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
         return f'<td rowspan="2" class="eng">{mark}{control}<span class="ink"></span></td>'
     def field(key,label,limit,attrs=""):
         return f'<input name="{key}" aria-label="{label}" maxlength="{limit}" value="{value(key)}" {attrs}><span class="paper">{value(key)}</span>'
-    for i in range(1,10):
+    count=max(moisture_slots(form if form is not None else values))
+    expanded=count>3
+    for i in range(1,max(count,4)+1):
         rows=[]
         for m in AGGREGATES:
             k=f"{i}{m}"
@@ -3815,7 +3914,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
             {cell("wh","M1 húmeda (g)",14,mass)}{cell("ws","M2 seca (g)",14,mass)}
             <td data-title="Humedad total"><output aria-live="polite">{wt}</output></td>
             {cell("firma","Firma del despachador",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
-        hidden=' hidden' if i>3 and not value(f"hora{i}") and not any(value(f"{p}{i}{m}") for m in AGGREGATES for p in ("wh","ws","proveedor","temp","hallazgo","firma")) else ''
+        hidden=" hidden" if i>3 and not expanded else ""
         blocks.append(f'<tbody{hidden}>{"".join(rows)}</tbody>')
     links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
     stamp=f"Último guardado · {escape(row[2])} · {escape(row[3])}" if row else "Jornada sin guardar"
@@ -3829,21 +3928,24 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <input type="hidden" name="revision" value="{rev}">
     <datalist id="findings"><option>Sin novedades visibles</option><option>Material húmedo</option><option>Agua acumulada</option><option>Presencia de finos</option><option>Material contaminado</option></datalist>
     <div class="sheet"><div class="mast"><div>{loconstruimos_logo('moisture-logo')}</div>
-    <div>SISTEMA DE GESTIÓN DE LA CALIDAD<br>ASEGURAMIENTO DE CALIDAD<br>REGISTRO DE DATOS DE HUMEDAD EN AGREGADOS<br>AÑO VIGENCIA 2022
-    <div class="code">CÓDIGO: ASC-FO-03<br>VERSIÓN: 06<br>FECHA: 01-09-2022</div></div><div class="empty"></div></div>
+    <div>SISTEMA DE GESTIÓN DE LA CALIDAD<br>ASEGURAMIENTO DE CALIDAD<br>REGISTRO DE DATOS DE HUMEDAD EN AGREGADOS<br>AÑO DE VIGENCIA: 2027
+    <div class="code">CÓDIGO: LOC-FM-118<br>VERSIÓN: 01<br>FECHA: ____/____/________</div></div><div class="empty"></div></div>
     <table aria-label="Registro de datos de humedad en agregados"><colgroup>{''.join(f'<col style="width:{x}%">' for x in [8,7,8,10,10,13,6,6,8,10,14])}</colgroup>
     <thead><tr><th>Fecha</th><th>Hora</th><th>Tipo de agregado</th><th>Proveedor</th><th>Temperatura en acopio (°C)</th><th>Hallazgos según inspección visual</th><th>M1<br>(g)</th><th>M2<br>(g)</th><th>Humedad total (%)</th><th>Firma despachador</th><th>Firma del ingeniero de producción y control de calidad</th></tr></thead>
     {''.join(blocks)}</table>
     <div class="formula"><strong>% W (MÉTODO SECADO) = 100 × (m1 − m2) / m2</strong><b>DONDE:</b>
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
-    <div class="report-actions controls"><button id="add-hour" type="button" {'' if any('tbody hidden' in x for x in blocks) else 'hidden'}>Agregar toma</button>
-    <button>Guardar jornada</button><button type="button" onclick="window.print()">Imprimir / Guardar PDF</button></div></form>
+    <div class="report-actions controls">
+    <button type="button" id="add-two" {'hidden' if expanded else ''}>＋ Agregar 2 registros</button>
+    <span id="total-rows" aria-live="polite"></span>
+    <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">Descargar PDF</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
 
 
 MOISTURE_UI = """
 <style>
+#weights #add-two{background:#aa4600;color:white;min-height:46px;border-radius:10px}
 #weights .sheet{background:white;color:#111;font:12px Arial,sans-serif;border:1px solid #111}
 #weights .mast,#weights .formula,#weights .by{display:grid;grid-template-columns:15% 71% 14%;align-items:stretch;font-weight:bold}
 #weights .mast>div,#weights .formula>*,#weights .by label{display:block;margin:0;padding:6px;border:1px solid #111;align-content:center;color:#111;font-size:inherit}
@@ -3878,20 +3980,17 @@ MOISTURE_UI = """
 #weights td:nth-child(6),#weights td:nth-child(10),#weights td:last-child{grid-column:1/-1}
 #weights input:not([type=hidden]){font-size:16px}
 #weights .formula,#weights .by{display:block}}
-@page{size:A4 landscape;margin:8mm}
+@page{size:8.5in 5.5in;margin:5mm}
 @media print{
 body:has(#weights),body:has(#weights) main,#moisture,#weights{padding:0!important;margin:0!important;max-width:none!important;width:100%!important;display:block!important;background:white!important}
 header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{display:none!important}
 #weights .sheet{font:8pt Arial,sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
-#weights tbody[hidden]{display:table-row-group!important} #weights .mast>div{padding:3px} #weights .mast{line-height:1.05} #weights table{min-width:0!important} #weights .sheet{break-inside:avoid}
-#weights tr:not(.used) td:not(.eng){color:transparent!important}
-#weights tr:not(.used) td:not(.eng)>*{visibility:hidden}
+#weights tbody[hidden]{display:none!important} #weights tbody{break-inside:avoid} #weights .mast>div{padding:3px} #weights .mast{line-height:1.05} #weights table{min-width:0!important} #weights .sheet{break-inside:avoid}
 #weights .eng img{height:7mm}
 #weights .eng small{font-size:5.7pt}
-#weights .eng time{display:none}
-#weights tbody:not(:has(.used)) .ink{display:none}
+#weights .eng time{font-size:5pt}
 #weights th{font-size:7pt}
-#weights .reading-row td{height:6.1mm;padding:0 1px}
+#weights .reading-row td{height:8mm;padding:0 1px}
 #weights .paper{display:inline!important}
 #weights .mast img{max-height:29mm}
 #weights .by .paper{display:inline-block!important;width:72%;border-bottom:1px solid;min-height:4mm;overflow-wrap:anywhere}
@@ -3902,14 +4001,14 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
 <script>
 (()=>{
  const form=document.getElementById('weights');
- let dirty=false;
+ let dirty=Boolean(document.querySelector('#moisture [role=alert]')?.textContent.trim());
  const grams=v=>{
    v=v.trim().replace(',','.');
    if(!/^[0-9]{1,9}([.][0-9]{1,4})?$/.test(v))return null;
    const [a,b='']=v.split('.');
    return BigInt(a+b.padEnd(4,'0'));
  };
- for(const group of form.querySelectorAll('tr.reading-row')){
+ function bindReading(group){
    const [wet,dry]=group.querySelectorAll('.mass'),out=group.querySelector('output');
    function calc(){
      const w=grams(wet.value),s=grams(dry.value);
@@ -3933,8 +4032,23 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
      calc();
    });calc();
  }
- const add=document.getElementById('add-hour');
- add.onclick=()=>{const pair=form.querySelector('tbody[hidden]');if(pair){pair.hidden=false;pair.querySelector('input').focus()}add.hidden=!form.querySelector('tbody[hidden]')};
+ form.querySelectorAll('tr.reading-row').forEach(bindReading);
+ const extra=document.getElementById('add-two');
+ const more=Array.from(form.querySelectorAll('tbody[hidden]'));
+ more.forEach(pair=>pair.querySelectorAll('input').forEach(x=>x.disabled=true));
+ extra.onclick=()=>{
+   more.forEach(pair=>{pair.hidden=false;pair.querySelectorAll('input').forEach(x=>x.disabled=false)});
+   extra.hidden=true;
+   more[0].querySelector('input[type=time]').focus();
+ };
+ function updateTotal(){
+   const total=Array.from(form.querySelectorAll('output')).filter(o=>o.value.endsWith('%')).length;
+   document.getElementById('total-rows').textContent=total+' de 8 registros · '+(total>8?'Carta':'Media carta');
+ }
+ form.addEventListener('input',updateTotal);updateTotal();
+ document.getElementById('half-pdf').onclick=e=>{
+   if(dirty){e.preventDefault();alert('Guarda la jornada antes de abrir el PDF.')}
+ };
  form.querySelectorAll('.by input').forEach(x=>{const sync=()=>x.nextElementSibling.textContent=x.value;x.oninput=sync;sync()});
  form.addEventListener('input',()=>{dirty=true;document.querySelector('#moisture [role=status]').textContent='Cambios sin guardar'});
  form.onsubmit=()=>{dirty=false};
@@ -7209,7 +7323,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
     return assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border)
 
 
-def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border):
+def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, fundida, signature_image, border, moisture_letter=False):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"",
@@ -7224,9 +7338,10 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
     objects.append(logo_header.encode() + b"\nstream\n" + logo + b"\nendstream")
     page_ids = []
     for page_number, commands in enumerate(pages, 1):
-        commands.append(f"{border} RG 40 49 m 555 49 l S".encode())
-        commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento de resistencias" if resistance_report else "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
-        commands.append(pdf_text(483, 34, f"Página {page_number} / {len(pages)}", 8))
+        if not moisture_letter:
+            commands.append(f"{border} RG 40 49 m 555 49 l S".encode())
+            commands.append(pdf_text(40, 34, "Gestión de Obra · Seguimiento de resistencias" if resistance_report else "Gestión de Obra · Seguimiento ejecutivo" if executive else "Gestión de Obra · Control de concreto" if fundida else "Gestión de Obra · Registro de equipos", 8))
+            commands.append(pdf_text(483, 34, f"Página {page_number} / {len(pages)}", 8))
         if REPORT_CTR.get():
             commands=[report_colors(command) for command in commands]
         stream = compress(b"\n".join(commands), level=9)
@@ -7249,7 +7364,7 @@ def assemble_pdf(pages, photo_pages, photo_links, resistance_report, executive, 
         page_id = len(objects) + 1
         page_ids.append(f"{page_id} 0 R")
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] {annotations} "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {'612 '+str(moisture_letter) if moisture_letter else '595 842'}] {annotations} "
             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobjects} {transparency} >> /Contents {page_id + 1} 0 R >>".encode()
         )
         objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode() + stream + b"\nendstream")
@@ -8616,7 +8731,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if not length.isascii() or not length.isdecimal() or len(length) > 8:
             self.send_error(400)
             return
-        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 1_600_000 if path == FINISH_PATH else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 50000 if path == MOISTURE else 16384):
+        if int(length) > (12_000_000 if recording or path==CLAIM_ROUTE else 1_600_000 if path == FINISH_PATH else 800_000 if equipment_action else 120_000 if path == "/usuarios" else 8_000_000 if path == MOISTURE else 16384):
             self.send_error(413)
             return
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
@@ -8625,7 +8740,7 @@ class AppHandler(BaseHTTPRequestHandler):
         try:
             # El diseño incluye sesión, nombre, resistencia y una entrada por material.
             # El formulario de administración añade el campo de acción.
-            limits = {MOISTURE: 131, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
+            limits = {MOISTURE: 1440*14+5, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
             limit = (180 if equipment_action else 160 if recording or path == CLAIM_ROUTE
                      else 40 if strength else 16 if work_action else limits.get(path, 4))
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=limit)
@@ -9177,6 +9292,16 @@ class AppHandler(BaseHTTPRequestHandler):
             day=query.get("fecha",[concrete_today()])[0]
             if not valid_fundida_day(day):
                 self.send_error(400)
+                return
+            if query.get("pdf")==["1"]:
+                payload=moisture_pdf(day)
+                self.send_response(200)
+                self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Disposition",f'inline; filename="LOC-FM-118-{day}.pdf"')
+                self.send_header("Cache-Control","private, no-store")
+                self.send_header("Content-Length",str(len(payload)))
+                self.end_headers()
+                if include_body:self.wfile.write(payload)
                 return
             title,content="Humedad de agregados",moisture_page(token,day,query.get("guardado")==["1"],username=username)
         elif path in (DAILY_PATH, DAILY_PDF, DAILY_PDF+"/pdf") and "/concreto" in allowed:
