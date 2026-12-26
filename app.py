@@ -2472,6 +2472,7 @@ PHOTO_SCRIPT = """
   const region=document.getElementById('photo-region');
   const geoStatus=document.getElementById('geo-status');
   const retryGeo=document.getElementById('geo-retry');
+  const comuna=document.getElementById('photo-comuna');
   const district=document.getElementById('photo-district');
   function propertyLine(road,number=''){
     const [street,plateText]=road.split('#');
@@ -2495,16 +2496,23 @@ PHOTO_SCRIPT = """
     const town=nearest.city||first('city')||nearest.locality||'';
     const zone=nearest.neighbourhood||nearest.neighborhood||nearest.district||nearest.suburb||
       first('district')||first('suburb')||nearby.find(p=>['neighbourhood','suburb','quarter'].includes(p.osm_value)&&(!p.city||!town||p.city===town))?.name||'';
-    const parts=[road?propertyLine(road,nearest.housenumber):'',zone===town?'':zone,town,nearest.state||first('state')];
+    const area=[zone,nearest.district,nearest.suburb].find(x=>x&&/comuna *[0-9]+/i.test(x));
+    const parts=[road?propertyLine(road,nearest.housenumber):'',zone===town?'':(area&&area!==zone&&!/comuna/i.test(zone)?zone+', '+area:zone),town,nearest.state||first('state')];
     if(!parts.some(Boolean))throw Error();
     return parts;
   }
   function stampTime(moment){
     const t=new Date(moment.getTime()-5*3600000);
-    const month='ene feb mar abr may jun jul ago sep oct nov dic'.split(' ')[t.getUTCMonth()];
-    const h=t.getUTCHours();
-    return t.getUTCDate()+' '+month+' '+t.getUTCFullYear()+' '+(h%12||12)+
-      t.toISOString().slice(13,19)+(h<12?' a.m.':' p.m.');
+    const month='Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre'.split(' ')[t.getUTCMonth()];
+    const h=t.getUTCHours(),pad=n=>String(n).padStart(2,'0');
+    return pad(t.getUTCDate())+'-'+month+'-'+t.getUTCFullYear()+' Hora:'+pad(h%12||12)+
+      t.toISOString().slice(13,19)+(h<12?' am':' pm');
+  }
+  function zoneLabel(zone,manual,number){
+    const match=zone.match(/comuna *([0-9]+)/i);
+    const name=(manual||zone.replace(/comuna *[0-9]+/i,'')).replace(/^[ ,:–-]+|[ ,:–-]+$/g,'').replace(/^barrio +/i,'');
+    const code=number||match?.[1];
+    return [name?'Barrio '+name:'',code?'Comuna '+code:''].filter(Boolean).join(', ');
   }
   let locating=null, lastPlace=null;
   async function streetAddress(lat,lon){
@@ -2626,16 +2634,11 @@ PHOTO_SCRIPT = """
       const f=form.elements;
       const type=f.tipo_concreto.selectedOptions[0]?.textContent || 'Concreto';
       const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
-      const location=document.getElementById('identificacion-elemento').value.trim();
-      const title=card.querySelector('legend').textContent.replace(/^Foto de /i,'');
-      const label=[f.mezcla.value,type,title,location].filter(Boolean).join(' · ').toLocaleUpperCase('es');
-      const manual=address.value.trim();
-      const [street,zone,town,department]=position||['','',''];
-      const line=manual?propertyLine(manual):(street && fromGallery?'Lugar de carga · ':'')+street;
-      const barrio=district.value.trim()||zone;
-      return [instant,line,barrio?(/^barrio /i.test(barrio)?barrio:'Barrio '+barrio):'',
-              [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join(', '),label,
-              site.toLocaleUpperCase('es'),'Número de índice: '+index];
+      const title=card.querySelector('legend').textContent.trim().replace(/^Foto de /i,'');
+      const [,zone,town,department]=position||['','','',''];
+      return [instant,zoneLabel(zone,district.value.trim(),comuna.value.trim()),
+              [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join('-'),
+              type.trim()+'- '+title,site.replace(/^Altos de ValleVerde$/i,'Altos de Valleverde')];
     }
     function refresh(){
       if(!original || JSON.stringify(details())===previous)return;
@@ -2645,13 +2648,13 @@ PHOTO_SCRIPT = """
       timer=setTimeout(()=>render(original,false),300);
     }
     pendingLocations.add(value=>{
-      if(!original||geoTask||position?.[0]||address.value.trim())return;
+      if(!original||geoTask||(position?.[1]&&position?.[2]&&position?.[3]&&/comuna/i.test(position[1])))return;
       if(!confirm('¿Estás en el mismo lugar? Aplicar la ubicación actual a '+card.querySelector('legend').textContent+' y descargar la foto corregida.'))return;
       position=value;
       if(JSON.stringify(details())!==previous){automatic=true;refresh()}
     });
     form.addEventListener('identificationchange',refresh);
-    for(const field of [address,district,city,region])field.addEventListener('input',refresh);
+    for(const field of [address,district,comuna,city,region])field.addEventListener('input',refresh);
     remove.addEventListener('click', () => {
       automatic=false;download.hidden=info.hidden=true;
       version++;clearTimeout(timer);original=null;previous='';
@@ -2672,12 +2675,12 @@ PHOTO_SCRIPT = """
       original=file;
       fromGallery=!input.hasAttribute('capture');
       position='';
-      geoTask=address.value.trim() && district.value.trim() && city.value.trim() && region.value.trim()?Promise.resolve(''):locate();
+      geoTask=comuna.value.trim() && district.value.trim() && city.value.trim() && region.value.trim()?Promise.resolve(''):locate();
       automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
       photoDate=new Date(moment.getTime()-5*3600000).toISOString().slice(0,19).replace(/:/g,'-');
-      instant=(fromGallery?'Carga · ':'')+stampTime(moment);
+      instant=stampTime(moment);
       input.value='';
       render(file,true);
     });
@@ -2705,7 +2708,7 @@ PHOTO_SCRIPT = """
         preview.src = data;
         preview.hidden = remove.hidden = false;
         placeholder.hidden = true;
-        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1]?'':' · Sin dirección. Completa la dirección antes de guardar.');
+        status.textContent = 'Fotografía adjunta · ' + (bytes / 1024).toFixed(1) + ' KB' + (lines[1].startsWith('Barrio ') && lines[1].includes('Comuna ') && lines[2]?'':' · Revisa el barrio, la comuna y la ciudad antes de guardar.');
       } catch {
         if (attempt === version) {
           remove.click();
@@ -5389,10 +5392,11 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
 <small>Si falta la dirección en una foto nueva, actualiza la ubicación desde el mismo predio antes de guardar.</small>
-<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección manual tiene prioridad. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La foto muestra barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Corregir dirección del predio (opcional)</summary>
-<label>Dirección<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
-<label>Barrio<input id="photo-district" maxlength="65"></label>
+<label>Dirección de referencia (no se imprime)<input id="photo-address" maxlength="90" placeholder="Ej. Calle 114 # 21 SUR-34"></label>
+<label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
+<label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
 <label>Departamento<input id="photo-region" maxlength="60"></label>
 </details></div>
