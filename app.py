@@ -5027,6 +5027,33 @@ CLAIM_JS = r"""<script>
 </script>
 """
 
+def daily_assessment(reading, meta):
+    metric, unit = measurement_settings(meta)[:2]
+    value = measurement_value(reading, meta)
+    if concrete_comparison(reading, meta) == "Sin criterio comparable":
+        return (f"Se midió un valor de {metric.lower()} de {value:.2f} {unit}. "
+                "El registro carece de un intervalo de aceptación válido. La clasificación queda pendiente.")
+    target, tol = (measurement_value(meta[k],meta) for k in ("objetivo","tolerancia"))
+    low, high = max(Decimal(0),target-tol),target+tol
+    delta = value-target
+    comparison = ("coincide con el objetivo" if not delta else
+                  f"se sitúa {abs(delta):.2f} {unit} por {'encima' if delta>0 else 'debajo'} del objetivo")
+    noun = "La expansión" if measurement_method(meta)=="expansion" else "El asentamiento"
+    base = (f"{noun} de {value:.2f} {unit} {comparison} de {target:.2f} {unit}. "
+            f"Con la tolerancia de ±{tol:.2f} {unit}, el intervalo aplicable es de {low:.2f} a {high:.2f} {unit}. ")
+    if low<=value<=high:
+        margin = min(value-low,high-value)
+        edge = "inferior" if value-low<high-value else "superior"
+        if not margin:
+            base += f"El resultado coincide con el límite {edge} incluido en el intervalo. " if tol else "La tolerancia registrada es cero. "
+        elif delta:
+            base += f"El margen hasta el límite {edge} es de {margin:.2f} {unit}. "
+        return base+ACCEPTANCE_TEXT
+    if value<low:
+        return base+f"El resultado queda {low-value:.2f} {unit} por debajo del mínimo. La movilidad medida es inferior a la especificada para esta mezcla."
+    return base+f"El resultado supera el máximo en {value-high:.2f} {unit}. La mayor fluidez observada por sí sola no permite atribuir la desviación a un exceso de agua."
+
+
 def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
@@ -5127,12 +5154,11 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             if metadata.get("lectura_verificada") == "si":
                 rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
                              + TAPE_MARKS[metadata["escala_mm"]] + "."))
-            criterion = engineering_criterion(reading, metadata).replace(
-                "Lectura dentro del intervalo consignado para el control de consistencia. " + ACCEPTANCE_TEXT, ACCEPTANCE_TEXT)
+            criterion = daily_assessment(reading, metadata)
             rows.append(("Concepto de consistencia", "", criterion))
             if classification == "Fuera del intervalo":
-                follow_up_record = ("Se documentó una desviación del criterio de consistencia del registro. "
-                                    "El resultado original permanece en la trazabilidad del bache.")
+                follow_up_record = ("Contrastar la hora de muestreo con la de mezclado y conciliar el agua dosificada con la humedad de los agregados y el registro de aditivos. "
+                                    "Vincular a la remisión el resultado de la verificación y la decisión del responsable de calidad.")
             elif classification == "Sin criterio comparable":
                 follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                     "de la fuente antes de cerrar la evaluación.")
@@ -5192,10 +5218,20 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
 
     if not follow_up:
         follow_up.append(("Revisión de la jornada", "", "Las mediciones comparables se ubicaron dentro de los intervalos consignados. El registro de campo no contiene incidencias clasificadas para seguimiento."))
+    compared = inside+outside
+    conclusion = (f"De {compared} mediciones con criterio definido, {inside} se ubicaron dentro de tolerancia "
+                  f"({100*inside/compared:.1f} %) y {outside} quedaron fuera del intervalo." if compared else
+                  "Ninguna medición cuenta con un intervalo válido para emitir un concepto de conformidad.")
+    if missing:
+        conclusion += f" El cálculo excluye los registros sin criterio comparable ({missing})."
+    if outside:
+        conclusion += " El porcentaje global no compensa las desviaciones individuales. Cada remisión afectada requiere una decisión documentada para el elemento y los ejes identificados."
+    if field_count:
+        conclusion += " Las incidencias de campo requieren evaluación independiente del resultado de consistencia."
     sections.extend([
         ("Conclusión técnica de la jornada", [
-            ("Consistencia del concreto fresco", "", f"Se revisaron {len(entries)} registros: {inside} dentro del intervalo de control consignado, {outside} fuera y {missing} sin criterio comparable. La cobertura de evaluación fue {inside + outside} de {len(entries)} registros."),
-            ("Interpretación", "", "El concepto se limita al control de concreto fresco documentado por elemento, eje, diseño y método. La interventoría debe sustentar la disposición de los hallazgos y la aceptación de obra con los criterios del proyecto y los demás soportes exigibles."),
+            ("Consistencia del concreto fresco", "", conclusion),
+            ("Interpretación", "", "La evaluación describe la consistencia en el punto y momento de muestreo. La verificación de la resistencia a compresión requiere los resultados de ensayo a las edades especificadas y su correspondencia con los elementos fundidos."),
         ]),
         ("Seguimiento y cierre", follow_up),
     ])
@@ -7041,23 +7077,26 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         nonlocal y
         ink = "0.16 0.17 0.18"
         accent = "0.66 0.26 0.02"
+        # Helvetica WinAnsi advances, in thousandths of an em, at 10 pt.
+        advances = (761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 761, 556, 761, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 761, 611, 761, 761, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 761, 500, 667, 278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500)
         def lines(text):
-            # Conservative Helvetica advance estimates in thousandths of an em.
-            line, width = "", 0
+            line, used = "", 0
             for word in text.replace("″", '"').split():
-                size = sum(950 if c in "WMwm@%&" else 740 if c.isupper() else
-                           300 if c in "il.,:'!" else 590 for c in word)
-                if line and width+size+280 > 48300:
-                    yield line
-                    line, width = "", 0
-                while size > 48300:
-                    yield word[:50]
-                    word = word[50:]
-                    size = len(word)*950
-                line = (line+" "+word).strip()
-                width += size+280
+                widths = [advances[n] for n in word.encode("cp1252","replace")]
+                if line and used+278+sum(widths)>51100:
+                    yield line, (51100-used)/100/max(1,line.count(" ")) if " " in line else 0
+                    line, used = "", 0
+                if line:
+                    line += " "
+                    used += 278
+                for char,width in zip(word,widths):
+                    if used+width>51100:
+                        yield line, 0
+                        line, used = "", 0
+                    line += char
+                    used += width
             if line:
-                yield line
+                yield line, 0
 
         def room(height):
             nonlocal y
@@ -7102,10 +7141,11 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                 reserve = 110 if title=="Seguimiento y cierre" and idx==len(rows)-1 else 0
                 if len(paragraph)<=8:
                     room(len(paragraph)*14+reserve)
-                for i,line in enumerate(paragraph):
+                for i,(line,spacing) in enumerate(paragraph):
                     left = len(paragraph)-i
                     room(min(3,left)*14+(reserve if left<=3 else 0))
-                    commands.append(pdf_text(42,y-10,line,10,"F1",ink))
+                    cmd = pdf_text(42,y-10,line,10,"F1",ink)
+                    commands.append(b"q "+cmd.replace(b"BT ", f"BT {spacing:.5f} Tw ".encode(), 1)+b" Q" if spacing else cmd)
                     y -= 14
                 y -= 5
             y -= 5
