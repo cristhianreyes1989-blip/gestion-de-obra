@@ -1206,13 +1206,46 @@ def dose_summary(raw):
                    for key,label in DOSIS.items() if key in items)
 
 
+
+DESIGN_FAMILIES = {"GRF":"Grouting fino","FC":"Fluido común","CN":"Convencional","PC":"Plástico común","OPC":"Outinord placa común","OMF":"Outinord muro fino","MR":"MR común"}
+DESIGN_AGES = {"28D":"28 días","A3D":"Acelerado a 3 días","A7D":"Acelerado a 7 días"}
+DESIGN_ADDITIONS = {"MIC":"Microfibra","MAC":"Macrofibra","PIG":"Pigmento"}
+
+def design_code_fields(values):
+    def pick(key, choices, default):
+        selected = values.get(key, [default])[0]
+        return '<select name="'+key+'" required>' + ''.join('<option value="'+k+'"'+(' selected' if k==selected else '')+'>'+escape(k+' · '+v)+'</option>' for k,v in choices.items())+'</select>'
+    psi=escape(values.get("design_psi",["4000"])[0],quote=True)
+    slump=escape(values.get("design_slump",["7"])[0],quote=True)
+    additions=''.join('<label><input type="checkbox" name="design_'+k+'" value="1"'+(' checked' if values.get("design_"+k)==["1"] else '')+'> '+v+'</label>' for k,v in DESIGN_ADDITIONS.items())
+    return ('<label>Familia'+pick("design_family",DESIGN_FAMILIES,"CN")+'</label>'
+        +'<label>Resistencia (PSI)<input name="design_psi" type="number" min="1" max="99999" step="1" value="'+psi+'" required></label>'
+        +'<label>Edad'+pick("design_age",DESIGN_AGES,"28D")+'</label>'
+        +'<label>Grava'+pick("design_stone",{"1":"Común 1 pulgada","2":"Fina ½ pulgada"},"1")+'</label>'
+        +'<label>Asentamiento (pulgadas)<input name="design_slump" type="number" min="0" max="12" step="0.25" value="'+slump+'" required></label>'
+        +'<fieldset class="wide"><legend>Adiciones opcionales</legend>'+additions+'</fieldset>'
+        +'<label class="wide">Código automático<input name="nombre_diseno" readonly></label>'
+        +'<input type="hidden" name="resistencia_diseno">'
+        +"""<script>(function(){const f=document.currentScript.closest('form');function refresh(){const e=f.elements;const p=e.design_psi.value;const a=e.design_slump.value; e.nombre_diseno.value=[e.design_family.value,p,e.design_age.value,e.design_stone.value,a===''?'':String(Number(a)),...['MIC','MAC','PIG'].filter(k=>e['design_'+k].checked)].join('-');e.resistencia_diseno.value=p+' psi';}f.addEventListener('input',refresh);f.addEventListener('change',refresh);f.addEventListener('submit',refresh);refresh();})();</script>""")
+
+def generated_design_code(form):
+    def v(key): return form.get(key,[""])[0].strip()
+    family,psi,age,stone,slump=(v("design_"+k) for k in ("family","psi","age","stone","slump"))
+    if family not in DESIGN_FAMILIES or age not in DESIGN_AGES or stone not in ("1","2") or not fullmatch(r"[1-9][0-9]{0,4}",psi) or not fullmatch(r"[0-9]{1,2}(?:[.][0-9]{1,2})?",slump):
+        raise ValueError("Completa los datos válidos de la nomenclatura.")
+    n=float(slump)
+    if not 0<=n<=12 or n*4!=int(n*4):
+        raise ValueError("El asentamiento debe estar entre 0 y 12 pulgadas, en cuartos de pulgada.")
+    return "-".join([family,psi,age,stone,format(n,"g")]+[k for k in DESIGN_ADDITIONS if v("design_"+k)=="1"]),psi+" psi"
+
+
 def concrete_admin_update(accounts, form):
     def value(key):
         return form.get(key, [""])[0].strip()
 
     action = value("accion")
     if action == "diseno":
-        name, strength = value("nombre_diseno"), value("resistencia_diseno")
+        name, strength = generated_design_code(form)
         if not 1 <= len(name) <= 100 or len(strength) > 60:
             raise ValueError("Escribe un nombre de diseño y una resistencia válida si aplica.")
         doses = {}
@@ -4737,8 +4770,10 @@ MIX_PHOTO_SCRIPT = r"""
       const { names, strengths } = extract(data.text);
       listOptions('mix-name-options', names);
       listOptions('mix-strength-options', strengths);
-      fill(form.elements.nombre_diseno, names);
-      fill(form.elements.resistencia_diseno, strengths);
+      const code = names.map(n=>n.toUpperCase().trim()).find(n=>/^(GRF|FC|CN|PC|OPC|OMF|MR)-[0-9]+-(28D|A3D|A7D)-[12]-[0-9.]+(?:-(?:MIC|MAC|PIG))*$/.test(n));
+      if(code){const [family,psi,age,stone,slump,...adds]=code.split('-');const e=form.elements;e.design_family.value=family;e.design_psi.value=psi;e.design_age.value=age;e.design_stone.value=stone;e.design_slump.value=slump;for(const k of ['MIC','MAC','PIG'])e['design_'+k].checked=adds.includes(k);}
+      else {const found=strengths.map(x=>x.match(/([0-9]{3,5})\s*psi/i)).find(Boolean);if(found)form.elements.design_psi.value=found[1];}
+      form.elements.design_psi.dispatchEvent(new Event('input',{bubbles:true}));
       const messages = [];
       if (!names.length) messages.push('No se identificó el nombre o código. Diligéncialo o toma otra foto.');
       if (names.length > 1) messages.push('Hay varios nombres o códigos. Escoge el correcto de la lista.');
@@ -4789,8 +4824,7 @@ def concrete_design_page(token, saved=False, error="", values=None):
 {notice}
 <form id="mix-design-form" class="sample-form" action="/concreto/disenos" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
-<label>Nombre del diseño<input name="nombre_diseno" list="mix-name-options" maxlength="100" value="{name}" required></label>
-<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" list="mix-strength-options" maxlength="60" value="{resistance}" placeholder="Ej. 4000 psi"></label>
+{design_code_fields(values)}
 {dose_fields(values)}
 <datalist id="mix-name-options"></datalist><datalist id="mix-strength-options"></datalist>
 <div class="wide"><button type="submit">Guardar diseño de mezcla</button></div></form></section>
@@ -6064,8 +6098,7 @@ document.addEventListener('DOMContentLoaded',()=>{{
 <form class="sample-form" action="/usuarios" method="post">
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 <input type="hidden" name="accion" value="diseno">
-<label>Nombre del diseño<input name="nombre_diseno" maxlength="100" required></label>
-<label>Resistencia de diseño y unidad (opcional)<input name="resistencia_diseno" maxlength="60"></label>
+{design_code_fields({})}
 {dose_fields({})}
 <div class="wide"><button type="submit">Crear diseño de mezcla</button></div>
 </form><ul>{designs}</ul></section>
@@ -9059,7 +9092,7 @@ class AppHandler(BaseHTTPRequestHandler):
         try:
             # El diseño incluye sesión, nombre, resistencia y una entrada por material.
             # El formulario de administración añade el campo de acción.
-            limits = {MOISTURE: 1440*14+5, "/concreto/disenos": 3 + len(DOSIS), "/usuarios": max(8, 4 + len(DOSIS))}
+            limits = {MOISTURE: 1440*14+5, "/concreto/disenos": 16 + len(DOSIS), "/usuarios": max(24, 17 + len(DOSIS))}
             limit = (180 if equipment_action else 160 if recording or path == CLAIM_ROUTE
                      else 40 if strength else 16 if work_action else limits.get(path, 4))
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8"), max_num_fields=limit)
