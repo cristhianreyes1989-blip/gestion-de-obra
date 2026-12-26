@@ -3804,7 +3804,7 @@ def moisture_pdf(day):
         for x,w in [(12,88),(100,417),(517,83)]:box(x,34,w,70)
         cmds.append(b"q 58 0 0 58 27 298 cm /CRLogo Do Q" if REPORT_CTR.get() else b"q 72 0 0 21.87 20 316 cm /CRLogo Do Q")
         label(101,35,415,37,"SISTEMA DE GESTIÓN DE LA CALIDAD\nASEGURAMIENTO DE CALIDAD\nREGISTRO DE DATOS DE HUMEDAD EN AGREGADOS\nAÑO DE VIGENCIA: 2027",7,True,True)
-        label(101,73,415,30,"CÓDIGO: LOC-FM-118\nVERSIÓN: 01",7,True,True)
+        label(101,73,415,30,"CÓDIGO: LOC-FM-118\nVERSIÓN: 01\nFECHA: ____/____/________",7,True,True)
         widths=[47,41,47,59,59,76,35,35,47,59,83]
         headers=["FECHA","HORA","TIPO DE\nAGREGADO","PROVEEDOR","TEMPERATURA EN\nACOPIO (°C)","HALLAZGOS SEGÚN\nINSPECCIÓN VISUAL","M1\n(g)","M2\n(g)","HUMEDAD\nTOTAL (%)","FIRMA\nDESPACHADOR","FIRMA DEL INGENIERO DE\nPRODUCCIÓN Y CONTROL\nDE CALIDAD"]
         x=12
@@ -3905,7 +3905,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <datalist id="findings"><option>Sin novedades visibles</option><option>Material húmedo</option><option>Agua acumulada</option><option>Presencia de finos</option><option>Material contaminado</option></datalist>
     <div class="sheet"><div class="mast"><div>{loconstruimos_logo('moisture-logo')}</div>
     <div>SISTEMA DE GESTIÓN DE LA CALIDAD<br>ASEGURAMIENTO DE CALIDAD<br>REGISTRO DE DATOS DE HUMEDAD EN AGREGADOS<br>AÑO DE VIGENCIA: 2027
-    <div class="code">CÓDIGO: LOC-FM-118<br>VERSIÓN: 01</div></div><div class="empty"></div></div>
+    <div class="code">CÓDIGO: LOC-FM-118<br>VERSIÓN: 01<br>FECHA: ____/____/________</div></div><div class="empty"></div></div>
     <table aria-label="Registro de datos de humedad en agregados"><colgroup>{''.join(f'<col style="width:{x}%">' for x in [8,7,8,10,10,13,6,6,8,10,14])}</colgroup>
     <thead><tr><th>Fecha</th><th>Hora</th><th>Tipo de agregado</th><th>Proveedor</th><th>Temperatura en acopio (°C)</th><th>Hallazgos según inspección visual</th><th>M1<br>(g)</th><th>M2<br>(g)</th><th>Humedad total (%)</th><th>Firma despachador</th><th>Firma del ingeniero de producción y control de calidad</th></tr></thead>
     {''.join(blocks)}</table>
