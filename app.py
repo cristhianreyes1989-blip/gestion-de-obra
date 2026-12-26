@@ -2932,7 +2932,7 @@ def strength_percent(readings, details, age):
 
 def strength_needs_56(readings, details):
     percent = strength_percent(readings, details, 28)
-    return percent is not None and percent <= 100
+    return percent is not None and percent < 100
 
 
 def visible_strength_result(readings, details, age):
@@ -3131,7 +3131,7 @@ def strength_report(design, selected, issued_by):
         percent_28 = strength_percent(readings, details, 28)
         if percent_28 is None:
             concept = "Evaluación a 28 días pendiente. Se requiere el promedio de tres cilindros y la resistencia de diseño."
-        elif percent_28 <= 100:
+        elif percent_28 < 100:
             concept = f"El promedio a 28 días equivale al {percent_28:.3f} % del objetivo. Revisar el ensayo y su trazabilidad."
             value_56 = visible_strength_result(readings, details, 56)
             concept += (" Seguimiento a 56 días pendiente." if value_56 is None else
@@ -3141,7 +3141,7 @@ def strength_report(design, selected, issued_by):
         rows.append(("Concepto técnico", "", concept))
         for decline in declines[identifier]:
             rows.append(("Alerta · Disminución de resistencia", "", strength_decline_description(decline)))
-        if declines[identifier] or (percent_28 is not None and percent_28 <= 100):
+        if declines[identifier] or (percent_28 is not None and percent_28 < 100):
             rows.append(("Verificación del hallazgo", "", "Contrastar códigos y edades de ensayo, condiciones de curado y transporte, "
                          "y registros de laboratorio. Documentar la revisión y la decisión del responsable de calidad."))
         sections.append((f"Testigo o serie {specimen} · registro {identifier:05d}", rows))
@@ -3444,7 +3444,7 @@ if (strengthForm) {
       const sum = complete ? values.reduce((a, b) => a + b, 0) : null;
       const percent = target && sum !== null ? 100 * sum / (3 * target) : null;
       const below = percent !== null && sum < 3 * target;
-      if (age === 28) testAt56 = percent !== null && sum <= 3 * target;
+      if (age === 28) testAt56 = percent !== null && sum < 3 * target;
       row.querySelector('[data-mean]').textContent = sum === null ? '—' : (sum / 3000).toFixed(3);
       const cell = row.querySelector('[data-percent]');
       cell.textContent = percent === null ? '—' : percent.toFixed(3) + ' %';
@@ -3521,6 +3521,8 @@ def sample_percent(meta,age):
 
 
 def sample_total(meta):
+    if needs_witnesses(meta) and sample_sum(meta,56) is not None:
+        return sample_percent(meta,56)
     rates=[sample_percent(meta,age) for age in SAMPLE_AGES]
     if None not in rates:
         return (sum(rates)/len(rates)).quantize(Decimal("1"),rounding="ROUND_HALF_UP")
@@ -3529,7 +3531,7 @@ def sample_total(meta):
 def needs_witnesses(meta):
     total=sample_sum(meta,28)
     target=Decimal(meta.get("fc_mpa") or 0)
-    return total is not None and target>0 and total<=3*target
+    return total is not None and target>0 and total<3*target
 
 
 def sample_alerts(meta):
@@ -3545,7 +3547,7 @@ def sample_alerts(meta):
         if early in means and late in means and means[late]<means[early]:
             messages.append(f"Involución de {early} a {late} días. El promedio bajó de {means[early].normalize():f} a {means[late].normalize():f} MPa.")
     if needs_witnesses(meta):
-        messages.append("El promedio de los tres cilindros a 28 días no supera el 100 % de la resistencia de diseño. Se habilita el seguimiento a 56 días.")
+        messages.append("El promedio de los tres cilindros a 28 días no alcanza el 100 % de la resistencia de diseño. Se habilita el seguimiento a 56 días.")
     return messages
 
 
@@ -3642,29 +3644,32 @@ PERCENT_SCRIPT = """
       const sum=tests.reduce((x,y)=>x+y,0);
       const rate=complete && Number.isFinite(target) && target>0 ? Math.round(sum*100/(3*target)) : null;
       if(complete)means[age]=sum/30000;
-      if(age===28)allow56=rate!==null && sum<=3*target;
+      if(age===28)allow56=rate!==null && sum<3*target;
       if(rate!==null) rates.push(rate);
       document.getElementById('pct-'+age).textContent=rate===null?'Pendiente':rate+' %';
     }
-    const total=rates.length===3?Math.round(rates.reduce((a,b)=>a+b,0)/3):null;
+    let total=rates.length===3?Math.round(rates.reduce((a,b)=>a+b,0)/3):null;
     document.getElementById('pct-total').textContent=total===null?'Pendiente':total+' %';
     const group=document.getElementById('witnesses');
     group.hidden=group.disabled=!allow56;
     const witnesses=[1,2,3].map(i=>read('testigo56_'+i));
-    if(!group.hidden && witnesses.every(x=>Number.isFinite(x)&&x>0))
+    if(!group.hidden && witnesses.every(x=>Number.isFinite(x)&&x>0)){
       means[56]=witnesses.reduce((a,b)=>a+b,0)/30000;
+      total=Math.round(witnesses.reduce((a,b)=>a+b,0)*100/(3*target));
+      document.getElementById('pct-total').textContent=total+' %';
+    }
     const fmt=v=>v.toLocaleString('es-CO',{maximumFractionDigits:6});
     for(const [a,b] of [[3,7],[7,28],[28,56]]){
       if(means[b]<means[a])alerts.push('Involución de '+a+' a '+b+' días. El promedio bajó de '+fmt(means[a])+' a '+fmt(means[b])+' MPa.');
     }
-    if(!group.hidden)alerts.push('El promedio a 28 días no supera el 100 % de la resistencia de diseño.');
+    if(!group.hidden)alerts.push('El promedio a 28 días no alcanza el 100 % de la resistencia de diseño.');
     const panel=document.getElementById('sample-alerts');
     panel.hidden=!alerts.length;
     panel.textContent=alerts.join(String.fromCharCode(10));
     const missing=Array.from(group.querySelectorAll('input')).filter(el=>!(read(el.name)>0)).length;
     document.getElementById('witness-alert').textContent=group.hidden?'':missing
       ? 'Ensaya los tres testigos a los 56 días. Resultados pendientes: '+missing+'. Puedes guardar y completar después.'
-      : 'Tres resultados ingresados. Se registran por separado del promedio.';
+      : 'Tres resultados ingresados. El resultado total se actualiza con el promedio de los tres testigos.';
   }
   sampleBox.addEventListener('input',percentages);
   percentages();
@@ -3713,7 +3718,7 @@ def asc_samples_workbook(day):
             group=f"{cols[0]}{r}:{cols[2]}{r}"
             percent(cols[3],f'IF(AND(COUNT({group})=3,MIN({group})>0,ISNUMBER(F{r}),F{r}>0),ROUND(AVERAGE({group})*100/F{r},0)/100,"")',sample_percent(m,age))
         refs=f"O{r},S{r},W{r}"
-        percent("X",f'IF(COUNT({refs})=3,ROUND(AVERAGE({refs})*100,0)/100,"")',sample_total(m))
+        percent("X",f'IF(AND(COUNT(Y{r}:AA{r})=3,MIN(Y{r}:AA{r})>0,F{r}>0),ROUND(AVERAGE(Y{r}:AA{r})*100/F{r},0)/100,IF(COUNT({refs})=3,ROUND(AVERAGE({refs})*100,0)/100,""))',sample_total(m))
         for c,k in zip(("Y","Z","AA"),WITNESSES):
             cell(c,m.get(k) if needs_witnesses(m) else "",True)
         rows.append(f'<row r="{r}" ht="42" customHeight="1">{"".join(cells)}</row>')
@@ -5044,7 +5049,7 @@ def claim_report(form,user):
         rate=sample_percent(m,age)
         if rate is not None:results.append((f"Resistencia a {age} días","",f"{rate} % de la resistencia de diseño"))
     if sample_total(m) is not None:
-        results.append(("Indicador de seguimiento","",f"Promedio de los tres porcentajes: {sample_total(m)} %. No sustituye la evaluación por edad."))
+        results.append(("Indicador de seguimiento","",f"Resultado de seguimiento: {sample_total(m)} %. Si se completaron los testigos de 56 días, corresponde a su promedio. No sustituye la evaluación por edad."))
     for age in (*SAMPLE_AGES,56):
         keys=sample_keys(age)
         if age==56 and not needs_witnesses(m):continue
