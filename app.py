@@ -2605,14 +2605,14 @@ PHOTO_SCRIPT = """
         if(accuracy>60)value[0]='';
         if(accuracy>150)value[1]='';
         if(!value.some(Boolean))throw Error();
-        geoStatus.textContent='Ubicación aproximada (±'+Math.ceil(accuracy)+' m) · '+value.filter(Boolean).join(', ')+
-          (value[0]?'':' · Completa la dirección del predio.')+(value[1]?'':' · Falta barrio.');
-        if(!value[0])address.closest('details').open=true;
+        geoStatus.textContent='Zona aproximada (±'+Math.ceil(accuracy)+' m) · '+value.slice(1).filter(Boolean).join(', ')+
+          (value[1]?'':' Completa el barrio.');
+        if(!value[1])district.closest('details').open=true;
         return value;
       }catch(e){
         geoStatus.textContent=e?.code===1?'Permite la ubicación en el navegador y pulsa Actualizar ubicación.':
           'No se pudo determinar la dirección. Activa el GPS y reintenta o completa los datos manualmente.';
-        address.closest('details').open=true;
+        district.closest('details').open=true;
         return '';
       }
     })().finally(()=>{locating=null;retryGeo.disabled=false});
@@ -5460,10 +5460,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
 <p id="geo-status" role="status">Solicitando ubicación…</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
-<small>Si falta la dirección en una foto nueva, actualiza la ubicación desde el mismo predio antes de guardar.</small>
-<p>El GPS se consulta en Photon para estimar la dirección. Comprueba el predio antes de fotografiar. En galería se usa el lugar de carga. La dirección y el barrio se imprimen juntos en una sola línea. El GPS estima barrio, comuna, ciudad y departamento. Puedes completar estos datos manualmente. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
-<details><summary>Corregir dirección del predio (opcional)</summary>
-<label>Dirección de la obra en la foto<input id="photo-address" maxlength="90" value="Calle 114 # 21 SUR-34"></label>
+<label>Dirección de la obra en la foto<input id="photo-address" maxlength="90" value="Calle 89 #3-86 Sur"></label>
+<p>La foto conserva la dirección que figura arriba. El GPS se consulta en Photon para estimar barrio, comuna, ciudad y departamento. En galería se usa el lugar de carga. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<details><summary>Revisar barrio, comuna, ciudad y departamento</summary>
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
 <label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
 <label>Ciudad<input id="photo-city" maxlength="60"></label>
