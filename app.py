@@ -2580,13 +2580,13 @@ PHOTO_SCRIPT = """
         clearTimeout(settle);
         if(id!==undefined)geo.clearWatch(id);
         if(err?.code===1)return reject(err);
-        if(best && best.accuracy<=100)resolve(best);
+        if(best)resolve(best);
         else reject({precision:best?.accuracy});
       };
       const timer=setTimeout(()=>finish(),25000);
       const read=({coords})=>{
         if(done||![coords.latitude,coords.longitude,coords.accuracy].every(Number.isFinite))return;
-        if(coords.accuracy<=0)return;
+        if(coords.accuracy<=0||Math.abs(coords.latitude)>90||Math.abs(coords.longitude)>180)return;
         if(!best||coords.accuracy<best.accuracy)best=coords;
         if(best.accuracy<=2)finish();
         else if(best.accuracy<=gpsLimit){if(!settle)settle=setTimeout(()=>finish(),2500);}
@@ -2607,19 +2607,23 @@ PHOTO_SCRIPT = """
       try{
         const {latitude,longitude,accuracy}=await bestFix();
 
-        geoStatus.textContent='Buscando la dirección del predio…';
-        const value=[...await streetAddress(latitude,longitude,accuracy)];
-
-        if(!value.some(Boolean))throw Error();
-        geoStatus.textContent='Ubicación aproximada (±'+Math.ceil(accuracy)+' m) · '+value.filter(Boolean).join(', ')+
-          (value[0]?'':' · Sin dirección verificada a 5 m. Reintenta o completa la dirección en la foto.')+(value[1]?'':' Completa el barrio.');
+        const pair=latitude.toFixed(6)+', '+longitude.toFixed(6);
+        const precision='±'+Math.ceil(accuracy)+' m';
+        geoStatus.textContent=pair+' · '+precision+' · Consultando dirección…';
+        let value=['','','',''];
+        if(accuracy<=100){
+          try{value=await streetAddress(latitude,longitude,accuracy)}catch{}
+        }
+        value.pair=pair;
+        value.precision=precision;
+        value.approximate=accuracy>gpsLimit;
+        geoStatus.textContent=pair+' · '+precision+(value.approximate?' · El margen de error supera 5 m. Reintenta a cielo abierto.':'')+
+          (value[0]?' · '+value[0]:' · Sin dirección verificada. Se conservarán las coordenadas.');
         if(!value[0]||!value[1])district.closest('details').open=true;
         return value;
       }catch(e){
-        geoStatus.textContent=e?.code===1?'Permite la ubicación en el navegador y pulsa Actualizar ubicación.':
-          e?.precision?'Precisión de ±'+Math.ceil(e.precision)+' m. Se requieren 5 m o menos. Reintenta a cielo abierto.':
-          e?.message==='sin-punto'?'No hay datos de ubicación suficientes en el mapa. Puedes completar la dirección en la foto.':
-          'No se pudo determinar la dirección. Activa el GPS y reintenta desde el lugar de la toma.';
+        geoStatus.textContent=e?.code===1?'Permite la ubicación precisa en el navegador y pulsa Actualizar ubicación.':
+          'Sin lectura GPS. Activa la ubicación precisa y pulsa Actualizar ubicación desde el lugar de la toma.';
         district.closest('details').open=true;
         return '';
       }
@@ -2668,7 +2672,11 @@ PHOTO_SCRIPT = """
     manualStreet.autocomplete='off';
     manualStreet.placeholder='Escribe la dirección si falta o es incorrecta';
     correction.append(manualStreet);
-    status.after(correction);
+    const maps=document.createElement('a');
+    maps.target='_blank';
+    maps.rel='noopener noreferrer';
+    maps.hidden=true;
+    status.after(maps,correction);
     manualStreet.addEventListener('input',refresh);
     manualStreet.addEventListener('keydown',e=>{if(e.key==='Enter')e.preventDefault()});
     function details(){
@@ -2679,6 +2687,7 @@ PHOTO_SCRIPT = """
       const [street,zone,town,department]=position||['','','',''];
       return [instant,[manualStreet.value.trim()||street,zoneLabel(zone,district.value.trim(),comuna.value.trim())].filter(Boolean).join(', '),
               [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join('-'),
+              position?.pair ? (fromGallery?'GPS de carga':position.approximate?'GPS aprox.':'GPS')+' '+position.pair+' ('+position.precision+')' : '',
               type.trim()+'- '+title,
               document.getElementById('identificacion-elemento').value.trim(),
               'Cliente: Planeacion y edificacion SAS',
@@ -2692,8 +2701,8 @@ PHOTO_SCRIPT = """
       timer=setTimeout(()=>render(original,false),300);
     }
     pendingLocations.add(value=>{
-      if(!original||geoTask||(position?.[0]&&!value[0]))return;
-      if(!confirm('¿Estás en el mismo lugar? Aplicar la ubicación actual a '+card.querySelector('legend').textContent+' y descargar la foto corregida.'))return;
+      if(!original||geoTask)return;
+      if(!confirm('Nueva lectura '+value.pair+' ('+value.precision+'). ¿Estás en el mismo lugar? Aplicar la ubicación actual a '+card.querySelector('legend').textContent+' y descargar la foto corregida.'))return;
       position=value;
       if(JSON.stringify(details())!==previous){automatic=true;refresh()}
     });
@@ -2702,6 +2711,7 @@ PHOTO_SCRIPT = """
     remove.addEventListener('click', () => {
       automatic=false;download.hidden=info.hidden=true;
       correction.hidden=true;manualStreet.value="";
+      maps.hidden=true;maps.removeAttribute("href");
       version++;clearTimeout(timer);original=null;previous='';
       pending.delete(card);
       submit.disabled = pending.size > 0;
@@ -2718,6 +2728,7 @@ PHOTO_SCRIPT = """
       if (!file) return;
       clearTimeout(timer);
       manualStreet.value="";correction.hidden=true;
+      maps.hidden=true;maps.removeAttribute("href");
       original=file;
       fromGallery=!input.hasAttribute('capture');
       position='';
@@ -2756,8 +2767,13 @@ PHOTO_SCRIPT = """
         placeholder.hidden = true;
         correction.hidden=false;
         manualStreet.placeholder=position?.[0]||'Escribe la dirección si la conoces';
-        const source=manualStreet.value.trim()?'Dirección manual':position?.[0]?'Dirección GPS aproximada':
-          lines[1]||lines[2]?'Solo zona · Actualiza el GPS o completa la dirección':'Sin ubicación · Actualiza el GPS o completa la dirección';
+        maps.hidden=!position?.pair;
+        if(position?.pair){
+          maps.href='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(position.pair.replace(' ',''));
+          maps.textContent='Abrir en Google Maps · '+position.pair;
+        }
+        const source=(position?.pair?'GPS '+position.precision+(position.approximate?' · Supera 5 m, reintenta para mejorar':''):'Sin coordenadas · Pulsa Actualizar ubicación')+
+          (manualStreet.value.trim()?' · Dirección manual':'');
         status.textContent='Fotografía adjunta · '+(bytes/1024).toFixed(1)+' KB · '+source+
           (fresh?'':' · Descarga la foto actualizada para conservar los cambios en tu celular.');
       } catch {
@@ -5482,9 +5498,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
 
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
-<p id="geo-status" role="status">Al adjuntar la foto se buscará una precisión de 5 m o mejor durante hasta 25 segundos.</p>
+<p id="geo-status" role="status">La foto incluirá latitud, longitud y margen de error. Se buscará una precisión de 5 m o mejor durante un máximo de 25 segundos.</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
-<p>Para cada foto se consulta la dirección aproximada en Photon con el GPS del dispositivo. La dirección automática requiere precisión GPS de 5 m o mejor y una vía a 5 m o menos. Si falta, se muestra la zona aproximada disponible. La numeración depende del mapa. En galería se usa el lugar de carga. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<p>Google Maps abre el punto al tocar el enlace. Para cada foto se consulta la dirección aproximada en Photon con el GPS del dispositivo. La dirección automática requiere precisión GPS de 5 m o mejor y una vía a 5 m o menos. Si falta, se muestra la zona aproximada disponible. La numeración depende del mapa. En galería se usa el lugar de carga. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Revisar barrio, comuna, ciudad y departamento</summary>
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
 <label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
