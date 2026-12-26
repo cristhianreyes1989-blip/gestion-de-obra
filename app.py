@@ -3763,8 +3763,8 @@ def save_moisture(form, user):
         previous=json.loads(row[1]) if row else {}
         old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
         current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
-        if any(i>4 for i in current_slots-old_slots) or len(current_slots)>max(4,len(old_slots)):
-            raise ValueError("Máximo 8 registros diarios en 4 tomas de arena y grava.")
+        if any(i>5 for i in current_slots-old_slots) or len(current_slots)>max(5,len(old_slots)):
+            raise ValueError("Máximo 10 registros diarios en 5 tomas de arena y grava.")
         for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
@@ -3793,7 +3793,7 @@ def moisture_pdf(day):
     measured={i:[m for m in AGGREGATES if data.get(f"wh{i}{m}") and data.get(f"ws{i}{m}")]
               for i in moisture_slots(data) if data.get(f"hora{i}")}
     groups=[i for i in measured if measured[i]]
-    full=sum(map(len,measured.values()))>8
+    full=sum(map(len,measured.values()))>10
     capacity=6
     for offset in range(0,max(1,len(groups)),capacity):
         takes=groups[offset:offset+capacity]
@@ -3894,8 +3894,8 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     def field(key,label,limit,attrs=""):
         return f'<input name="{key}" aria-label="{label}" maxlength="{limit}" value="{value(key)}" {attrs}><span class="paper">{value(key)}</span>'
     count=max(moisture_slots(form if form is not None else values))
-    expanded=count>3
-    for i in range(1,max(count,4)+1):
+    expanded=count>=5
+    for i in range(1,max(count,5)+1):
         rows=[]
         for m in AGGREGATES:
             k=f"{i}{m}"
@@ -3914,7 +3914,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
             {cell("wh","M1 húmeda (g)",14,mass)}{cell("ws","M2 seca (g)",14,mass)}
             <td data-title="Humedad total"><output aria-live="polite">{wt}</output></td>
             {cell("firma","Firma del despachador",42)}{engineering(i) if m=="Arena" else ""}</tr>""")
-        hidden=" hidden" if i>3 and not expanded else ""
+        hidden=" hidden" if i>count else ""
         blocks.append(f'<tbody{hidden}>{"".join(rows)}</tbody>')
     links="".join(f'<a class="back" href="{MOISTURE}?fecha={d}">{date.fromisoformat(d):%d/%m/%Y}</a>' for d, in history)
     stamp=f"Último guardado · {escape(row[2])} · {escape(row[3])}" if row else "Jornada sin guardar"
@@ -4037,13 +4037,14 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
  const more=Array.from(form.querySelectorAll('tbody[hidden]'));
  more.forEach(pair=>pair.querySelectorAll('input').forEach(x=>x.disabled=true));
  extra.onclick=()=>{
-   more.forEach(pair=>{pair.hidden=false;pair.querySelectorAll('input').forEach(x=>x.disabled=false)});
-   extra.hidden=true;
-   more[0].querySelector('input[type=time]').focus();
+   const pair=more.shift(); if(!pair)return;
+   pair.hidden=false;pair.querySelectorAll("input").forEach(x=>x.disabled=false);
+   extra.hidden=more.length===0;
+   pair.querySelector("input[type=time]").focus();
  };
  function updateTotal(){
    const total=Array.from(form.querySelectorAll('output')).filter(o=>o.value.endsWith('%')).length;
-   document.getElementById('total-rows').textContent=total+' de 8 registros · '+(total>8?'Carta':'Media carta');
+   document.getElementById('total-rows').textContent=total+' de 10 registros · '+(total>10?'Carta':'Media carta');
  }
  form.addEventListener('input',updateTotal);updateTotal();
  document.getElementById('half-pdf').onclick=e=>{
