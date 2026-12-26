@@ -2420,16 +2420,17 @@ PHOTO_SCRIPT = """
 (() => {
 """ + COMPACT_SCRIPT + """
   async function stampLogo(){
-    const logo=document.querySelector('img.site-logo');
+    const logo=document.getElementById("concrete-photo-logo");
     if(!logo.complete || !logo.naturalWidth) await logo.decode();
     return logo;
   }
   function drawEvidenceStamp(ctx,w,h,data,logo){
     ctx.save();
-    const width=Math.min(w*.23,h*.23);
+    const width=Math.min(w*.18,h*.29);
+    const logoHeight=width*logo.naturalHeight/logo.naturalWidth;
     ctx.fillStyle='#fff';
-    ctx.fillRect(w-width,0,width,width);
-    ctx.drawImage(logo,w-width,0,width,width);
+    ctx.fillRect(w-width,0,width,logoHeight);
+    ctx.drawImage(logo,w-width,0,width,logoHeight);
     const size=Math.min(w*.031,h*.036);
     const margin=w*.007;
     ctx.font=size+'px Arial, sans-serif';
@@ -5478,6 +5479,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <div class="wide"><button id="guardar" type="submit">Guardar registro</button></div>
 </form>
 </section>
+<img hidden id="concrete-photo-logo" src="{BRAND_URL}" alt="Loconstruimos.co">
 {PHOTO_JS}
 <script>
 (() => {{
