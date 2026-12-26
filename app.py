@@ -3763,8 +3763,8 @@ def save_moisture(form, user):
         previous=json.loads(row[1]) if row else {}
         old_slots={i for i in moisture_slots(previous) if previous.get(f"hora{i}")}
         current_slots={i for i in moisture_slots(data) if data.get(f"hora{i}")}
-        if any(i>6 for i in current_slots-old_slots) or len(current_slots)>max(6,len(old_slots)):
-            raise ValueError("Máximo 12 registros diarios en 6 tomas de arena y grava.")
+        if any(i>4 for i in current_slots-old_slots) or len(current_slots)>max(4,len(old_slots)):
+            raise ValueError("Máximo 8 registros diarios en 4 tomas de arena y grava.")
         for i in moisture_slots(form):
             key=f"aval{i}"
             if form.get(key):
@@ -3895,7 +3895,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
         return f'<input name="{key}" aria-label="{label}" maxlength="{limit}" value="{value(key)}" {attrs}><span class="paper">{value(key)}</span>'
     count=max(moisture_slots(form if form is not None else values))
     expanded=count>3
-    for i in range(1,max(count,6)+1):
+    for i in range(1,max(count,4)+1):
         rows=[]
         for m in AGGREGATES:
             k=f"{i}{m}"
@@ -3937,7 +3937,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <div>W = Contenido de humedad total (%)<br>m1 = Masa del material húmedo en condiciones naturales (g)<br>m2 = Masa final del material seco (g)</div></div>
     <div class="by"><label>Elaboró: {field('elaboro','Elaboró',60)}</label><label>Revisó: {field('reviso','Revisó',60)}</label></div></div>
     <div class="report-actions controls">
-    <button type="button" id="add-six" {'hidden' if expanded else ''}>＋ Agregar 6 registros</button>
+    <button type="button" id="add-two" {'hidden' if expanded else ''}>＋ Agregar 2 registros</button>
     <span id="total-rows" aria-live="polite"></span>
     <button>Guardar jornada</button><a class="back" id="half-pdf" href="{MOISTURE}?fecha={day}&amp;pdf=1" target="_blank" rel="noopener">Descargar PDF</a></div></form>
     <details class="controls"><summary>Jornadas guardadas · {len(history)}</summary><div class="report-actions">{links}</div></details></div>""" + MOISTURE_UI
@@ -3945,7 +3945,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
 
 MOISTURE_UI = """
 <style>
-#weights #add-six{background:#aa4600;color:white;min-height:46px;border-radius:10px}
+#weights #add-two{background:#aa4600;color:white;min-height:46px;border-radius:10px}
 #weights .sheet{background:white;color:#111;font:12px Arial,sans-serif;border:1px solid #111}
 #weights .mast,#weights .formula,#weights .by{display:grid;grid-template-columns:15% 71% 14%;align-items:stretch;font-weight:bold}
 #weights .mast>div,#weights .formula>*,#weights .by label{display:block;margin:0;padding:6px;border:1px solid #111;align-content:center;color:#111;font-size:inherit}
@@ -4033,7 +4033,7 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
    });calc();
  }
  form.querySelectorAll('tr.reading-row').forEach(bindReading);
- const extra=document.getElementById('add-six');
+ const extra=document.getElementById('add-two');
  const more=Array.from(form.querySelectorAll('tbody[hidden]'));
  more.forEach(pair=>pair.querySelectorAll('input').forEach(x=>x.disabled=true));
  extra.onclick=()=>{
@@ -4043,7 +4043,7 @@ header,nav,.page-heading,.format-choice,#moisture .controls,#weights input{displ
  };
  function updateTotal(){
    const total=Array.from(form.querySelectorAll('output')).filter(o=>o.value.endsWith('%')).length;
-   document.getElementById('total-rows').textContent=total+' de 12 registros · '+(total>8?'Carta':'Media carta');
+   document.getElementById('total-rows').textContent=total+' de 8 registros · '+(total>8?'Carta':'Media carta');
  }
  form.addEventListener('input',updateTotal);updateTotal();
  document.getElementById('half-pdf').onclick=e=>{
