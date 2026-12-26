@@ -2638,6 +2638,7 @@ PHOTO_SCRIPT = """
       const [,zone,town,department]=position||['','','',''];
       return [instant,zoneLabel(zone,district.value.trim(),comuna.value.trim()),
               [city.value.trim()||town,region.value.trim()||department].filter(Boolean).join('-'),
+              document.getElementById('identificacion-elemento').value.trim(),
               type.trim()+'- '+title,site.replace(/^Altos de ValleVerde$/i,'Altos de Valleverde')];
     }
     function refresh(){
