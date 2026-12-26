@@ -3285,7 +3285,43 @@ def site_report(key,group,user):
         resistance_chart=(points,max([28]+[a for a,_ in points]),Decimal(m["fc_mpa"]) if not group and m.get("fc_mpa") else None))
 
 
-def site_page(token,username,key="",saved=False,error="",form=None):
+
+def site_evolution(filters):
+    with connect(SAMPLES_DB) as db:
+        rows=[json.loads(x[0]) for x in db.execute("SELECT metadata FROM samples WHERE deleted_at IS NULL")]
+    def val(k): return filters.get("ev_"+k,[""])[0]
+    def target(m):
+        try: return Decimal(m.get("fc_mpa") or 0)
+        except Exception: return Decimal(0)
+    designs=sorted({m.get("mezcla") for m in rows if m.get("mezcla")})
+    targets=sorted({target(m) for m in rows if target(m)>0})
+    fields=[("familia","Familia",list(DESIGN_FAMILIES.items())),("tipo","Tipo de concreto",[(k,v[0]) for k,v in CONCRETE_TYPES.items()]),("codigo","Diseño",[(d,d) for d in designs]),("resistencia","Resistencia MPa",[(str(t),str(t)) for t in targets]),("edad","Edad",[(str(a),str(a)+" días") for a in (3,7,28,56)])]
+    controls="".join('<label>'+label+select_options("ev_"+k,opts,val(k),"Todos")+'</label>' for k,label,opts in fields)
+    selected=[m for m in rows if (not val("familia") or (m.get("mezcla") or "").split("-")[0]==val("familia")) and (not val("tipo") or m.get("tipo_concreto")==val("tipo")) and (not val("codigo") or m.get("mezcla")==val("codigo")) and (not val("resistencia") or str(target(m))==val("resistencia"))]
+    points=[];percent=[];table=[]
+    for age in (3,7,28,56):
+        if val("edad") and val("edad")!=str(age):continue
+        values=[];pcts=[]
+        for m in selected:
+            try:
+                if age==56 and not needs_witnesses(m):continue
+                total=sample_sum(m,age)
+                if total is None:continue
+                mean=total/3;values.append(mean)
+                if target(m)>0:pcts.append(mean*100/target(m))
+            except (ValueError,ArithmeticError):continue
+        if values:
+            avg=sum(values)/len(values);points.append((age,str(avg)));p=sum(pcts)/len(pcts) if pcts else None
+            if p is not None:percent.append((age,str(p)))
+            table.append(f"<tr><td>{age}</td><td>{len(values)}</td><td>{avg:.2f}</td><td>{format(p,'.2f') if p is not None else '—'}</td></tr>")
+    charts=""
+    for title,data in (("Evolución MPa",points),("Cumplimiento %",percent)):
+        if data:
+            encoded=escape(json.dumps(data),quote=True)
+            charts+=f'<h3>{title}</h3><canvas class="strength-chart" width="720" height="325" data-strength="{encoded}" data-last-age="{max(28,data[-1][0])}"></canvas>'
+    return '<section class="module"><h2>Curvas de evolución filtradas</h2><form method="get" class="sample-form" action="'+SITE_STRENGTH+'">'+controls+'<button>Consultar curvas</button></form>'+charts+'<div class="table-wrap"><table><thead><tr><th>Edad</th><th>Muestras</th><th>MPa</th><th>Cumplimiento %</th></tr></thead><tbody>'+("".join(table) or '<tr><td colspan="4">Sin resultados completos para estos filtros.</td></tr>')+'</tbody></table></div><p>Promedio por edad; porcentaje normalizado por resistencia de cada muestra.</p></section>'
+
+def site_page(token,username,key="",saved=False,error="",form=None,filters=None):
     with connect(SAMPLES_DB) as db:
         options=[(str(i)," · ".join(filter(None,(day,rem,code,element,design)))) for i,day,rem,code,element,design in db.execute("""
             SELECT id,sample_date,remision,json_extract(metadata,'$.codigo_muestra'),
@@ -3301,8 +3337,9 @@ def site_page(token,username,key="",saved=False,error="",form=None):
     {select_options('muestra',options,key,'Selecciona por fecha, remisión o elemento')}</label>
     <button>Abrir muestra</button></form>
     <a class="back" href="{SITE_STRENGTH}?historico=1">Registros independientes anteriores</a></section>"""
+    top+=site_evolution(filters or {})
     if not row:
-        return top+('<p>Selecciona una muestra disponible.</p>' if options else
+        return top+CHART_ASSET+('<p>Selecciona una muestra disponible.</p>' if options else
             '<p>Para empezar, marca «Sí» al tomar una muestra en <a href="/concreto/registrar">Registrar Asentamiento Nuevo</a>.</p>')
     i,day,hour,rem,element,reading,revision,m=row
     vals={k:[v] for k,v in m.items() if isinstance(v,str)}
@@ -9630,7 +9667,7 @@ class AppHandler(BaseHTTPRequestHandler):
             if any(k in query for k in ("historico","diseno","testigo")):
                 content = '<a class="back" href="/concreto/resistencias">Volver a muestras de obra</a>'+strength_page(token, design, query.get("testigo", [""])[0], saved=query.get("guardado") == ["1"], username=username)
             else:
-                content=site_page(token,username,query.get("muestra",[""])[0],saved=query.get("guardado")==["1"])
+                content=site_page(token,username,query.get("muestra",[""])[0],saved=query.get("guardado")==["1"],filters=query)
         elif path == "/concreto/registros/asc-fo-07" and "/concreto" in allowed:
             if not can_build_concrete_report(username):
                 self.send_error(403)
