@@ -1061,11 +1061,22 @@ SAMPLES_DB = DATA_DIR / "asentamientos.sqlite3"
 PHOTO_PREFIX = "data:image/jpeg;base64,"
 PHOTO_LIMITS = {"foto": 240 * 1024, "foto_extension": 240 * 1024, "foto_aire": 180 * 1024, "foto_temperatura": 180 * 1024}
 PHOTO_ROUTE = r"/concreto/foto/([0-9]{1,18})/(foto|foto_extension|foto_aire|foto_temperatura)/([0-9a-f]{32})"
+EDIT_PHOTO_ROUTE = PHOTO_ROUTE.replace("/concreto/foto/", "/concreto/editar-foto/")
 
 
 def evidence_path(identifier, key, source):
     digest = sha256(source.encode()).hexdigest()[:32]
     return f"/concreto/foto/{identifier}/{key}/{digest}"
+
+
+def edit_evidence_path(identifier, key, source):
+    # References are bound to the saved record, photo field and content digest.
+    return evidence_path(identifier, key, source).replace("/concreto/foto/", "/concreto/editar-foto/", 1)
+
+
+def valid_photo_data(source):
+    return bool(source and source.startswith(PHOTO_PREFIX) and len(source) <= 1_200_000
+                and fullmatch(r"[A-Za-z0-9+/=]+", source[len(PHOTO_PREFIX):]))
 
 
 def evidence_bytes(identifier, key, digest):
@@ -1832,6 +1843,7 @@ def init_samples():
 
 
         db.execute("CREATE INDEX IF NOT EXISTS sample_days ON samples(sample_date,deleted_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS samples_live_order ON samples(sample_date,sample_time,id) WHERE deleted_at IS NULL")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_reports'").fetchone():
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS daily_reports (
@@ -1876,6 +1888,10 @@ def load_concrete_edit(identifier):
         "revision": [str(revision)],
     })
     values["correcciones_realizadas"] = metadata.get("correcciones_realizadas", [])
+    # Don't send megabytes of existing pictures inside the HTML form.
+    for key in PHOTO_LIMITS:
+        source = values.get(key, [""])[0]
+        values[key] = [edit_evidence_path(identifier, key, source) if valid_photo_data(source) else ""]
     return values
 
 
@@ -1971,6 +1987,15 @@ def save_sample(form, user, identifier=None):
         day, hour = row[6:8]
     else:
         day, hour = local_timestamp().split()
+    # Accept references only for an unchanged photo of this exact record and field.
+    # An empty value is still an explicit removal; a data URI is a new upload.
+    for key in PHOTO_LIMITS:
+        requested = form.get(key, [""])[0]
+        if requested.startswith("/concreto/editar-foto/"):
+            stored = prior_photo if key == "foto" else prior.get(key, "")
+            if identifier is None or not stored or not compare_digest(requested.encode(), edit_evidence_path(identifier, key, stored).encode()):
+                raise ValueError("La fotografía guardada cambió o no corresponde al registro. Vuelve a abrirlo.")
+            form[key] = [stored]
     form["fecha"], form["hora"] = [day], [hour]
     type_key = field("tipo_concreto", 24, False)
     if type_key and type_key not in CONCRETE_TYPES:
@@ -2317,11 +2342,14 @@ def marked_photo(source, mark="", label="", state="pending"):
 </svg><b class="{side}" data-result="{state}" style="left:{(x1+x2)/2}%;top:{(y1+y2)/2}%" {'' if mark else 'hidden'}>{escape(label)}</b></span>"""
 
 
-def photo_control(key, title, value=""):
-    if not value.startswith(PHOTO_PREFIX) or len(value) > 1_200_000 or not fullmatch(r"[A-Za-z0-9+/=]+", value[len(PHOTO_PREFIX):]):
+def photo_control(key, title, value="", identifier=None):
+    ref = fullmatch(EDIT_PHOTO_ROUTE, value)
+    is_reference = bool(ref and identifier is not None and int(ref[1]) == identifier and ref[2] == key)
+    if not is_reference and not valid_photo_data(value):
         value = ""
     encoded = escape(value, quote=True)
-    image_attrs = f'src="{encoded}"' if encoded else "hidden"
+    # JS sets newly uploaded/retained data URIs from the hidden field once.
+    image_attrs = f'src="{encoded}"' if is_reference else "" if value else "hidden"
     safe_title = escape(title)
     return f"""
 <fieldset class="photo-card wide" data-photo data-photo-limit="{(120 if key in ("foto","foto_extension") else 80)*1024}" data-photo-side="{1440 if key in ("foto","foto_extension") else 1120}">
@@ -2332,7 +2360,7 @@ def photo_control(key, title, value=""):
 <strong>Seleccionar o tomar fotografía</strong>
 <small>Toca el recuadro para elegir una foto o usa el botón de cámara.</small>
 </span>
-<img class="evidence" decoding="async" alt="Vista previa de la evidencia" {image_attrs}>
+<img class="evidence" loading="lazy" decoding="async" alt="Vista previa de la evidencia" {image_attrs}>
 <input id="foto-galeria-{key}" type="file" accept="image/*" aria-labelledby="foto-titulo-{key} foto-seleccionar-{key}">
 </label>
 <div class="photo-actions">
@@ -2853,8 +2881,9 @@ PHOTO_SCRIPT = """
     const info=card.querySelector('[data-download-info]');
     let photoDate='', automatic=false;
     download.hidden=info.hidden=!encoded.value;
+    if(encoded.value && !preview.getAttribute('src'))preview.src=encoded.value;
     function saveLocal(){
-      if(!encoded.value.startsWith('data:image/jpeg;base64,'))return;
+      if(!encoded.value.startsWith('data:image/jpeg;base64,') && !encoded.value.startsWith('/concreto/editar-foto/'))return;
       const link=document.createElement('a');
       const kind=card.querySelector('legend').textContent.trim().normalize('NFD')
         .replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9]+/g,'-');
@@ -3383,7 +3412,7 @@ def site_report(key,group,user):
 
 def site_evolution(filters):
     with connect(SAMPLES_DB) as db:
-        rows=[json.loads(x[0]) for x in db.execute("SELECT metadata FROM samples WHERE deleted_at IS NULL")]
+        rows=[json.loads(x[0]) for x in db.execute("SELECT json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura') FROM samples WHERE deleted_at IS NULL")]
     def val(k): return filters.get("ev_"+k,[""])[0]
     def target(m):
         try: return Decimal(m.get("fc_mpa") or 0)
@@ -4070,7 +4099,10 @@ def album_name(day,kind):
     return f"Fundida {date.fromisoformat(day):%d-%m-%Y} - {label}"
 
 
-def album_rows(db,day="",kind=""):
+ALBUM_PAGE_SIZE = 20
+
+
+def album_rows(db,day="",kind="",limit=None,offset=0):
     filters=["deleted_at IS NULL"]
     args=[]
     if day:
@@ -4081,6 +4113,9 @@ def album_rows(db,day="",kind=""):
         args.append(kind)
     query=f"""SELECT id,sample_date,sample_time,remision,elemento,photo,metadata,{ALBUM_TYPE}
               FROM samples WHERE {' AND '.join(filters)} ORDER BY sample_date DESC,sample_time,id"""
+    if limit is not None:
+        query += " LIMIT ? OFFSET ?"
+        args.extend((limit,offset))
     for i,d,hour,rem,element,photo,raw,t in db.execute(query,args):
         meta=json.loads(raw)
         pictures=[(key,label,source) for key,label,source in sample_photos(photo,meta) if source]
@@ -4103,11 +4138,12 @@ def album_export(output,day="",kind=""):
                     archive.writestr(f"{base}{n:02d} - {label}.jpg",image[0])
 
 
-def album_page(day="",kind=""):
+def album_page(day="",kind="",page_number=1):
     params=urlencode(dict(fecha=day,tipo=kind))
     heading=album_name(day,kind) if kind else (f"Fundidas del {date.fromisoformat(day):%d-%m-%Y}" if day else ALBUM_ROOT)
     back=ALBUM_PATH if day else "/concreto"
     result=[]
+    pagination=""
     with connect(SAMPLES_DB) as db:
         if not kind:
             counts=db.execute(f"""SELECT sample_date,{ALBUM_TYPE},COUNT(*) FROM samples
@@ -4120,7 +4156,19 @@ def album_page(day="",kind=""):
                 <path fill="#ffac43" d="M1 12H47L44 36H4Z"/></svg>
                 <span><b>{escape(album_name(d,t))}</b><br>{n} {'prueba' if n==1 else 'pruebas'} · Abrir carpeta</span></a>""")
         else:
-            for i,d,hour,rem,element,t,pictures in album_rows(db,day,kind):
+            offset=(page_number-1)*ALBUM_PAGE_SIZE
+            records=list(album_rows(db,day,kind,ALBUM_PAGE_SIZE+1,offset))
+            more=len(records)>ALBUM_PAGE_SIZE
+            records=records[:ALBUM_PAGE_SIZE]
+            def page_link(n,label):
+                href=ALBUM_PATH+"?"+urlencode(dict(fecha=day,tipo=kind,pagina=n))
+                return f'<a class="back" href="{escape(href,quote=True)}">{label}</a>'
+            previous=page_link(page_number-1,"← Anterior") if page_number>1 else ""
+            following=page_link(page_number+1,"Siguiente →") if more else ""
+            if previous or following:
+                shown=f" · Pruebas {offset+1}–{offset+len(records)}" if records else ""
+                pagination=f'<nav class="report-actions" aria-label="Páginas de fotografías">{previous}<span>Página {page_number}{shown}</span>{following}</nav>'
+            for i,d,hour,rem,element,t,pictures in records:
                 tiles=[]
                 for key,label,source in pictures:
                     path=evidence_path(i,key,source)
@@ -4143,7 +4191,7 @@ def album_page(day="",kind=""):
     <section class="module"><h2>{escape(heading)}</h2>
     <form action="{ALBUM_PATH}" class="report-actions"><label>Fecha de fundida<input name="fecha" type="date" value="{day}"></label>
     <button>Buscar</button>{download}</form>
-    {''.join(result) or '<p>No hay pruebas registradas para esta consulta.</p>'}</section><script>
+    {pagination}{''.join(result) or '<p>No hay pruebas registradas para esta consulta.</p>'}{pagination}</section><script>
     for(const card of document.querySelectorAll('.album-test')){{
       const load=()=>{{if(card.open)for(const img of card.querySelectorAll('img[data-src]')){{img.src=img.dataset.src;img.removeAttribute('data-src');}}}};
       card.addEventListener('toggle',load);load();
@@ -5270,7 +5318,7 @@ def claim_curve(m,rem,scope):
         samples=[m]
         if scope=="group":
             with connect(SAMPLES_DB) as db:
-                samples=[json.loads(raw) for raw, in db.execute("""SELECT metadata FROM samples WHERE deleted_at IS NULL
+                samples=[json.loads(raw) for raw, in db.execute("""SELECT json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura') FROM samples WHERE deleted_at IS NULL
                     AND json_extract(metadata,'$.mezcla')=? ORDER BY sample_date,id""",(design,))]
         for sample in samples:
             values={}
@@ -5798,17 +5846,12 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 
     def common_select(key, label, labels, blank="Seleccionar"):
         selected = values.get(key, [""])[0]
-        if key == "eje_numerico" and identifier is not None and selected == "Eje 99-100":
-            labels = (*labels, selected)
+        if key in ("eje_alfabetico","eje_numerico"):
+            # Generate the large dropdowns only when the user actually opens them.
+            initial=((selected,selected),) if selected else ()
+            control=select_options(key,initial,selected,blank).replace("<select ",f'<select data-lazy-options="{key}" ',1)
+            return f'<label>{label}{control}</label>'
         return f'<label>{label}{select_options(key, ((v, v) for v in labels), selected, blank)}</label>'
-
-    column_groups = []
-    for number, codes in COLUMN_CODES.items():
-        options = "".join(
-            f'<option value="{code}">{code}</option>'
-            for code in codes
-        )
-        column_groups.append(f'<optgroup label="Eje {number}">{options}</optgroup>')
 
     names = mix_names()
     old_mix = values.get("mezcla", [""])[0]
@@ -5825,7 +5868,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
             control=f'<textarea name="{key}" maxlength="2000" rows="3" placeholder="Nombre, resultado y unidad">{attr(key)}</textarea>'
         else:
             control=f'<input name="{key}" inputmode="decimal" maxlength="12" value="{attr(key)}">'
-        picture=photo_control(photo_key,"Foto de "+title.lower(),values.get(photo_key,[""])[0]) if photo_key else ""
+        picture=photo_control(photo_key,"Foto de "+title.lower(),values.get(photo_key,[""])[0],identifier) if photo_key else ""
         test_panels.append(f'<div class="wide" data-test-panel="{key}"><label>{label}{control}</label>{picture}</div>')
     type_key = values.get("tipo_concreto", ["convencional" if identifier is None else ""])[0]
     method = CONCRETE_TYPES[type_key][1] if type_key in CONCRETE_TYPES else values.get("metodo_medicion", ["slump"])[0]
@@ -5903,7 +5946,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {common_select("eje_numerico", "Eje numérico", AXES_NUMBER)}
 <fieldset class="wide column-picker"><legend>Columnas</legend>
 <input type="hidden" name="columna" value="{', '.join(column_codes(values.get('columna',[''])[0]))}">
-<div><select id="column-code" aria-label="Seleccionar columna"><option value="">Seleccionar columna</option>{"".join(column_groups)}</select>
+<div><select id="column-code" data-lazy-options="columnas" aria-label="Seleccionar columna"><option value="">Seleccionar columna</option></select>
 <button type="button" id="add-column">+ Agregar columna</button></div>
 <div id="selected-columns" aria-live="polite"></div></fieldset>
 <label class="wide" id="otro-elemento">Nombre del elemento si elegiste Otro
@@ -5941,10 +5984,10 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
 <label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
 </details></div>
-{photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0])}
+{photo_control("foto", "Foto de Expansión" if method == "expansion" else "Foto de Asentamiento", values.get("foto", [""])[0], identifier)}
 {diameter_editor(1,values)}
 <div class="wide" id="foto-segunda" hidden>
-{photo_control("foto_extension", "Foto de extensión · Diámetro 2", values.get("foto_extension", [""])[0])}
+{photo_control("foto_extension", "Foto de extensión · Diámetro 2", values.get("foto_extension", [""])[0], identifier)}
 </div>
 {diameter_editor(2,values)}
 <div class="wide" id="mark-editor" hidden>
@@ -6000,6 +6043,38 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     }}
     choice.addEventListener('change', update);
     update();
+  }}
+  // Populate only the dropdown the operator uses. Saved values stay selected.
+  for(const select of document.querySelectorAll('[data-lazy-options]')) {{
+    function populate() {{
+      if(select.dataset.loaded)return;
+      select.dataset.loaded='1';
+      const selected=select.value;
+      const letters='ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+      const nums=Array.from({{length:99}},(_,i)=>String(i+1));
+      const fragment=document.createDocumentFragment();
+      fragment.append(new Option(select.options[0].textContent,''));
+      if(select.dataset.lazyOptions==='columnas') {{
+        for(const n of nums) {{
+          const group=document.createElement('optgroup');group.label='Eje '+n;
+          for(const l of letters)group.append(new Option(n+l,n+l));
+          fragment.append(group);
+        }}
+      }} else {{
+        const numeric=select.dataset.lazyOptions==='eje_numerico';
+        const list=numeric?nums:letters;
+        const add=v=>fragment.append(new Option('Eje '+v,'Eje '+v));
+        for(const a of list)add(a);
+        for(let i=0;i<list.length;i++)for(let j=i+1;j<list.length;j++)add(list[i]+'-'+list[j]);
+        if(numeric)add('99-99');
+      }}
+      select.replaceChildren(fragment);
+      if(selected && !Array.from(select.options).some(option=>option.value===selected))select.add(new Option(selected,selected));
+      select.value=selected;
+    }}
+    select.addEventListener('pointerdown',populate,{{once:true}});
+    select.addEventListener('focus',populate,{{once:true}});
+    select.addEventListener('keydown',populate,{{once:true}});
   }}
   const identification = document.getElementById('identificacion-elemento');
   const concreteForm = identification.closest('form');
@@ -9065,7 +9140,7 @@ def work_executive_report(start, end, concepts, note, issued_by=""):
     if issued_by == ADMIN_USERNAME:
         with connect(SAMPLES_DB) as db:
             concrete = db.execute("""
-                SELECT id,sample_date,sample_time,remision,elemento,slump,observaciones,metadata
+                SELECT id,sample_date,sample_time,remision,elemento,slump,observaciones,json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura')
                 FROM samples WHERE sample_date BETWEEN ? AND ? AND deleted_at IS NULL
                 ORDER BY sample_date,sample_time,id
             """, (start,end)).fetchall()
@@ -9304,7 +9379,7 @@ class AppHandler(BaseHTTPRequestHandler):
         body = page(title, content, navigation, account, login, concrete=concrete).encode("utf-8")
         use_gzip = self.accepts_gzip()
         if use_gzip:
-            body = gzip_compress(body, compresslevel=6, mtime=0)
+            body = gzip_compress(body, compresslevel=4, mtime=0)
         self.send_response(status)
         self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
@@ -9700,9 +9775,10 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         token = self.session_token()
         username = self.server.accounts.current_user(token)
-        photo_match = fullmatch(PHOTO_ROUTE, path)
+        edit_photo_match = fullmatch(EDIT_PHOTO_ROUTE, path)
+        photo_match = fullmatch(PHOTO_ROUTE, path) or edit_photo_match
         if not username:
-            if photo_match:
+            if photo_match and not edit_photo_match:
                 self.login_page(include_body, photo_path=path)
             elif path == "/ingresar":
                 self.login_page(include_body)
@@ -9741,7 +9817,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             if path==ALBUM_PATH:
-                self.send_page(200,ALBUM_ROOT,album_page(day,kind),include_body)
+                page_raw=query.get("pagina",["1"])[0]
+                if not fullmatch(r"[1-9][0-9]{0,5}",page_raw):
+                    self.send_error(400,"Página inválida")
+                    return
+                self.send_page(200,ALBUM_ROOT,album_page(day,kind,int(page_raw)),include_body)
                 return
             from tempfile import TemporaryFile
             from shutil import copyfileobj
@@ -9758,7 +9838,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     copyfileobj(output,self.wfile)
             return
         if photo_match:
-            if "/concreto" not in allowed or not can_build_concrete_report(username):
+            # The edit preview has exactly the same role access as /concreto/editar/<id>.
+            # The original photo/report links retain their manager-only authorization.
+            if "/concreto" not in allowed or (not edit_photo_match and not can_build_concrete_report(username)):
                 self.send_error(403)
                 return
             data = evidence_bytes(*photo_match.groups())
