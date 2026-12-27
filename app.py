@@ -1051,11 +1051,15 @@ def evidence_path(identifier, key, source):
 
 def evidence_bytes(identifier, key, digest):
     with connect(SAMPLES_DB) as db:
-        row = db.execute("SELECT photo, metadata FROM samples WHERE id=? AND deleted_at IS NULL",
-                         (identifier,)).fetchone()
+        if key == "foto":
+            row = db.execute("SELECT photo FROM samples WHERE id=? AND deleted_at IS NULL",(identifier,)).fetchone()
+        elif key in PHOTO_LIMITS:
+            row = db.execute("SELECT json_extract(metadata,?) FROM samples WHERE id=? AND deleted_at IS NULL",("$."+key,identifier)).fetchone()
+        else:
+            return None
     if not row:
         return None
-    source = row[0] if key == "foto" else json.loads(row[1]).get(key)
+    source = row[0]
     if not source or not compare_digest(sha256(source.encode()).hexdigest()[:32], digest):
         return None
     image = pdf_jpeg(source)
@@ -2285,7 +2289,7 @@ def marked_photo(source, mark="", label="", state="pending"):
     x1, y1, x2, y2 = [int(n) / 100 for n in (mark or "0,0,0,0").split(",")]
     side = "left" if x1+x2 > 100 else ""
     return f"""
-<span class="measure-photo"><img alt="Foto de asentamiento" {f'src="{escape(source, quote=True)}"' if source else ''}>
+<span class="measure-photo"><img decoding="async" alt="Foto de asentamiento" {f'src="{escape(source, quote=True)}"' if source else ''}>
 <svg aria-hidden="true" style="display:{'block' if mark else 'none'}">
 <line x1="{x1}%" y1="{y1}%" x2="{x2}%" y2="{y2}%" stroke="white" stroke-width="5"/>
 <line x1="{x1}%" y1="{y1}%" x2="{x2}%" y2="{y2}%" stroke="#252525" stroke-width="2"/>
@@ -2301,7 +2305,7 @@ def photo_control(key, title, value=""):
     image_attrs = f'src="{encoded}"' if encoded else "hidden"
     safe_title = escape(title)
     return f"""
-<fieldset class="photo-card wide" data-photo data-photo-limit="{PHOTO_LIMITS[key]*4//5}">
+<fieldset class="photo-card wide" data-photo data-photo-limit="{(120 if key in ("foto","foto_extension") else 80)*1024}" data-photo-side="{1440 if key in ("foto","foto_extension") else 1120}">
 <legend id="foto-titulo-{key}">{safe_title}</legend>
 <label class="photo-zone">
 <span class="photo-placeholder" data-photo-placeholder {'hidden' if value else ''}>
@@ -2309,7 +2313,7 @@ def photo_control(key, title, value=""):
 <strong>Seleccionar o tomar fotografía</strong>
 <small>Toca el recuadro para elegir una foto o usa el botón de cámara.</small>
 </span>
-<img class="evidence" alt="Vista previa de la evidencia" {image_attrs}>
+<img class="evidence" decoding="async" alt="Vista previa de la evidencia" {image_attrs}>
 <input id="foto-galeria-{key}" type="file" accept="image/*" aria-labelledby="foto-titulo-{key} foto-seleccionar-{key}">
 </label>
 <div class="photo-actions">
@@ -2544,54 +2548,66 @@ MARK_SCRIPT = """
 
 
 COMPACT_SCRIPT = """
-  async function compactEvidence(file, limit, stamp=null) {
-    let source;
-    let objectUrl;
+  // Decode each original once; keep a clean, bounded-size canvas for future stamps.
+  async function prepareEvidence(file, maxSide=1800) {
+    let source, objectUrl;
     try {
       if (typeof createImageBitmap === 'function') {
-        try { source = await createImageBitmap(file); } catch { /* Use the browser image decoder below. */ }
+        try { source = await createImageBitmap(file); } catch {}
       }
       if (!source) {
         objectUrl = URL.createObjectURL(file);
         source = new Image();
         source.src = objectUrl;
-        await source.decode();
+        if (source.decode) await source.decode();
+        else await new Promise((resolve,reject)=>{source.onload=resolve;source.onerror=reject;});
       }
-      const width = source.naturalWidth || source.width;
-      const height = source.naturalHeight || source.height;
-      if (!width || !height) throw new Error('Imagen sin dimensiones');
-      const canvas = document.createElement('canvas');
-      const context = canvas.getContext('2d', {alpha: false});
-      let side = Math.min(1800, Math.max(width, height));
-      for (const quality of [.84, .79, .74, .70, .66, .62, .58]) {
-        const scale = Math.min(1, side / Math.max(width, height));
-        canvas.width = Math.max(1, Math.round(width * scale));
-        const imageHeight = Math.max(1, Math.round(height * scale));
-        canvas.height = imageHeight;
-        context.fillStyle = '#fff';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.imageSmoothingQuality = 'high';
-        context.drawImage(source, 0, 0, canvas.width, imageHeight);
-        if (stamp) drawEvidenceStamp(context,canvas.width,imageHeight,stamp,await stampLogo());
-        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
-        if (!blob || blob.type !== 'image/jpeg') throw new Error('No se pudo convertir la foto');
-        if (blob.size > limit) {
-          side = Math.max(480, Math.floor(side * Math.min(.96, Math.max(.75, Math.sqrt(limit / blob.size) * 1.14))));
-          continue;
-        }
-        const data = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-        return { data, bytes: blob.size };
-      }
-      throw new Error('No se pudo alcanzar el límite JPEG');
+      const width=source.naturalWidth||source.width, height=source.naturalHeight||source.height;
+      if (!width||!height) throw Error('Imagen sin dimensiones');
+      const scale=Math.min(1,maxSide/Math.max(width,height));
+      const canvas=document.createElement('canvas');
+      canvas.width=Math.max(1,Math.round(width*scale));
+      canvas.height=Math.max(1,Math.round(height*scale));
+      const ctx=canvas.getContext('2d',{alpha:false});
+      ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.imageSmoothingQuality='high';ctx.drawImage(source,0,0,canvas.width,canvas.height);
+      return canvas;
     } finally {
       if (objectUrl) URL.revokeObjectURL(objectUrl);
-      if (source && typeof source.close === 'function') source.close();
+      if (source && typeof source.close==='function') source.close();
     }
+  }
+  async function compactEvidence(file, limit, stamp=null, prepared=null) {
+    const clean=prepared ? await prepared : await prepareEvidence(file,1800);
+    const width=clean.width,height=clean.height;
+    const logo=stamp ? await stampLogo() : null;
+    const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d',{alpha:false});
+    let side=Math.max(width,height), quality=stamp ? .78 : .84;
+    for(let attempt=0;attempt<7;attempt++){
+      const scale=Math.min(1,side/Math.max(width,height));
+      canvas.width=Math.max(1,Math.round(width*scale));
+      canvas.height=Math.max(1,Math.round(height*scale));
+      ctx.imageSmoothingQuality='high';
+      ctx.drawImage(clean,0,0,canvas.width,canvas.height);
+      if(stamp)drawEvidenceStamp(ctx,canvas.width,canvas.height,stamp,logo);
+      const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality));
+      if(!blob || blob.type!=='image/jpeg')throw Error('No se pudo convertir la foto');
+      if(blob.size<=limit){
+        const data=await new Promise((resolve,reject)=>{
+          const reader=new FileReader();
+          reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
+        });
+        canvas.width=canvas.height=1;
+        return {data,bytes:blob.size};
+      }
+      // Estimate the new resolution directly, rather than repeatedly encoding
+      // almost the same high-resolution image.
+      const ratio=Math.sqrt(limit/blob.size);
+      side=Math.max(Math.min(540,Math.max(width,height)),Math.floor(side*Math.max(.65,Math.min(.94,ratio*1.06))));
+      quality=Math.max(.48,quality-.06);
+    }
+    canvas.width=canvas.height=1;
+    throw Error('No se pudo alcanzar el límite JPEG');
   }
 """
 PHOTO_SCRIPT = """
@@ -2793,9 +2809,16 @@ PHOTO_SCRIPT = """
     })().finally(()=>{retryGeo.disabled=--locating>0});
 
   }
+  // One GPS lookup per group of nearby captures; it does not block compression.
+  let sharedLocation=null;
+  function photoLocation(){
+    if(sharedLocation)return sharedLocation;
+    sharedLocation=locate().finally(()=>{sharedLocation=null;});
+    return sharedLocation;
+  }
   const pendingLocations=new Set();
   retryGeo.addEventListener('click',async()=>{
-    const value=await locate();
+    const value=await photoLocation();
     if(value)for(const apply of pendingLocations)apply(value);
   });
   const submit = document.getElementById('guardar');
@@ -2824,7 +2847,7 @@ PHOTO_SCRIPT = """
       try{ link.click(); }finally{ link.remove(); }
     }
     download.addEventListener('click',saveLocal);
-    let version = 0, original=null, instant='', index=0, previous='', timer;
+    let version = 0, original=null, prepared=null, instant='', index=0, previous='', timer;
     const form=submit.form;
     let position='',geoTask=null,fromGallery=false;
     const correction=document.createElement('label');
@@ -2856,14 +2879,14 @@ PHOTO_SCRIPT = """
               [town,department].filter(Boolean).join(" - ")];
     }
     function refresh(){
-      if(!original || JSON.stringify(details())===previous)return;
+      if(!original || form.inert || JSON.stringify(details())===previous)return;
       clearTimeout(timer);
       download.disabled=true;
       pending.add(card);submit.disabled=true;
       timer=setTimeout(()=>render(original,false),300);
     }
     pendingLocations.add(value=>{
-      if(!original||geoTask||!value.some(Boolean)||(position?.[0]&&!value[0]))return;
+      if(!original||form.inert||geoTask||!value.some(Boolean)||(position?.[0]&&!value[0]))return;
       if(position?.[2]&&position?.[3]&&(!value[2]||!value[3])&&!value[0])return;
       if(!confirm('Nueva lectura '+value.pair+' ('+value.precision+'). ¿Estás en el mismo lugar? Aplicar la ubicación actual a '+card.querySelector('legend').textContent+' y descargar la foto corregida.'))return;
       position=value;
@@ -2875,7 +2898,7 @@ PHOTO_SCRIPT = """
       automatic=false;download.hidden=info.hidden=true;
       correction.hidden=true;manualStreet.value="";
       maps.hidden=true;maps.removeAttribute("href");
-      version++;clearTimeout(timer);original=null;previous='';
+      version++;clearTimeout(timer);original=null;prepared=null;geoTask=null;previous='';
       pending.delete(card);
       submit.disabled = pending.size > 0;
       encoded.value = '';
@@ -2893,9 +2916,24 @@ PHOTO_SCRIPT = """
       manualStreet.value="";correction.hidden=true;
       maps.hidden=true;maps.removeAttribute("href");
       original=file;
+      previous='';
       fromGallery=!input.hasAttribute('capture');
       position='';
-      geoTask=locate();
+      // Start decoding immediately, in parallel with the device's optional GPS fix.
+      prepared=prepareEvidence(file,Number(card.dataset.photoSide)||1440);
+      const locationTask=photoLocation();
+      geoTask=locationTask;
+      locationTask.then(value=>{
+        if(original!==file || geoTask!==locationTask)return;
+        geoTask=null;
+        if(form.inert)return;
+        if(!value){
+          if(previous && encoded.value)status.textContent=status.textContent.replace('GPS en segundo plano; ya puedes continuar','GPS no disponible; puedes continuar');
+          return;
+        }
+        position=value;
+        if(previous && JSON.stringify(details())!==previous)refresh();
+      }).catch(()=>{if(geoTask===locationTask)geoTask=null;});
       automatic=true;download.disabled=true;
       index=nextPhoto();
       const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
@@ -2911,16 +2949,14 @@ PHOTO_SCRIPT = """
       submit.disabled = true;
       status.textContent = 'Preparando fotografía…';
       try {
-        if(geoTask){
-          status.textContent='Obteniendo ubicación para la foto…';
-          const result=await geoTask;
-          if(attempt!==version)return;
-          position=result;
-          geoTask=null;
-        }
-        status.textContent='Preparando fotografía…';
+        // Give a fast GPS response a short opportunity to arrive while decoding;
+        // if it is slow, complete the photo first and refresh its stamp later.
+        const shortWait=fresh && geoTask ? Promise.race([geoTask,new Promise(resolve=>setTimeout(resolve,850))]) : Promise.resolve();
+        const [clean]=await Promise.all([prepared,shortWait]);
+        if(attempt!==version || form.inert)return;
+        status.textContent='Comprimiendo fotografía…';
         const lines=details();
-        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines);
+        const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines, clean);
         if (attempt !== version) return;
         encoded.value = data;
         previous=JSON.stringify(lines);
@@ -2935,16 +2971,16 @@ PHOTO_SCRIPT = """
           maps.href='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(position.pair.replace(' ',''));
           maps.textContent='Abrir en Google Maps · '+position.pair;
         }
-        const source=(position?.pair?'GPS '+position.precision+(position.approximate?' · Sin dirección exacta':''):'Sin coordenadas · Pulsa Actualizar ubicación')+
+        const source=(position?.pair?'GPS '+position.precision+(position.approximate?' · Sin dirección exacta':''):geoTask?'GPS en segundo plano; ya puedes continuar':'Sin coordenadas · Pulsa Actualizar ubicación')+
           (manualStreet.value.trim()?' · Dirección manual':'')+
           (lines[lines.length-1]?' · '+lines[lines.length-1]:'')+
-          (position?.[2]&&position?.[3]?"":" · Faltan datos de ubicación. Pulsa Actualizar ubicación.");
+          (position?.[2]&&position?.[3]||geoTask?"":" · Faltan datos de ubicación. Pulsa Actualizar ubicación.");
         status.textContent='Fotografía adjunta · '+(bytes/1024).toFixed(1)+' KB · '+source+
           (fresh?'':' · Descarga la foto actualizada para conservar los cambios en tu celular.');
       } catch {
         if (attempt === version) {
-          remove.click();
-          status.textContent='No se pudo preparar la foto. Intenta otra toma o selecciona otra imagen.';
+          original=null;prepared=null;geoTask=null;previous='';automatic=false;
+          status.textContent=encoded.value?'No se pudo preparar la nueva foto. Se conserva la fotografía anterior.':'No se pudo preparar la foto. Intenta otra toma o selecciona otra imagen.';
         }
       } finally {
         if (attempt === version) {
@@ -3815,7 +3851,7 @@ def asc_samples_workbook(day):
     from io import BytesIO
     from zipfile import ZIP_DEFLATED, ZipFile
     with connect(SAMPLES_DB) as db:
-        records=db.execute("SELECT metadata,elemento,remision,sample_time,slump,username FROM samples WHERE sample_date=? AND deleted_at IS NULL ORDER BY sample_time,id",(day,)).fetchall()
+        records=db.execute("SELECT json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura'),elemento,remision,sample_time,slump,username FROM samples WHERE sample_date=? AND deleted_at IS NULL ORDER BY sample_time,id",(day,)).fetchall()
     rows=[]
     for raw,element,rem,hour,reading,username in records:
         m=json.loads(raw)
@@ -3874,13 +3910,13 @@ def asc19_workbook(day="", identifier=None):
 
     with connect(SAMPLES_DB) as db:
         if identifier is not None:
-            records = db.execute("""SELECT sample_date,sample_time,remision,slump,username,metadata
+            records = db.execute("""SELECT sample_date,sample_time,remision,slump,username,json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura')
                 FROM samples WHERE id=? AND deleted_at IS NULL""", (identifier,)).fetchall()
             if not records:
                 return None
             day = records[0][0]
         else:
-            records = db.execute("""SELECT sample_date,sample_time,remision,slump,username,metadata
+            records = db.execute("""SELECT sample_date,sample_time,remision,slump,username,json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura')
                 FROM samples WHERE sample_date=? AND deleted_at IS NULL ORDER BY sample_time,id""", (day,)).fetchall()
     pages, page_rows, adjustments = [], [], 0
     for _, hour, rem, reading, user, raw in records:
@@ -4065,7 +4101,7 @@ def album_page(day="",kind=""):
                 tiles=[]
                 for key,label,source in pictures:
                     path=evidence_path(i,key,source)
-                    tiles.append(f'<a href="{path}" target="_blank" rel="noopener"><img loading="lazy" src="{path}" alt="{escape(label)}">{escape(label)}</a>')
+                    tiles.append(f'<a href="{path}" target="_blank" rel="noopener"><img loading="lazy" decoding="async" data-src="{path}" alt="{escape(label)}">{escape(label)}</a>')
                 result.append(f"""<details class="album-test" {'open' if not result else ''}>
                 <summary>{escape(rem or f'Prueba {i}')} · {escape(hour)} · {len(tiles)} fotos
                 <br><small>{escape(element)}</small></summary>
@@ -4084,7 +4120,11 @@ def album_page(day="",kind=""):
     <section class="module"><h2>{escape(heading)}</h2>
     <form action="{ALBUM_PATH}" class="report-actions"><label>Fecha de fundida<input name="fecha" type="date" value="{day}"></label>
     <button>Buscar</button>{download}</form>
-    {''.join(result) or '<p>No hay pruebas registradas para esta consulta.</p>'}</section>"""
+    {''.join(result) or '<p>No hay pruebas registradas para esta consulta.</p>'}</section><script>
+    for(const card of document.querySelectorAll('.album-test')){{
+      const load=()=>{{if(card.open)for(const img of card.querySelectorAll('img[data-src]')){{img.src=img.dataset.src;img.removeAttribute('data-src');}}}};
+      card.addEventListener('toggle',load);load();
+    }}</script>"""
 
 
 CONCRETE_ART = {
@@ -4672,7 +4712,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
 </form></div>"""
     with connect(SAMPLES_DB) as db:
         recent = db.execute("""
-            SELECT id, sample_time, remision, elemento, slump, metadata, revision
+            SELECT id, sample_time, remision, elemento, slump, json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura'), revision
             FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time DESC, id DESC
         """, (day,)).fetchall()
     rows = []
@@ -5871,9 +5911,9 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {('<label class="wide"><input type="checkbox" name="asc19_review" value="si"> Confirmo que he revisado este registro (ASC-FO-19)</label>') if can_build_concrete_report(username) else ""}
 
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
-<p id="geo-status" role="status">La foto mostrará la dirección disponible. Las coordenadas y el margen se consultan en pantalla. Se buscará una precisión de 5 m o mejor durante un máximo de 25 segundos.</p>
+<p id="geo-status" role="status">La fotografía se prepara sin esperar al GPS. Si llega una ubicación precisa, se actualiza el sello mientras el formulario sigue abierto. Si guardas antes, se conserva la información de ubicación disponible.</p>
 <button type="button" id="geo-retry">Actualizar ubicación</button>
-<p>Google Maps abre el punto al tocar el enlace. Para cada foto se consulta la dirección aproximada en Photon con el GPS del dispositivo. La dirección automática requiere precisión GPS de 5 m o mejor y una vía a 5 m o menos. Si supera 5 m, se busca solo la ciudad y el departamento aproximados. Si faltan, pulsa Actualizar ubicación. La numeración depende del mapa. En galería se usa el lugar de carga. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
+<p>Google Maps abre el punto al tocar el enlace. Las tomas simultáneas comparten la consulta GPS en curso, sin reutilizar una dirección de una consulta anterior. Puedes actualizar la ubicación si te desplazas. Se consulta la dirección disponible en Photon con el GPS del dispositivo. La dirección automática requiere precisión GPS de 5 m o mejor y una vía a 5 m o menos. Si supera 5 m, se busca solo la ciudad y el departamento aproximados. Si faltan, pulsa Actualizar ubicación. La numeración depende del mapa. En galería se usa el lugar de carga. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a></p>
 <details><summary>Revisar barrio y comuna</summary>
 <label>Barrio<input id="photo-district" maxlength="65" placeholder="Ej. Ciudadela Simón Bolívar"></label>
 <label>Número de comuna<input id="photo-comuna" inputmode="numeric" pattern="[0-9]+" maxlength="3" placeholder="Ej. 8"></label>
@@ -6373,17 +6413,17 @@ def sample_report(sample_id, issued_by=""):
     fields.extend(("Alerta de resistencia", message) for message in sample_alerts(metadata))
     fields.extend(additional_test_results(metadata))
     def figure(key, label, source):
+        href = evidence_path(sample_id, key, source)
         i = {"foto":1,"foto_extension":2}.get(key)
         if i and diameter_label(metadata,i):
             label += " · " + diameter_label(metadata,i)
         if i and metadata.get(f"linea{i}"):
-            image = marked_photo(source,metadata[f"linea{i}"],diameter_label(metadata,i),result_state(concrete_comparison(reading,metadata)))
+            image = marked_photo(href,metadata[f"linea{i}"],diameter_label(metadata,i),result_state(concrete_comparison(reading,metadata)))
         elif label == "Foto de asentamiento" and metadata.get("marca_foto"):
-            image = marked_photo(source, metadata["marca_foto"], measured_label(reading, metadata),
+            image = marked_photo(href, metadata["marca_foto"], measured_label(reading, metadata),
                                  result_state(concrete_comparison(reading, metadata)))
         else:
-            image = f'<img src="{escape(source, quote=True)}" alt="{escape(label)}">'
-        href = evidence_path(sample_id, key, source)
+            image = f'<img src="{escape(href, quote=True)}" decoding="async" alt="{escape(label)}">'
         return (f'<figure><a href="{href}" target="_blank" rel="noopener" title="Ampliar foto">{image}</a>'
                 f'<figcaption>{escape(label)}</figcaption></figure>')
 
@@ -9688,10 +9728,20 @@ class AppHandler(BaseHTTPRequestHandler):
             if not data:
                 self.send_error(404, "Foto no disponible o reemplazada")
                 return
+            etag = '"' + photo_match.group(3) + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag",etag)
+                self.send_header("Cache-Control","private, no-cache, must-revalidate")
+                self.send_header("Vary","Cookie")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Disposition", "inline")
-            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("ETag",etag)
+            self.send_header("Vary","Cookie")
+            self.send_header("Cache-Control", "private, no-cache, must-revalidate")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
