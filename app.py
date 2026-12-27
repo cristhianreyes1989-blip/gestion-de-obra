@@ -1047,6 +1047,8 @@ def page(title, content, navigation="", account="", login=False, concrete=False)
 {DATE_UI}
 <title>{title} | Gestión de Obra</title>
 <link rel="icon" type="image/webp" href="{CTR_URL}">
+<meta name="apple-mobile-web-app-title" content="Gestión de Obra">
+<link rel="apple-touch-icon" sizes="64x64" href="/favicon.png?v=2">
 <link rel="stylesheet" href="{STYLE_URL}">
 <link id="loc-print" rel="stylesheet" media="print" href="{LOC_STYLE_URL if not REPORT_CTR.get() else CTR_PRINT_URL}">
 </head>
