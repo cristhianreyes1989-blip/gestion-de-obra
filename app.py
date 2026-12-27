@@ -1778,6 +1778,12 @@ def init_samples():
                 last_number INTEGER NOT NULL
             )
         """)
+        db.execute("""CREATE TABLE IF NOT EXISTS concrete_remission_series (
+            year TEXT NOT NULL,
+            series TEXT NOT NULL CHECK(series IN ('REM','RAS')),
+            last_number INTEGER NOT NULL,
+            PRIMARY KEY (year, series)
+        )""")
         db.execute("CREATE TABLE IF NOT EXISTS concrete_designs (name TEXT PRIMARY KEY COLLATE NOCASE, resistance TEXT NOT NULL DEFAULT '')")
         if "doses" not in {col[1] for col in db.execute("PRAGMA table_info(concrete_designs)")}:
             db.execute("ALTER TABLE concrete_designs ADD COLUMN doses TEXT NOT NULL DEFAULT '{}'")
@@ -1892,21 +1898,25 @@ def checked_evidence_photo(key, data, previous=""):
     return data
 
 
-def next_concrete_remission(db, year):
-    prefix = f"RE-{year}-"
+def next_concrete_remission(db, year, record_type):
+    """Independent annual series; called within the caller's write transaction."""
+    series = "REM" if record_type == "muestra" else "RAS"
+    prefix = f"{series}-{year}-"
     counter = db.execute(
-        "SELECT last_number FROM concrete_remission_sequences WHERE year = ?", (year,)
+        "SELECT last_number FROM concrete_remission_series WHERE year=? AND series=?", (year,series)
     ).fetchone()
     if counter is None:
-        # Include deleted records when seeding so their numbers are never reused.
-        existing = db.execute("SELECT remision FROM samples WHERE remision LIKE ?", (prefix + "%",))
+        # Include deleted records and previously issued sample identifiers.
+        existing = db.execute("""SELECT remision FROM samples WHERE remision LIKE ?
+            UNION ALL SELECT json_extract(metadata,'$.codigo_muestra') FROM samples
+            WHERE json_extract(metadata,'$.codigo_muestra') LIKE ?""", (prefix+"%",prefix+"%"))
         previous = max((int(value[len(prefix):]) for (value,) in existing
-                        if fullmatch(prefix + r"[0-9]{5,12}", value)), default=0)
+                        if value and fullmatch(prefix + r"[0-9]{5,12}", value)), default=0)
         number = previous + 1
-        db.execute("INSERT INTO concrete_remission_sequences VALUES (?, ?)", (year, number))
+        db.execute("INSERT INTO concrete_remission_series(year,series,last_number) VALUES (?,?,?)", (year,series,number))
     else:
         number = counter[0] + 1
-        db.execute("UPDATE concrete_remission_sequences SET last_number = ? WHERE year = ?", (number, year))
+        db.execute("UPDATE concrete_remission_series SET last_number=? WHERE year=? AND series=?", (number,year,series))
     return f"{prefix}{number:05d}"
 
 
@@ -2211,15 +2221,24 @@ def save_sample(form, user, identifier=None):
             if reading != estimate or field("lectura_verificada", 2, False) != "si":
                 raise ValueError("Confirma la lectura con la medida de campo o selecciona la medida manual.")
             metadata.update(marca_escala=reference, escala_mm=scale_mm, lectura_verificada="si")
-    def assign_sample_code(remission):
-        if metadata["tipo_registro"] == "muestra" and not metadata.get("codigo_muestra") and fullmatch(r"RE-[0-9]{4}-[0-9]{5,12}", remission):
+    def assign_sample_code(db, remission):
+        if metadata["tipo_registro"] != "muestra" or metadata.get("codigo_muestra"):
+            return
+        if fullmatch(r"REM-[0-9]{4}-[0-9]{5,12}", remission):
+            metadata["codigo_muestra"] = remission
+        elif fullmatch(r"RE-[0-9]{4}-[0-9]{5,12}", remission):
             metadata["codigo_muestra"] = "M-" + remission[3:]
+        elif fullmatch(r"RAS-[0-9]{4}-[0-9]{5,12}", remission):
+            # If a sample was added to an already issued slump record, preserve
+            # the original remission and assign a separate new sample code.
+            metadata["codigo_muestra"] = next_concrete_remission(db, day[:4], "muestra")
 
     if identifier is not None:
         with connect(SAMPLES_DB) as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT remision FROM samples WHERE id=?", (identifier,)).fetchone()
             if row:
-                assign_sample_code(row[0] or "")
+                assign_sample_code(db, row[0] or "")
             changed = db.execute("""
                 UPDATE samples SET sample_date=?, sample_time=?, elemento=?, slump=?,
                     observaciones=?, photo=?, metadata=?, revision=revision+1 WHERE id=? AND revision=? AND deleted_at IS NULL
@@ -2230,8 +2249,8 @@ def save_sample(form, user, identifier=None):
         return identifier
     with connect(SAMPLES_DB) as db:
         db.execute("BEGIN IMMEDIATE")
-        remision = next_concrete_remission(db, day[:4])
-        assign_sample_code(remision)
+        remision = next_concrete_remission(db, day[:4], metadata["tipo_registro"])
+        assign_sample_code(db, remision)
         result = db.execute("""
             INSERT INTO samples
             (sample_date, sample_time, remision, elemento, slump, observaciones, photo, username, metadata)
@@ -3264,7 +3283,7 @@ def save_site_results(form):
 def site_summary(row):
     i,day,hour,rem,element,reading,revision,m=row
     return [(k,"",v) for k,v in [
-        ("Muestra", " · ".join(filter(None,(m.get("codigo_muestra"),rem,day,hour)))),
+        ("Muestra", " · ".join(dict.fromkeys(filter(None,(m.get("codigo_muestra"),rem,day,hour))))),
         ("Cliente",m.get("cliente_muestra")),
         ("Obra",m.get("obra")),
         ("Volumen (m³)",m.get("volumen")),
@@ -3816,7 +3835,7 @@ def asc_samples_workbook(day):
             cells.append(f'<c r="{col}{r}" s="5"><f>{escape(formula)}</f>{cache}</c>')
         for c,k in zip("ABCDEF",("cliente_muestra","obra","mezcla","volumen","cementante_kg_m3","fc_mpa")):
             cell(c,m.get(k),c in "DEF")
-        for c,v in zip("GHIJK",(" · ".join(filter(None,(rem,m.get("codigo_muestra")))),display_co(m.get("hora_muestreo") or hour),element_identification(element,m),measured_label(reading,m),username)):
+        for c,v in zip("GHIJK",(" · ".join(dict.fromkeys(filter(None,(rem,m.get("codigo_muestra"))))),display_co(m.get("hora_muestreo") or hour),element_identification(element,m),measured_label(reading,m),username)):
             cell(c,v)
         for age,cols in zip(SAMPLE_AGES,("LMNO","PQRS","TUVW")):
             for c,k in zip(cols,sample_keys(age)):
@@ -5244,7 +5263,7 @@ def claim_report(form,user):
     points,curve=claim_curve(m,rem,get("scope"))
     target=Decimal(m["fc_mpa"]) if m.get("fc_mpa") else None
     trace=[("Cliente / obra",""," · ".join(filter(None,(m.get("cliente_muestra"),m.get("obra")))) or "Sin consignar"),
-           ("Remisión / muestra","",rem+" · "+(m.get("codigo_muestra") or "Sin código")),
+           ("Remisión / muestra",""," · ".join(dict.fromkeys((rem,m.get("codigo_muestra") or "Sin código")))),
            ("Fundida","",f"{date_} · {hour} · Registró {author}"),
            ("Nombre de la muestra","",element_identification(element,m)),
            ("Diseño de la muestra","",(m.get("mezcla") or "Sin asignar")+" · "+(f"{target} MPa" if target else m.get("resistencia") or "Sin resistencia registrada")),
@@ -5809,7 +5828,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
  setInterval(tick,1000);
 }})();
 </script>
-<label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'Se asigna al guardar, según el año de la fundida'}"></label>
+<label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'REM con muestra / RAS sin muestra; consecutivo anual al guardar'}"></label>
 {concrete_element_picker(values)}
 <fieldset class="wide column-picker" id="beam-picker" hidden><legend>Ejes de la viga</legend>
 <input type="hidden" name="ejes_viga" value="{attr('ejes_viga')}">
