@@ -1911,13 +1911,13 @@ def next_concrete_remission(db, year, record_type):
             UNION ALL SELECT json_extract(metadata,'$.codigo_muestra') FROM samples
             WHERE json_extract(metadata,'$.codigo_muestra') LIKE ?""", (prefix+"%",prefix+"%"))
         previous = max((int(value[len(prefix):]) for (value,) in existing
-                        if value and fullmatch(prefix + r"[0-9]{5,12}", value)), default=0)
+                        if value and fullmatch(prefix + r"[0-9]{4,12}", value)), default=0)
         number = previous + 1
         db.execute("INSERT INTO concrete_remission_series(year,series,last_number) VALUES (?,?,?)", (year,series,number))
     else:
         number = counter[0] + 1
         db.execute("UPDATE concrete_remission_series SET last_number=? WHERE year=? AND series=?", (number,year,series))
-    return f"{prefix}{number:05d}"
+    return f"{prefix}{number:04d}"
 
 
 def save_sample(form, user, identifier=None):
@@ -2224,11 +2224,11 @@ def save_sample(form, user, identifier=None):
     def assign_sample_code(db, remission):
         if metadata["tipo_registro"] != "muestra" or metadata.get("codigo_muestra"):
             return
-        if fullmatch(r"REM-[0-9]{4}-[0-9]{5,12}", remission):
+        if fullmatch(r"REM-[0-9]{4}-[0-9]{4,12}", remission):
             metadata["codigo_muestra"] = remission
         elif fullmatch(r"RE-[0-9]{4}-[0-9]{5,12}", remission):
             metadata["codigo_muestra"] = "M-" + remission[3:]
-        elif fullmatch(r"RAS-[0-9]{4}-[0-9]{5,12}", remission):
+        elif fullmatch(r"RAS-[0-9]{4}-[0-9]{4,12}", remission):
             # If a sample was added to an already issued slump record, preserve
             # the original remission and assign a separate new sample code.
             metadata["codigo_muestra"] = next_concrete_remission(db, day[:4], "muestra")
@@ -5828,7 +5828,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
  setInterval(tick,1000);
 }})();
 </script>
-<label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'REM con muestra / RAS sin muestra; consecutivo anual al guardar'}"></label>
+<label>Número de remisión interna<input readonly value="{attr('remisión', 'Sin remisión') if identifier is not None else 'REM con muestra / RAS sin muestra; consecutivo anual de cuatro dígitos al guardar'}"></label>
 {concrete_element_picker(values)}
 <fieldset class="wide column-picker" id="beam-picker" hidden><legend>Ejes de la viga</legend>
 <input type="hidden" name="ejes_viga" value="{attr('ejes_viga')}">
