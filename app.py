@@ -275,7 +275,7 @@ MODULE_ACCESS = {
     "sst": frozenset({"/sst"}),
     "administrativo": frozenset(MODULES) - {"/sst"},
     "concreto": frozenset({"/concreto"}),
-    "obra": frozenset({"/obra"}),
+    "obra": frozenset({"/obra", "/obra/acero"}),
     "equipos": frozenset({"/equipos", EQUIPMENT_HUB}),
 }
 
