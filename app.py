@@ -836,6 +836,9 @@ MODULE_ART = {
 
 
 def module_art(key):
+    # Submodules such as obra/acero reuse the parent module illustration.
+    if key not in MODULE_ART and "/" in key:
+        key = key.split("/", 1)[0]
     if key == EQUIPMENT_HUB[1:]:
         return equipment_icon("minicargador")
     if key == "equipos":
