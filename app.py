@@ -49,6 +49,7 @@ DOC_CODES = {
     "herramienta-electricistas": "LOC-FM-129",
     "herramienta-concreto": "LOC-FM-130",
     "sst": "LOC-FM-131",
+    "acero": "LOC-FM-132",
 }
 
 
@@ -253,6 +254,7 @@ EQUIPMENT_SECTIONS = ("/herramientas", "/equipos")
 MODULES = {
     "/concreto": ("Concreto", "◈"),
     "/obra": ("Actividades de Obra", "▥"),
+    "/obra/acero": ("Supervisión de Acero", "⚒"),
     EQUIPMENT_HUB: ("Herramienta y equipos", "⚙"),
     "/herramientas": ("Herramientas", "⚒"),
     "/equipos": ("Equipo", "⚙"),
@@ -266,6 +268,7 @@ MODULE_DESCRIPTIONS = {
     "/herramientas": "Preoperacionales de herramientas de mano por oficio.",
     "/equipos": "Consulta el estado de los equipos, completa checklists y revisa alertas.",
     "/obra": "Programa actividades, registra cortes y consolida informes de obra.",
+    "/obra/acero": "Inspecciona armaduras y registra su conformidad antes de la fundida.",
 }
 
 MODULE_ACCESS = {
@@ -8978,6 +8981,72 @@ def work_gantt(activities, cuts_by_activity, current):
     return f'<div class="work-gantt-wrap"><div class="work-gantt"><div class="gantt-row"><b>Actividad</b><div class="gantt-axis">{labels}</div></div>{"".join(rows)}</div></div>'
 
 
+
+STEEL_DB = DATA_DIR / "acero.sqlite3"
+STEEL_ELEMENTS = ("Cimentación / zapatas", "Vigas de cimentación", "Pedestales", "Columnas", "Pantallas", "Vigas", "Losas y placas", "Escaleras")
+STEEL_ITEMS = ("Diámetro y calidad según planos", "Cantidad y distribución de barras", "Separación entre barras y estribos", "Longitud y ubicación de traslapos", "Ganchos, dobleces y anclajes", "Recubrimiento y separadores", "Confinamiento, estribos y amarres", "Limpieza del acero", "Estabilidad de la armadura y distancias a formaleta")
+
+def steel_init():
+    with connect(STEEL_DB) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS inspections (id INTEGER PRIMARY KEY, day TEXT NOT NULL, username TEXT NOT NULL, element TEXT NOT NULL, axes TEXT NOT NULL, level TEXT NOT NULL, answers TEXT NOT NULL, notes TEXT NOT NULL, corrections TEXT NOT NULL, status TEXT NOT NULL)")
+
+def steel_page(token, username, saved=False, error="", form=None):
+    steel_init()
+    form = form or {}
+    def val(k, default=""):
+        return escape(form.get(k, [default])[0], quote=True)
+    options = '<option value="">Seleccionar</option>' + ''.join('<option%s>%s</option>' % (' selected' if val("elemento")==e else '',e) for e in STEEL_ELEMENTS)
+    checks = []
+    for i, item in enumerate(STEEL_ITEMS):
+        current = val("item"+str(i))
+        opts = ''.join('<option value="%s"%s>%s</option>' % (v,' selected' if current==v else '',label) for v,label in (("","Seleccionar"),("cumple","Cumple"),("no_cumple","No cumple"),("na","No aplica")))
+        checks.append('<label class="wide">%s<select name="item%d" required>%s</select></label>' % (item,i,opts))
+    with connect(STEEL_DB) as db:
+        rows = db.execute("SELECT id,day,element,axes,status,username FROM inspections ORDER BY id DESC LIMIT 30").fetchall()
+    history = ''.join('<tr><td>%05d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (r[0],escape(r[1]),escape(r[2]),escape(r[3]) or "—",escape(r[4]),escape(r[5])) for r in rows)
+    if not history:
+        history = '<tr><td colspan="6">Aún no hay inspecciones.</td></tr>'
+    return ('<a class="back" href="/obra">← Actividades de Obra</a>' +
+      ('<p role="status">Inspección guardada.</p>' if saved else '') +
+      ('<p class="error" role="alert">%s</p>' % escape(error) if error else '') +
+      '<section class="module"><h2>Supervisión de acero · '+DOC_CODES["acero"]+'</h2>'
+      '<p>Verifica la armadura contra planos y especificaciones aprobadas. Este registro no sustituye la liberación formal del responsable estructural.</p>'
+      '<form method="post" action="/obra/acero" class="sample-form">'
+      '<input type="hidden" name="sesion" value="'+escape(token,quote=True)+'">'
+      '<label>Fecha<input type="date" name="fecha" value="'+val("fecha",concrete_today())+'" required></label>'
+      '<label>Elemento<select name="elemento" required>'+options+'</select></label>'
+      '<label>Ejes<input name="ejes" maxlength="80" value="'+val("ejes")+'" placeholder="Ej. A1–A3 / 1–2"></label>'
+      '<label>Nivel / ubicación<input name="nivel" maxlength="80" value="'+val("nivel")+'"></label>'
+      '<fieldset class="wide sample-group"><legend>Lista de verificación</legend>'+''.join(checks)+'</fieldset>'
+      '<label class="wide">Observaciones<textarea name="observaciones" maxlength="2000">'+val("observaciones")+'</textarea></label>'
+      '<label class="wide">Correcciones realizadas o pendientes<textarea name="correcciones" maxlength="2000">'+val("correcciones")+'</textarea></label>'
+      '<div class="wide"><button type="submit">Guardar inspección</button></div></form></section>'
+      '<section class="module"><h2>Historial</h2><div class="table-wrap"><table><thead><tr><th>N.º</th><th>Fecha</th><th>Elemento</th><th>Ejes</th><th>Resultado</th><th>Responsable</th></tr></thead><tbody>'+history+'</tbody></table></div></section>')
+
+def save_steel(form, username):
+    def field(key, limit, required=False):
+        value=form.get(key,[""])[0].strip()
+        if len(value)>limit or (required and not value):
+            raise ValueError("Completa los campos obligatorios de la inspección.")
+        return value
+    day=field("fecha",10,True)
+    if not valid_fundida_day(day) or day>concrete_today():
+        raise ValueError("La fecha de inspección no es válida.")
+    element=field("elemento",80,True)
+    if element not in STEEL_ELEMENTS:
+        raise ValueError("Selecciona un elemento válido.")
+    axes,level=field("ejes",80),field("nivel",80)
+    answers=[]
+    for i,item in enumerate(STEEL_ITEMS):
+        state=field("item"+str(i),12,True)
+        if state not in ("cumple","no_cumple","na"):
+            raise ValueError("Selecciona un resultado para cada punto.")
+        answers.append({"item":item,"resultado":state})
+    notes,corrections=field("observaciones",2000),field("correcciones",2000)
+    status="NO CUMPLE" if any(x["resultado"]=="no_cumple" for x in answers) else ("PENDIENTE" if any(x["resultado"]=="na" for x in answers) else "CUMPLE")
+    with connect(STEEL_DB) as db:
+        db.execute("INSERT INTO inspections(day,username,element,axes,level,answers,notes,corrections,status) VALUES(?,?,?,?,?,?,?,?,?)",(day,username,element,axes,level,json.dumps(answers,ensure_ascii=False),notes,corrections,status))
+
 def work_dashboard(token, start, end, saved="", error="", editing=None, values=None, report_choices=(), report_note=""):
     activities, cuts, events = work_data()
     values = values or {}
@@ -9458,7 +9527,7 @@ class AppHandler(BaseHTTPRequestHandler):
         modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
         recording = path == "/concreto/asentamientos" or bool(modification)
         strength = path == "/concreto/resistencias"
-        work_action = fullmatch(r"/obra/(actividad|corte|novedad|acabados)", path)
+        work_action = fullmatch(r"/obra/(actividad|corte|novedad|acabados|acero)", path)
         equipment_action = fullmatch(r"/equipos/([a-z-]+)/(inspecciones|cerrar|editar|eliminar)", path)
         if path not in ("/ingresar", "/salir", "/usuarios", "/concreto/disenos", CLAIM_ROUTE, MOISTURE) and not recording and not equipment_action and not work_action and not strength:
             self.send_error(404)
@@ -9569,6 +9638,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.redirect(f"{FINISH_PATH}?id={identifier}")
                 return
             action = work_action[1]
+            if action == "acero":
+                username = accounts.current_user(previous_token)
+                if not username or not compare_digest(previous_token.encode(), form.get("sesion", [""])[0].encode()):
+                    self.send_error(403)
+                    return
+                try:
+                    save_steel(form, username)
+                except ValueError as error:
+                    self.send_page(400, "Supervisión de Acero", steel_page(previous_token, username, error=str(error), form=form))
+                    return
+                self.redirect("/obra/acero?guardado=1")
+                return
             try:
                 save_work(form, action)
             except ValueError as error:
@@ -9936,6 +10017,12 @@ class AppHandler(BaseHTTPRequestHandler):
                 content = '<a class="back" href="/equipos">Volver a Equipos</a>'
         elif path == FINISH_PATH:
             title, content = DOC_CODES["acabados"] + " · Inspección de acabados", finish_page(token,parse_qs(urlsplit(self.path).query))
+        elif path == "/obra/acero":
+            if "/obra" not in allowed:
+                self.send_error(403)
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            title, content = "Supervisión de Acero", steel_page(token, username, saved=query.get("guardado") == ["1"])
         elif path in ("/obra", "/obra/informe/pdf"):
             if "/obra" not in allowed:
                 self.send_error(403)
