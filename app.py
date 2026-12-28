@@ -3624,7 +3624,7 @@ def strength_page(token, design="", selected="", error="", values=None, saved=Fa
 <label>Código del testigo o serie<input name="testigo" value="{attr('testigo')}" required maxlength="80"></label>
 <label>Remisión<input name="remision" value="{attr('remision')}" maxlength="80"></label>
 {details_inputs}
-<label>Fecha de moldeo<input type="date" name="fecha" value="{attr('fecha', concrete_today())}" required></label>
+<p class="system-stamp">Fecha de moldeo: {display_co(attr('fecha', concrete_today()))} · Hora: {attr('hora', local_timestamp()[11:16])} · Asignadas por el sistema</p>
 <p class="wide">Cumplimiento = promedio de los tres cilindros de la edad ÷ resistencia de diseño × 100.</p>
 <div class="wide table-wrap"><table><thead><tr><th>Edad</th><th>Cilindro 1 (MPa)</th><th>Cilindro 2 (MPa)</th>
 <th>Cilindro 3 (MPa)</th><th>Promedio (MPa)</th><th>Cumplimiento</th></tr></thead><tbody>{''.join(inputs)}</tbody></table></div>
@@ -9016,7 +9016,7 @@ def steel_page(token, username, saved=False, error="", form=None):
       '<p>Verifica la armadura contra planos y especificaciones aprobadas. Este registro no sustituye la liberación formal del responsable estructural.</p>'
       '<form method="post" action="/obra/acero" class="sample-form">'
       '<input type="hidden" name="sesion" value="'+escape(token,quote=True)+'">'
-      '<label>Fecha<input type="date" name="fecha" value="'+val("fecha",concrete_today())+'" required></label>'
+      '<p class="system-stamp">Fecha de inspección: '+display_co(concrete_today())+' · Asignada automáticamente por el sistema</p>'
       '<label>Elemento<select name="elemento" required>'+options+'</select></label>'
       '<label>Ejes<input name="ejes" maxlength="80" value="'+val("ejes")+'" placeholder="Ej. A1–A3 / 1–2"></label>'
       '<label>Nivel / ubicación<input name="nivel" maxlength="80" value="'+val("nivel")+'"></label>'
@@ -9149,7 +9149,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <section class="module" id="actividad-form"><h2>{"Editar actividad" if activity else "Programar actividad"}</h2>
 <form action="/obra/actividad" method="post" class="sample-form">{csrf}
 <input type="hidden" name="id" value="{field('id')}">
-<label>Fecha de registro<input type="date" name="registro" value="{field('registro',current)}" required></label>
+<p class="system-stamp">Fecha de registro: {display_co(current)} · Asignada automáticamente por el sistema</p>
 <datalist id="catalogo">{catalog}</datalist>
 <label>Actividad<input list="catalogo" placeholder="Busca un ítem o escribe otro" name="actividad" maxlength="140" value="{field('actividad')}" required></label>
 <label>Capítulo{select_options("capitulo", ((v,v) for v in WORK_CATEGORIES), values.get("capitulo", [""])[0])}</label>
@@ -9184,7 +9184,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <form action="/obra/corte" method="post" class="sample-form">{csrf}
 <input type="hidden" name="solicitud" value="{token_urlsafe(20)}">
 <label>Actividad{select_options("actividad_id", controls)}</label>
-<label>Fecha del corte<input type="date" name="fecha" value="{current}" required></label>
+<p class="system-stamp">Fecha del corte: {display_co(current)} · Asignada automáticamente por el sistema</p>
 <label>Cantidad ejecutada<input name="cantidad_ejecutada" inputmode="decimal" maxlength="18" required></label>
 <label class="wide">Observaciones<textarea name="observaciones" maxlength="1500" rows="2"></textarea></label>
 <div class="wide"><button type="submit"{' disabled' if not activities else ''}>Guardar corte</button></div></form>
@@ -9192,7 +9192,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <section class="module" id="novedad-form"><h2>Registrar novedad</h2>
 <form action="/obra/novedad" method="post" class="sample-form">{csrf}
 <input type="hidden" name="solicitud" value="{token_urlsafe(20)}">
-<label>Fecha<input type="date" name="fecha" value="{current}" required></label>
+<p class="system-stamp">Fecha de la novedad: {display_co(current)} · Asignada automáticamente por el sistema</p>
 <label>Tipo{select_options("tipo_novedad", ((v,v) for v in WORK_EVENTS))}</label>
 <label>Actividad (opcional){select_options("actividad_id", controls, blank="Novedad general")}</label>
 <label class="wide">Descripción<textarea name="detalle" maxlength="2000" rows="3" required></textarea></label>
