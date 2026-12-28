@@ -3081,7 +3081,7 @@ STRENGTH_AGES = (3, 7, 28, 56)
 STRENGTH_DETAILS = (
     ("cliente", "Cliente", "text"), ("obra", "Obra", "text"),
     ("objetivo_mpa", "Resistencia de diseño (MPa)", "text"), ("elemento", "Elemento", "text"),
-    ("ejes", "Ejes", "text"), ("hora", "Hora de moldeo", "time"),
+    ("ejes", "Ejes", "text"),
 )
 
 
@@ -3124,16 +3124,16 @@ def save_strength_record(form, username):
     def value(key):
         return form.get(key, [""])[0].strip()
 
-    design, specimen, remision, day = (value(k) for k in ("diseno", "testigo", "remision", "fecha"))
-    if not specimen or len(specimen) > 80 or len(remision) > 80 or not valid_fundida_day(day):
-        raise ValueError("Revisa el código del testigo, la remisión y la fecha de moldeo.")
+    design, specimen, remision = (value(k) for k in ("diseno", "testigo", "remision"))
+    now = local_timestamp()
+    day = now[:10]
+    if not specimen or len(specimen) > 80 or len(remision) > 80:
+        raise ValueError("Revisa el código del testigo y la remisión.")
     if not design or len(design) > 100:
         raise ValueError("Selecciona el diseño de mezcla.")
     details = {key: value(key) for key, _, _ in STRENGTH_DETAILS}
     if any(len(v) > 120 for v in details.values()):
         raise ValueError("Los datos de la muestra admiten hasta 120 caracteres por campo.")
-    if details["hora"] and not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", details["hora"]):
-        raise ValueError("Ingresa una hora de moldeo válida.")
     details["objetivo_mpa"] = strength_mpa(details["objetivo_mpa"], "la resistencia de diseño")
     readings = {}
     for age in STRENGTH_AGES:
@@ -3148,9 +3148,11 @@ def save_strength_record(form, username):
         if identifier:
             if not fullmatch(r"[0-9]{1,18}", identifier) or not fullmatch(r"[0-9]{1,12}", revision):
                 raise ValueError("Registro o versión inválidos.")
-            old = db.execute("SELECT design, readings FROM concrete_strength WHERE id=?", (identifier,)).fetchone()
+            old = db.execute("SELECT design, readings, cast_day, sample_details FROM concrete_strength WHERE id=?", (identifier,)).fetchone()
             if old is None:
                 raise ValueError("El registro ya no está disponible.")
+            day = old[2]
+            old_details = json.loads(old[3] or "{}")
             old_readings = json.loads(old[1])
             for age, result in old_readings.items():
                 if isinstance(result, str) or age in ("1","14"):
@@ -3160,6 +3162,7 @@ def save_strength_record(form, username):
                 raise ValueError("Los cilindros a 56 días se registran cuando el promedio a 28 días no supera el objetivo.")
             if "56" in old_readings:
                 readings["56"] = old_readings["56"]
+        details["hora"] = old_details.get("hora", "") if identifier else now[11:16]
         registered = db.execute("SELECT 1 FROM concrete_designs WHERE name = ? COLLATE BINARY", (design,)).fetchone()
         if not registered and (not identifier or design != old[0]):
             raise ValueError("Selecciona un diseño registrado.")
@@ -4310,11 +4313,11 @@ def moisture_take(values,i):
 
 
 def save_moisture(form, user):
-    day = work_date(form,"fecha")
+    day = local_timestamp()[:10]
     data = {}
     hours = set()
+    current_hour = local_timestamp()[11:16]
     for i in moisture_slots(form):
-        hour = work_field(form,f"hora{i}",5,False)
         for material in AGGREGATES:
             wet,dry = (work_field(form,f"{prefix}{i}{material}",16,False) for prefix in ("wh","ws"))
             try:
@@ -4331,15 +4334,9 @@ def save_moisture(form, user):
                 data.update({f"{k}{i}{material}":v for k,v in extra.items() if v})
                 data[f"wh{i}{material}"]=wet
                 data[f"ws{i}{material}"]=dry
-                if not hour:
-                    raise ValueError(f"Selecciona la hora de la toma {i}.")
-        if hour:
-            if not fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",hour) or hour in hours:
-                raise ValueError("Selecciona horas válidas y diferentes para cada toma.")
-            if not any(f"wh{i}{m}" in data for m in AGGREGATES):
-                raise ValueError(f"Ingresa los pesos de la toma {i} o deja la hora en blanco.")
-            hours.add(hour)
-            data[f"hora{i}"]=hour
+        if any(f"wh{i}{m}" in data for m in AGGREGATES):
+            data[f"hora{i}"]=current_hour
+            hours.add(current_hour)
     for key in ("elaboro","reviso"):
         name=work_field(form,key,60,False)
         if name:
@@ -4499,7 +4496,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
                 wt=moisture_result(value("wh"+k),value("ws"+k))
             except ValueError:
                 wt=""
-            hour=field("hora"+str(i),"Hora "+str(i),5,'type="time"') if m=="Arena" else '<span class="hour-copy"></span>'
+            hour=(f'<span class="system-stamp">{escape(local_timestamp()[11:16])} · Hora automática</span>' if m=="Arena" else '<span class="hour-copy"></span>')
             mass='class="mass" inputmode="decimal"'
             rows.append(f"""<tr class="reading-row">
             <td class="date">{day_label}</td><td data-title="Hora">{hour}</td><td class="kind">{m}</td>
@@ -8857,7 +8854,7 @@ def save_work(form, action):
             start, end = work_date(form, "inicio"), work_date(form, "fin")
             if end < start:
                 raise ValueError("La fecha de fin debe ser igual o posterior a la de inicio.")
-            registered = work_date(form, "registro")
+            registered = local_timestamp()[:10]
             if work_field(form,"duracion",7) != str(work_days(start,end)):
                 raise ValueError("Revisa la duración. Se cuentan los días calendario de inicio y fin.")
             category = work_field(form, "capitulo", 40)
@@ -8886,7 +8883,7 @@ def save_work(form, action):
                 db.execute("""INSERT INTO activities(name,category,area,responsible,unit,plan_quantity,plan_start,plan_end,notes,registered)
                               VALUES(?,?,?,?,?,?,?,?,?,?)""", values)
             return
-        day = work_date(form, "fecha")
+        day = local_timestamp()[:10]
         request_id = work_field(form, "solicitud", 48)
         if not fullmatch(r"[A-Za-z0-9_-]{20,48}", request_id):
             raise ValueError("Actualiza el formulario antes de guardar.")
@@ -9032,9 +9029,7 @@ def save_steel(form, username):
         if len(value)>limit or (required and not value):
             raise ValueError("Completa los campos obligatorios de la inspección.")
         return value
-    day=field("fecha",10,True)
-    if not valid_fundida_day(day) or day>concrete_today():
-        raise ValueError("La fecha de inspección no es válida.")
+    day=local_timestamp()[:10]
     element=field("elemento",80,True)
     if element not in STEEL_ELEMENTS:
         raise ValueError("Selecciona un elemento válido.")
