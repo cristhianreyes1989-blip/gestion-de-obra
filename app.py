@@ -8971,49 +8971,89 @@ def work_gantt(activities, cuts_by_activity, current):
 STEEL_DB = DATA_DIR / "acero.sqlite3"
 STEEL_ELEMENTS = ("Cimentación / zapatas", "Vigas de cimentación", "Pedestales", "Columnas", "Pantallas", "Vigas", "Losas y placas", "Escaleras")
 STEEL_ITEMS = ("Diámetro y calidad según planos", "Cantidad y distribución de barras", "Separación entre barras y estribos", "Longitud y ubicación de traslapos", "Ganchos, dobleces y anclajes", "Recubrimiento y separadores", "Confinamiento, estribos y amarres", "Limpieza del acero", "Estabilidad de la armadura y distancias a formaleta")
+STEEL_TECH_FIELDS = (
+    ("plano_ref", "Plano / detalle estructural", "text"),
+    ("acero_calidad", "Calidad / grado del acero", "text"),
+    ("barra_diametro", "Diámetro de barras principales (mm)", "number"),
+    ("barra_cantidad_diseno", "N.º de barras según diseño", "number"),
+    ("barra_cantidad_instalada", "N.º de barras instaladas", "number"),
+    ("barra_longitud", "Longitud de barras (m)", "number"),
+    ("barra_separacion", "Separación entre barras (cm)", "number"),
+    ("fleje_diametro", "Diámetro de flejes / estribos (mm)", "number"),
+    ("fleje_cantidad_diseno", "N.º de flejes según diseño", "number"),
+    ("fleje_cantidad_instalada", "N.º de flejes instalados", "number"),
+    ("fleje_largo", "Dimensión larga del fleje (cm)", "number"),
+    ("fleje_ancho", "Dimensión corta del fleje (cm)", "number"),
+    ("fleje_separacion", "Separación de flejes (cm)", "number"),
+    ("refuerzo_adicional", "Refuerzos adicionales: diámetro, cantidad y ubicación", "text"),
+    ("traslapo_longitud", "Longitud de traslapo (cm)", "number"),
+    ("anclaje_longitud", "Longitud de anclaje / gancho (cm)", "number"),
+    ("recubrimiento", "Recubrimiento medido (cm)", "number"),
+    ("cantidad_diseno", "Cantidad total según diseño (kg o unidades)", "number"),
+    ("cantidad_instalada", "Cantidad total instalada (kg o unidades)", "number"),
+    ("traslado_origen", "Traslado de acero: origen", "text"),
+    ("traslado_destino", "Traslado de acero: destino", "text"),
+    ("traslado_cantidad", "Cantidad de acero trasladada (kg o unidades)", "number"),
+    ("traslado_detalle", "Detalle de traslado / reubicación", "text"),
+)
 
 def steel_init():
     with connect(STEEL_DB) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS inspections (id INTEGER PRIMARY KEY, day TEXT NOT NULL, username TEXT NOT NULL, element TEXT NOT NULL, axes TEXT NOT NULL, level TEXT NOT NULL, answers TEXT NOT NULL, notes TEXT NOT NULL, corrections TEXT NOT NULL, status TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS inspections (id INTEGER PRIMARY KEY, day TEXT NOT NULL, username TEXT NOT NULL, element TEXT NOT NULL, axes TEXT NOT NULL, level TEXT NOT NULL, answers TEXT NOT NULL, notes TEXT NOT NULL, corrections TEXT NOT NULL, status TEXT NOT NULL, technical TEXT NOT NULL DEFAULT '{}')")
+        cols = {row[1] for row in db.execute("PRAGMA table_info(inspections)").fetchall()}
+        if "technical" not in cols:
+            db.execute("ALTER TABLE inspections ADD COLUMN technical TEXT NOT NULL DEFAULT '{}'")
 
 def steel_page(token, username, saved=False, error="", form=None):
     steel_init()
     form = form or {}
     def val(k, default=""):
-        return escape(form.get(k, [default])[0], quote=True)
+        raw = form.get(k, [default])
+        return escape(raw[0] if raw else default, quote=True)
     options = '<option value="">Seleccionar</option>' + ''.join('<option%s>%s</option>' % (' selected' if val("elemento")==e else '',e) for e in STEEL_ELEMENTS)
     checks = []
     for i, item in enumerate(STEEL_ITEMS):
         current = val("item"+str(i))
         opts = ''.join('<option value="%s"%s>%s</option>' % (v,' selected' if current==v else '',label) for v,label in (("","Seleccionar"),("cumple","Cumple"),("no_cumple","No cumple"),("na","No aplica")))
         checks.append('<label class="wide">%s<select name="item%d" required>%s</select></label>' % (item,i,opts))
+    tech = []
+    for key, label, kind in STEEL_TECH_FIELDS:
+        typ = "number" if kind == "number" else "text"
+        step = ' step="0.01" min="0"' if kind == "number" else ' maxlength="180"'
+        tech.append(f'<label>{label}<input type="{typ}" name="{key}"{step} value="{val(key)}" placeholder="Registrar dato verificado"></label>')
     with connect(STEEL_DB) as db:
         rows = db.execute("SELECT id,day,element,axes,status,username FROM inspections ORDER BY id DESC LIMIT 30").fetchall()
     history = ''.join('<tr><td>%05d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (r[0],escape(r[1]),escape(r[2]),escape(r[3]) or "—",escape(r[4]),escape(r[5])) for r in rows)
     if not history:
         history = '<tr><td colspan="6">Aún no hay inspecciones.</td></tr>'
     return ('<a class="back" href="/obra">← Actividades de Obra</a>' +
-      ('<p role="status">Inspección guardada.</p>' if saved else '') +
+      ('<p role="status">Supervisión técnica guardada correctamente.</p>' if saved else '') +
       ('<p class="error" role="alert">%s</p>' % escape(error) if error else '') +
-      '<section class="module"><h2>Supervisión de acero · '+""+'</h2>'
-      '<p>Verifica la armadura contra planos y especificaciones aprobadas. Este registro no sustituye la liberación formal del responsable estructural.</p>'
+      '<section class="module"><h2>Supervisión técnica de acero de refuerzo</h2>'
+      '<p>Control dimensional y cuantitativo del acero instalado frente a planos estructurales y especificaciones aprobadas. Registra únicamente mediciones verificadas; las diferencias deben quedar documentadas antes de liberar el elemento.</p>'
       '<form method="post" action="/obra/acero" class="sample-form">'
       '<input type="hidden" name="sesion" value="'+escape(token,quote=True)+'">'
-      '<p class="system-stamp">Fecha de inspección: '+display_co(concrete_today())+' · Asignada automáticamente por el sistema</p>'
+      '<p class="system-stamp">Fecha de inspección: '+display_co(concrete_today())+' · Generada automáticamente por el sistema</p>'
+      '<h3 class="wide">1. Identificación del elemento</h3>'
       '<label>Elemento<select name="elemento" required>'+options+'</select></label>'
       '<label>Ejes<input name="ejes" maxlength="80" value="'+val("ejes")+'" placeholder="Ej. A1–A3 / 1–2"></label>'
       '<label>Nivel / ubicación<input name="nivel" maxlength="80" value="'+val("nivel")+'"></label>'
-      '<fieldset class="wide sample-group"><legend>Lista de verificación</legend>'+''.join(checks)+'</fieldset>'
-      '<label class="wide">Observaciones<textarea name="observaciones" maxlength="2000">'+val("observaciones")+'</textarea></label>'
-      '<label class="wide">Correcciones realizadas o pendientes<textarea name="correcciones" maxlength="2000">'+val("correcciones")+'</textarea></label>'
-      '<div class="wide"><button type="submit">Guardar inspección</button></div></form></section>'
-      '<section class="module"><h2>Historial</h2><div class="table-wrap"><table><thead><tr><th>N.º</th><th>Fecha</th><th>Elemento</th><th>Ejes</th><th>Resultado</th><th>Responsable</th></tr></thead><tbody>'+history+'</tbody></table></div></section>')
+      '<div class="wide"><h3>2. Control de barras principales y cantidades</h3></div>'+''.join(tech[:7])+
+      '<div class="wide"><h3>3. Control de flejes / estribos</h3></div>'+''.join(tech[7:13])+
+      '<div class="wide"><h3>4. Refuerzos, anclajes y recubrimientos</h3></div>'+''.join(tech[13:17])+
+      '<div class="wide"><h3>5. Balance de cantidades y traslados</h3><p>Indica la unidad utilizada (kg o unidades) en el campo de cantidades.</p></div>'+''.join(tech[17:])+
+      '<fieldset class="wide sample-group"><legend>6. Verificación técnica contra planos</legend>'+''.join(checks)+'</fieldset>'
+      '<label class="wide">Observaciones técnicas / diferencias encontradas<textarea name="observaciones" maxlength="3000">'+val("observaciones")+'</textarea></label>'
+      '<label class="wide">Correcciones ejecutadas / acciones pendientes<textarea name="correcciones" maxlength="3000">'+val("correcciones")+'</textarea></label>'
+      '<div class="wide"><button type="submit">Guardar supervisión técnica</button></div></form></section>'
+      '<section class="module"><h2>Historial de supervisiones</h2><div class="table-wrap"><table><thead><tr><th>N.º</th><th>Fecha</th><th>Elemento</th><th>Ejes</th><th>Resultado</th><th>Responsable</th></tr></thead><tbody>'+history+'</tbody></table></div></section>')
 
 def save_steel(form, username):
     def field(key, limit, required=False):
-        value=form.get(key,[""])[0].strip()
+        values=form.get(key,[""])
+        value=values[0].strip() if values else ""
         if len(value)>limit or (required and not value):
-            raise ValueError("Completa los campos obligatorios de la inspección.")
+            raise ValueError("Completa los campos obligatorios de la supervisión.")
         return value
     day=local_timestamp()[:10]
     element=field("elemento",80,True)
@@ -9026,10 +9066,28 @@ def save_steel(form, username):
         if state not in ("cumple","no_cumple","na"):
             raise ValueError("Selecciona un resultado para cada punto.")
         answers.append({"item":item,"resultado":state})
-    notes,corrections=field("observaciones",2000),field("correcciones",2000)
+    technical={}
+    for key,label,kind in STEEL_TECH_FIELDS:
+        value=field(key,180)
+        if kind=="number" and value:
+            try:
+                number=float(value.replace(",","."))
+                if number<0:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"El dato «{label}» debe ser un número igual o mayor que cero.")
+            technical[key]=number
+        else:
+            technical[key]=value
+    notes,corrections=field("observaciones",3000),field("correcciones",3000)
     status="NO CUMPLE" if any(x["resultado"]=="no_cumple" for x in answers) else ("PENDIENTE" if any(x["resultado"]=="na" for x in answers) else "CUMPLE")
+    if technical.get("barra_cantidad_diseno") is not None and technical.get("barra_cantidad_instalada") is not None and technical.get("barra_cantidad_diseno") != "" and technical.get("barra_cantidad_instalada") != "" and technical["barra_cantidad_diseno"] != technical["barra_cantidad_instalada"]:
+        status="NO CUMPLE"
+    if technical.get("fleje_cantidad_diseno") is not None and technical.get("fleje_cantidad_instalada") is not None and technical.get("fleje_cantidad_diseno") != "" and technical.get("fleje_cantidad_instalada") != "" and technical["fleje_cantidad_diseno"] != technical["fleje_cantidad_instalada"]:
+        status="NO CUMPLE"
     with connect(STEEL_DB) as db:
-        db.execute("INSERT INTO inspections(day,username,element,axes,level,answers,notes,corrections,status) VALUES(?,?,?,?,?,?,?,?,?)",(day,username,element,axes,level,json.dumps(answers,ensure_ascii=False),notes,corrections,status))
+        db.execute("INSERT INTO inspections(day,username,element,axes,level,answers,notes,corrections,status,technical) VALUES(?,?,?,?,?,?,?,?,?,?)",(day,username,element,axes,level,json.dumps(answers,ensure_ascii=False),notes,corrections,status,json.dumps(technical,ensure_ascii=False)))
+
 
 def work_dashboard(token, start, end, saved="", error="", editing=None, values=None, report_choices=(), report_note=""):
     activities, cuts, events = work_data()
