@@ -1701,7 +1701,7 @@ def correction_fields(values):
 <label class="wide">Soporte o resultado<textarea name="soporte_correccion" maxlength="1000"
 placeholder="Ej. Registro de cargue, medición, hoja de corrección o resultado del reensayo">{evidence}</textarea></label>
 <label>Bache <input name="asc19_lote" maxlength="160" value="{escape(values.get("asc19_lote",values.get("lote",[""]))[0],quote=True)}"></label>
-<label>Obra (LOC-FM-119)<input name="asc19_obra" maxlength="160" value="{escape(values.get("asc19_obra",values.get("obra",[""]))[0],quote=True)}"></label>
+<label>Obra ()<input name="asc19_obra" maxlength="160" value="{escape(values.get("asc19_obra",values.get("obra",[""]))[0],quote=True)}"></label>
 <label>Volumen del bache (m³)<input name="asc19_volumen" inputmode="decimal" maxlength="14" value="{escape(values.get("asc19_volumen",values.get("volumen",[""]))[0],quote=True)}"></label>
 <label>Resultado después del ajuste (misma unidad del ensayo)<input name="asc19_resultado_ajuste" inputmode="decimal" maxlength="14" value="{escape(values.get("asc19_resultado_ajuste",[""])[0],quote=True)}"></label>
 </fieldset>
@@ -3991,7 +3991,7 @@ def asc19_workbook(day="", identifier=None):
             return '<c r="' + address + '"' + attrs + ' t="inlineStr"><is><t xml:space="preserve">' + xml_escape(value_clean) + '</t></is></c>'
         result, count = subn(pattern, replace, xml, count=1, flags=__import__("re").S)
         if count != 1:
-            raise ValueError("LOC-FM-119: falta la celda " + address)
+            raise ValueError(": falta la celda " + address)
         return result
 
     def increase_height(xml, row, height):
@@ -4054,7 +4054,7 @@ def asc19_workbook(day="", identifier=None):
     out = BytesIO()
     with ZipFile(BytesIO(b64decode(ASC19_TEMPLATE_XLSX))) as src, ZipFile(out,"w",ZIP_DEFLATED,compresslevel=9) as dst:
         sheet_source = src.read("xl/worksheets/sheet1.xml").decode("utf-8")
-        sheet_names = ["Registro-asentamientos" if i==1 else f"{DOC_CODES['asentamientos']} ({i})" for i in range(1,len(pages)+1)]
+        sheet_names = [f"Registro-asentamientos-{i}" for i in range(1,len(pages)+1)]
         for item in src.namelist():
             data = src.read(item)
             if item == "xl/worksheets/sheet1.xml":
@@ -4506,7 +4506,7 @@ def moisture_page(token, day, saved=False, form=None, error="",username=""):
     <datalist id="findings"><option>Sin novedades visibles</option><option>Material húmedo</option><option>Agua acumulada</option><option>Presencia de finos</option><option>Material contaminado</option></datalist>
     <div class="sheet"><div class="mast"><div>{loconstruimos_logo('moisture-logo')}</div>
     <div>SISTEMA DE GESTIÓN DE LA CALIDAD<br>ASEGURAMIENTO DE CALIDAD<br>REGISTRO DE DATOS DE HUMEDAD EN AGREGADOS<br>AÑO DE VIGENCIA: 2027
-    <div class="code">CÓDIGO: LOC-FM-118<br>VERSIÓN: 01<br>FECHA: ____/____/________</div></div><div class="empty"></div></div>
+    <div class="code">VERSIÓN: 01<br>FECHA: ____/____/________</div></div><div class="empty"></div></div>
     <table aria-label="Registro de datos de humedad en agregados"><colgroup>{''.join(f'<col style="width:{x}%">' for x in [8,7,8,10,10,13,6,6,8,10,14])}</colgroup>
     <thead><tr><th>Fecha</th><th>Hora</th><th>Tipo de agregado</th><th>Proveedor</th><th>Temperatura en acopio (°C)</th><th>Hallazgos según inspección visual</th><th>M1<br>(g)</th><th>M2<br>(g)</th><th>Humedad total (%)</th><th>Firma del laboratorista</th><th>Firma del ingeniero de producción y control de calidad</th></tr></thead>
     {''.join(blocks)}</table>
@@ -5554,7 +5554,7 @@ CLAIM_JS = r"""<script>
       error.textContent=res.status===400&&res.headers.get('Content-Type')?.startsWith('text/plain')?await res.text():'No se pudo generar el informe. Verifica la sesión.';return;
     }
     const url=URL.createObjectURL(await res.blob()), a=document.createElement('a');
-    a.href=url;a.download='LOC-FM-124-Reclamacion-'+el('id').value+'.pdf';a.textContent='Descargar informe PDF';
+    a.href=url;a.download='Reclamacion-'+el('id').value+'.pdf';a.textContent='Descargar informe PDF';
     error.replaceChildren(a);a.click();
   }catch{error.textContent='No se pudo descargar el PDF. Revisa la conexión.'}finally{button.disabled=false}
  };
@@ -5964,8 +5964,8 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <input id="tolerancia-visible" value="{escape(('±' + shown_tolerance + ' ' + unit) if shown_tolerance else 'Sin consignar', quote=True)}" readonly>
 <input type="hidden" name="tolerancia" value="{escape(shown_tolerance, quote=True)}"></label>
 <label>Responsable del registro<input value="{escape(assignment(username), quote=True)}" readonly></label>
-<label>Resultado de inspección visual (LOC-FM-119){select_options("asc19_visual", (("conforme","Conforme"),("no_conforme","No conforme")), values.get("asc19_visual",[""])[0], "No evaluado")}</label>
-{('<label class="wide"><input type="checkbox" name="asc19_review" value="si"> Confirmo que he revisado este registro (LOC-FM-119)</label>') if can_build_concrete_report(username) else ""}
+<label>Resultado de inspección visual (){select_options("asc19_visual", (("conforme","Conforme"),("no_conforme","No conforme")), values.get("asc19_visual",[""])[0], "No evaluado")}</label>
+{('<label class="wide"><input type="checkbox" name="asc19_review" value="si"> Confirmo que he revisado este registro ()</label>') if can_build_concrete_report(username) else ""}
 
 <div class="wide sample-group"><strong>Ubicación automática de las fotos</strong>
 <p id="geo-status" role="status">La fotografía se prepara sin esperar al GPS. Si llega una ubicación precisa, se actualiza el sello mientras el formulario sigue abierto. Si guardas antes, se conserva la información de ubicación disponible.</p>
@@ -10111,7 +10111,7 @@ class AppHandler(BaseHTTPRequestHandler):
             suffix = str(identifier) if identifier is not None else day
             self.send_response(200)
             self.send_header("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Disposition",f'attachment; filename="{DOC_CODES["asentamientos"]}-{suffix}.xlsx"')
+            self.send_header("Content-Disposition",f'attachment; filename="Registro-asentamientos-{suffix}.xlsx"')
             self.send_header("Cache-Control","private, no-store")
             self.send_header("Content-Length",str(len(workbook)))
             self.end_headers()
