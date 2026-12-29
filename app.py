@@ -36,15 +36,16 @@ LEGACY_ADMIN = "administrativo"
 # Generated reports remain available but do not consume form consecutives.
 DOC_CODES = {
     "domat": "LOC-FM-117",
-    "humedad": "LOC-FM-118",
-    "asentamientos": "LOC-FM-119",
-    "muestras": "LOC-FM-120",
-    "acabados": "LOC-FM-121",
-    "herramienta-manual": "LOC-FM-122",
-    "herramienta-fontaneria": "LOC-FM-123",
-    "herramienta-electricistas": "LOC-FM-124",
-    "herramienta-concreto": "LOC-FM-125",
-    "acero": "LOC-FM-126",
+    # LOC-FM-118 is intentionally skipped.
+    "humedad": "LOC-FM-119",
+    "asentamientos": "LOC-FM-120",
+    "muestras": "LOC-FM-121",
+    "acabados": "LOC-FM-122",
+    "herramienta-manual": "LOC-FM-123",
+    "herramienta-fontaneria": "LOC-FM-124",
+    "herramienta-electricistas": "LOC-FM-125",
+    "herramienta-concreto": "LOC-FM-126",
+    "acero": "LOC-FM-127",
 }
 
 
