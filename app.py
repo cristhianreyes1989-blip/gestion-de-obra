@@ -32,24 +32,19 @@ PUBLIC_ORIGIN = (environ.get("PUBLIC_ORIGIN") or environ.get("RENDER_EXTERNAL_UR
 LOGIN_SLOTS = BoundedSemaphore(3)
 LEGACY_ADMIN = "administrativo"
 
-# Document control: retain the existing equipment codes and continue after LOC-FM-117.
+# Master document control: only operational forms receive LOC-FM codes.
+# Generated reports remain available but do not consume form consecutives.
 DOC_CODES = {
     "domat": "LOC-FM-117",
     "humedad": "LOC-FM-118",
     "asentamientos": "LOC-FM-119",
     "muestras": "LOC-FM-120",
-    "individual": "LOC-FM-121",
-    "fundida": "LOC-FM-122",
-    "resistencias": "LOC-FM-123",
-    "reclamacion": "LOC-FM-124",
-    "obra": "LOC-FM-125",
-    "acabados": "LOC-FM-126",
-    "herramienta-manual": "LOC-FM-127",
-    "herramienta-fontaneria": "LOC-FM-128",
-    "herramienta-electricistas": "LOC-FM-129",
-    "herramienta-concreto": "LOC-FM-130",
-    "sst": "LOC-FM-131",
-    "acero": "LOC-FM-132",
+    "acabados": "LOC-FM-121",
+    "herramienta-manual": "LOC-FM-122",
+    "herramienta-fontaneria": "LOC-FM-123",
+    "herramienta-electricistas": "LOC-FM-124",
+    "herramienta-concreto": "LOC-FM-125",
+    "acero": "LOC-FM-126",
 }
 
 
@@ -6546,7 +6541,7 @@ def sample_report(sample_id, issued_by=""):
 <h2>Informe individual de {escape(method.lower())}</h2>
 <p>{escape(metadata.get('obra') or 'Obra sin consignar')}</p>
 <p>Fecha: {display_co(day)} &nbsp; Hora: {display_co(hour)} · Remisión {escape(remision)}</p>
-</div><div class="report-id">{loconstruimos_logo("report-logo")}<b>{DOC_CODES["individual"]}</b><b>Registro {sample_id:05d}</b></div></div>
+</div><div class="report-id">{loconstruimos_logo("report-logo")}<b>Registro {sample_id:05d}</b></div></div>
 <div class="report-summary">
 {element_silhouette(metadata["tipo_elemento"]) if metadata.get("tipo_elemento") in ("cimentacion", "columna_pantalla") else ""}
 <div><span>Valor medido</span><p class="reading">{result_html(reading, metadata)}</p></div>
@@ -7156,8 +7151,8 @@ def sst_pdf(day):
         photos.update({len(pages)+n: resources for n,resources in images.items()})
         pages.extend(group)
     for commands in pages:
-        commands.append(pdf_text(305, 34, "Consolidado SST · " + DOC_CODES["sst"], 8, "F2"))
-    return assemble_pdf(pages, photos, {}, False, False, False, bool(photos), "0.79 0.58 0.37", format_code=DOC_CODES["sst"])
+        commands.append(pdf_text(305, 34, "Consolidado SST", 8, "F2"))
+    return assemble_pdf(pages, photos, {}, False, False, False, bool(photos), "0.79 0.58 0.37")
 
 
 def sst_page(day):
@@ -9588,7 +9583,7 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 self.send_response(200)
                 self.send_header("Content-Type","application/pdf")
-                self.send_header("Content-Disposition",f'attachment; filename="{DOC_CODES["reclamacion"]}-Reclamacion.pdf"')
+                self.send_header("Content-Disposition",'attachment; filename="Reclamacion.pdf"')
             self.send_header("Cache-Control","no-store")
             self.send_header("Content-Length",str(len(data)))
             self.end_headers()
@@ -9969,7 +9964,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 self.send_response(200)
                 self.send_header("Content-Type","application/pdf")
-                self.send_header("Content-Disposition",f'attachment; filename="{DOC_CODES["sst"]}-Preoperacionales-SST-{day}.pdf"')
+                self.send_header("Content-Disposition",f'attachment; filename="Preoperacionales-SST-{day}.pdf"')
                 self.send_header("Cache-Control","private, no-store")
                 self.send_header("Content-Length",str(len(pdf)))
                 self.end_headers()
@@ -10042,7 +10037,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 report = work_executive_report(start, end, concepts, note, username)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
-                self.send_header("Content-Disposition", f'attachment; filename="{DOC_CODES["obra"]}-informe-obra-{start}-a-{end}.pdf"')
+                self.send_header("Content-Disposition", f'attachment; filename="informe-obra-{start}-a-{end}.pdf"')
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(report)))
                 self.end_headers()
@@ -10086,7 +10081,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
-                self.send_header("Content-Disposition", f'attachment; filename="{DOC_CODES["resistencias"]}-informe-resistencias.pdf"')
+                self.send_header("Content-Disposition", 'attachment; filename="informe-resistencias.pdf"')
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(report)))
                 self.end_headers()
@@ -10189,9 +10184,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 self.send_response(200)
                 self.send_header("Content-Type","application/pdf")
-                # Previously issued PDFs are immutable, including their original naming.
-                prefix = DOC_CODES["fundida"] + "-" if f'% Formato: {DOC_CODES["fundida"]}\n'.encode() in row[0][:128] else ""
-                self.send_header("Content-Disposition",f'attachment; filename="{prefix}fundida-{day}.pdf"')
+                # Reports are not part of the master form numbering.
+                self.send_header("Content-Disposition",f'attachment; filename="fundida-{day}.pdf"')
                 self.send_header("Cache-Control","private, no-store")
                 self.send_header("Content-Length",str(len(row[0])))
                 self.end_headers()
@@ -10234,7 +10228,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 else:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/pdf")
-                    self.send_header("Content-Disposition", f'attachment; filename="{DOC_CODES["fundida"]}-fundida-{day}.pdf"')
+                    self.send_header("Content-Disposition", f'attachment; filename="fundida-{day}.pdf"')
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(report)))
                     self.end_headers()
@@ -10264,7 +10258,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 status, title = 404, "Informe no encontrado"
                 content = '<a href="/concreto">Volver a Concreto</a>'
             else:
-                title, content = DOC_CODES["individual"] + " · Informe de asentamiento", report
+                title, content = "Informe de asentamiento", report
         elif path in ("/", EQUIPMENT_HUB):
             inside = path == EQUIPMENT_HUB
             cards = "".join(
