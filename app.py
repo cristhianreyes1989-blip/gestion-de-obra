@@ -4137,7 +4137,7 @@ def album_rows(db,day="",kind="",limit=None,offset=0):
         filters.append(ALBUM_TYPE+"=?")
         args.append(kind)
     query=f"""SELECT id,sample_date,sample_time,remision,elemento,photo,metadata,{ALBUM_TYPE}
-              FROM samples WHERE {' AND '.join(filters)} ORDER BY sample_date DESC,sample_time,id"""
+              FROM samples WHERE {' AND '.join(filters)} ORDER BY sample_date DESC,time(sample_time),id"""
     if limit is not None:
         query += " LIMIT ? OFFSET ?"
         args.extend((limit,offset))
@@ -4803,7 +4803,7 @@ def concrete_history(day, saved=False, token="", username="", deleted=False):
     with connect(SAMPLES_DB) as db:
         recent = db.execute("""
             SELECT id, sample_time, remision, elemento, slump, json_remove(metadata,'$.foto_extension','$.foto_aire','$.foto_temperatura'), revision
-            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time DESC, id DESC
+            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY time(sample_time), id
         """, (day,)).fetchall()
     rows = []
     samples = 0
@@ -5621,7 +5621,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     with connect(SAMPLES_DB) as db:
         records = db.execute("""
             SELECT id, sample_time, remision, elemento, slump, observaciones, photo, username, metadata
-            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY sample_time, id
+            FROM samples WHERE sample_date = ? AND deleted_at IS NULL ORDER BY time(sample_time), id
         """, (day,)).fetchall()
     if not records:
         return None
@@ -5689,6 +5689,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     card_statuses = {}
     previous = {}
     diagrams = {}
+    sector_numbers = {key: n for n, key in enumerate(groups, 1)}
     for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
         location = " · ".join(filter(None, (project, element, area)))
         sector_title = f"Sector {sector:02d} · Elemento y ejes"
@@ -5697,81 +5698,82 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
             ("Identificación de la fundida", "", location),
             *sector_control_rows(group),
         ]))
-        for row, metadata in group:
-            identifier, hour, remision, element, reading, notes, photo, username = row
-            metric, unit, _, _ = measurement_settings(metadata)
-            title = f"Sector {sector:02d}  |  Hora: {display_co(hour)}  |  Registro {identifier:05d}"
-            classification = concrete_comparison(reading, metadata)
-            card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto") or {
-                f"Extensión · Diámetro {i}": (metadata.get(f"linea{i}"),diameter_label(metadata,i)) for i in (1,2)})
-            concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
-            details = [concrete_type]
-            details.extend(f"{label}: {value}" for label, value in (
-                ("Remisión", remision), ("Bache", metadata.get("lote")), ("Mezcla", metadata.get("mezcla")), ("Resistencia de diseño", metadata.get("resistencia")),
-                ("Descarga", metadata.get("vehiculo_descarga")), ("Volumen (m³)", metadata.get("volumen")),
-                ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
-            ) if value)
-            rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
-            if calculation := extension_calculation(reading, metadata):
-                rows.append(("Extensión promedio", "", calculation))
-            if metadata.get("lectura_verificada") == "si":
-                rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
-                             + TAPE_MARKS[metadata["escala_mm"]] + "."))
-            criterion = daily_assessment(reading, metadata)
-            rows.append(("Concepto de consistencia", "", criterion))
-            if classification == "Fuera del intervalo":
-                follow_up_record = ("Contrastar la hora de muestreo con la de mezclado y conciliar el agua dosificada con la humedad de los agregados y el registro de aditivos. "
-                                    "Vincular a la remisión el resultado de la verificación y la decisión del responsable de calidad.")
-            elif classification == "Sin criterio comparable":
-                follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
-                                    "de la fuente antes de cerrar la evaluación.")
-            else:
-                follow_up_record = ""
-            if fundida_field_finding(metadata):
-                follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
-            if follow_up_record:
-                rows.append(("Interpretación y seguimiento", "", follow_up_record))
-            rows.extend(fundida_corrective_rows(metadata, classification))
-            comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
-                              metadata.get("tipo_concreto"), measurement_method(metadata))
-            value = measurement_value(reading, metadata)
-            if metadata.get("mezcla") and comparison_key in previous:
-                previous_hour, last_value = previous[comparison_key]
-                rows.append(("Variación entre mediciones", "", f"{value - last_value:+.2f} {unit} frente al registro de las {previous_hour} del mismo elemento, diseño y método."))
-            previous[comparison_key] = (hour, value)
-            conditions = " ".join(filter(None, (
-                technical_appearance(metadata), *field_control_phrases(metadata),
-                CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
-                f"Forma consignada: {metadata['forma']}." if metadata.get("forma") else "",
-            )))
-            if conditions:
-                rows.append(("Condiciones observadas", "", conditions))
-            tests = additional_test_results(metadata)
-            if tests:
-                rows.extend((label, "", value) for label, value in tests)
-                rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
-                             "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
-            for message in sample_alerts(metadata):
-                rows.append(("Alerta de resistencia", "", message))
-            sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
-            if sample:
-                rows.append(("Muestra moldeada", "", sample))
-            notes_and_actions = "\n".join(filter(None, (notes, metadata.get("concepto_nota"), metadata.get("dictamen"))))
-            recorded_action = " ".join(filter(None, (CONCEPT_ACTIONS.get(metadata.get("concepto_accion")),
-                                                       metadata.get("acciones"))))
-            if classification == "Fuera del intervalo" and recorded_action:
-                rows.append(("Seguimiento consignado", "", recorded_action))
-            if notes_and_actions:
-                rows.append(("Observaciones de campo", "", notes_and_actions))
-            if norm_summary(metadata):
-                rows.append(("Referencias consignadas", "", norm_summary(metadata)))
-            rows.append(("Responsable del registro", "", record_designation(metadata, username)))
-            cards[title] = [
-                (label, image, origin + evidence_path(identifier, key, source))
-                for key, label, source in sample_photos(photo, metadata)
-                if source and (image := pdf_jpeg(source))
-            ]
-            sections.append((title, rows))
+    for row, metadata in entries:
+        sector = sector_numbers[fundida_sector_key(row, metadata)]
+        identifier, hour, remision, element, reading, notes, photo, username = row
+        metric, unit, _, _ = measurement_settings(metadata)
+        title = f"Sector {sector:02d}  |  Hora: {display_co(hour)}  |  Registro {identifier:05d}"
+        classification = concrete_comparison(reading, metadata)
+        card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto") or {
+            f"Extensión · Diámetro {i}": (metadata.get(f"linea{i}"),diameter_label(metadata,i)) for i in (1,2)})
+        concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
+        details = [concrete_type]
+        details.extend(f"{label}: {value}" for label, value in (
+            ("Remisión", remision), ("Bache", metadata.get("lote")), ("Mezcla", metadata.get("mezcla")), ("Resistencia de diseño", metadata.get("resistencia")),
+            ("Descarga", metadata.get("vehiculo_descarga")), ("Volumen (m³)", metadata.get("volumen")),
+            ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
+        ) if value)
+        rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
+        if calculation := extension_calculation(reading, metadata):
+            rows.append(("Extensión promedio", "", calculation))
+        if metadata.get("lectura_verificada") == "si":
+            rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
+                         + TAPE_MARKS[metadata["escala_mm"]] + "."))
+        criterion = daily_assessment(reading, metadata)
+        rows.append(("Concepto de consistencia", "", criterion))
+        if classification == "Fuera del intervalo":
+            follow_up_record = ("Contrastar la hora de muestreo con la de mezclado y conciliar el agua dosificada con la humedad de los agregados y el registro de aditivos. "
+                                "Vincular a la remisión el resultado de la verificación y la decisión del responsable de calidad.")
+        elif classification == "Sin criterio comparable":
+            follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
+                                "de la fuente antes de cerrar la evaluación.")
+        else:
+            follow_up_record = ""
+        if fundida_field_finding(metadata):
+            follow_up_record += " La observación de campo requiere revisión, independientemente del resultado numérico."
+        if follow_up_record:
+            rows.append(("Interpretación y seguimiento", "", follow_up_record))
+        rows.extend(fundida_corrective_rows(metadata, classification))
+        comparison_key = (*fundida_sector_key(row, metadata), metadata.get("mezcla"),
+                          metadata.get("tipo_concreto"), measurement_method(metadata))
+        value = measurement_value(reading, metadata)
+        if metadata.get("mezcla") and comparison_key in previous:
+            previous_hour, last_value = previous[comparison_key]
+            rows.append(("Variación entre mediciones", "", f"{value - last_value:+.2f} {unit} frente al registro de las {previous_hour} del mismo elemento, diseño y método."))
+        previous[comparison_key] = (hour, value)
+        conditions = " ".join(filter(None, (
+            technical_appearance(metadata), *field_control_phrases(metadata),
+            CONCEPT_OBSERVATIONS.get(metadata.get("concepto_observacion"), ""),
+            f"Forma consignada: {metadata['forma']}." if metadata.get("forma") else "",
+        )))
+        if conditions:
+            rows.append(("Condiciones observadas", "", conditions))
+        tests = additional_test_results(metadata)
+        if tests:
+            rows.extend((label, "", value) for label, value in tests)
+            rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
+                         "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
+        for message in sample_alerts(metadata):
+            rows.append(("Alerta de resistencia", "", message))
+        sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
+        if sample:
+            rows.append(("Muestra moldeada", "", sample))
+        notes_and_actions = "\n".join(filter(None, (notes, metadata.get("concepto_nota"), metadata.get("dictamen"))))
+        recorded_action = " ".join(filter(None, (CONCEPT_ACTIONS.get(metadata.get("concepto_accion")),
+                                                   metadata.get("acciones"))))
+        if classification == "Fuera del intervalo" and recorded_action:
+            rows.append(("Seguimiento consignado", "", recorded_action))
+        if notes_and_actions:
+            rows.append(("Observaciones de campo", "", notes_and_actions))
+        if norm_summary(metadata):
+            rows.append(("Referencias consignadas", "", norm_summary(metadata)))
+        rows.append(("Responsable del registro", "", record_designation(metadata, username)))
+        cards[title] = [
+            (label, image, origin + evidence_path(identifier, key, source))
+            for key, label, source in sample_photos(photo, metadata)
+            if source and (image := pdf_jpeg(source))
+        ]
+        sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
     if traceability_missing:
         identifiers = [f"{row[0]:05d}" for row, meta in entries if not row[2] or not meta.get("mezcla") or not
