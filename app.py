@@ -1953,6 +1953,16 @@ def next_concrete_remission(db, year, record_type):
     return f"{prefix}{number:04d}"
 
 
+def admin_sample_timestamp(day, hour):
+    """Normalize browser time inputs (HH:MM or HH:MM:SS) in Colombian local time."""
+    if not fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) or not fullmatch(r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?", hour):
+        raise ValueError("El administrador debe ingresar una fecha y hora válidas.")
+    try:
+        return date.fromisoformat(day).isoformat(), time.fromisoformat(hour).strftime("%H:%M:%S")
+    except ValueError:
+        raise ValueError("El administrador debe ingresar una fecha y hora válidas.") from None
+
+
 def save_sample(form, user, identifier=None):
     def field(name, limit, required=True):
         value = form.get(name, [""])[0].strip()
@@ -1991,13 +2001,7 @@ def save_sample(form, user, identifier=None):
                 raise ValueError("La fotografía guardada cambió o no corresponde al registro. Vuelve a abrirlo.")
             form[key] = [stored]
     if user == ADMIN_USERNAME:
-        day = field("fecha", 10)
-        hour = field("hora", 8)
-        try:
-            datetime.strptime(day, "%Y-%m-%d")
-            datetime.strptime(hour, "%H:%M:%S")
-        except ValueError:
-            raise ValueError("El administrador debe ingresar una fecha y hora válidas.")
+        day, hour = admin_sample_timestamp(field("fecha", 10), field("hora", 8))
     form["fecha"], form["hora"] = [day], [hour]
     type_key = field("tipo_concreto", 24, False)
     if type_key and type_key not in CONCRETE_TYPES:
@@ -2060,7 +2064,7 @@ def save_sample(form, user, identifier=None):
                 raise ValueError("Revisa el registro de muestras. Usa valores positivos con hasta cuatro decimales y deja vacíos los fallos pendientes.")
             metadata[key]=raw
     if choice == "si":
-        metadata["hora_muestreo"] = prior.get("hora_muestreo") or hour
+        metadata["hora_muestreo"] = hour if user == ADMIN_USERNAME else (prior.get("hora_muestreo") or hour)
     metadata.update({key: field(key, 160, False) for key in COMMON_SAMPLE if key not in ("columna","ejes_viga")})
     metadata["columna"] = ", ".join(column_codes(form.get("columna", [""])[0],strict=True))
     for key, options in (
@@ -2752,7 +2756,17 @@ PHOTO_SCRIPT = """
     const month='Enero Febrero Marzo Abril Mayo Junio Julio Agosto Septiembre Octubre Noviembre Diciembre'.split(' ')[t.getUTCMonth()];
     const h=t.getUTCHours(),pad=n=>String(n).padStart(2,'0');
     return 'Fecha: '+t.getUTCDate()+' de '+month+' de '+t.getUTCFullYear()+'   Hora: '+pad(h%12||12)+
-      t.toISOString().slice(13,16)+(h<12?' a.m':' p.m');
+      t.toISOString().slice(13,19)+(h<12?' a.m':' p.m');
+  }
+  function serverPhotoMoment(form){
+    return new Date(Number(form.dataset.serverEpoch)+performance.now()-Number(form.dataset.serverPerf));
+  }
+  function selectedPhotoMoment(form, captured){
+    if(form.dataset.timestampEditable!=='1')return captured;
+    const f=form.elements;
+    if(!f.fecha.value || !f.hora.value || !f.fecha.validity.valid || !f.hora.validity.valid)return captured;
+    const chosen=new Date(f.fecha.value+'T'+f.hora.value+'-05:00');
+    return Number.isFinite(chosen.getTime())?chosen:captured;
   }
   function zoneLabel(zone,manual,number){
     const match=zone.match(/comuna *([0-9]+)/i);
@@ -2897,7 +2911,7 @@ PHOTO_SCRIPT = """
       try{ link.click(); }finally{ link.remove(); }
     }
     download.addEventListener('click',saveLocal);
-    let version = 0, original=null, prepared=null, instant='', index=0, previous='', timer;
+    let version = 0, original=null, prepared=null, captured=null, index=0, previous='', timer;
     const form=submit.form;
     let position='',geoTask=null,fromGallery=false;
     const correction=document.createElement('label');
@@ -2915,13 +2929,13 @@ PHOTO_SCRIPT = """
     status.after(maps,correction);
     manualStreet.addEventListener('input',refresh);
     manualStreet.addEventListener('keydown',e=>{if(e.key==='Enter')e.preventDefault()});
-    function details(){
+    function details(moment=selectedPhotoMoment(form,captured)){
       const f=form.elements;
       const type=f.tipo_concreto.selectedOptions[0]?.textContent || 'Concreto';
       const site=(!f.obra?.matches(':disabled') && f.obra?.value.trim()) || form.dataset.site;
       const title=card.querySelector('legend').textContent.trim().replace(/^Foto de /i,'');
       const [street,zone,town,department]=position||['','','',''];
-      return [instant,[manualStreet.value.trim()||street,zoneLabel(zone,district.value.trim(),comuna.value.trim())].filter(Boolean).join(', '),
+      return [stampTime(moment),[manualStreet.value.trim()||street,zoneLabel(zone,district.value.trim(),comuna.value.trim())].filter(Boolean).join(', '),
               type.trim()+'- '+title,
               document.getElementById('identificacion-elemento').value.trim(),
               'Cliente: Planeacion y edificacion SAS',
@@ -2943,6 +2957,12 @@ PHOTO_SCRIPT = """
       if(JSON.stringify(details())!==previous){automatic=true;refresh()}
     });
     form.addEventListener('identificationchange',refresh);
+    if(form.dataset.timestampEditable==='1'){
+      for(const field of [form.elements.fecha,form.elements.hora]){
+        field.addEventListener('input',refresh);
+        field.addEventListener('change',refresh);
+      }
+    }
     for(const field of [district,comuna])field.addEventListener('input',refresh);
     remove.addEventListener('click', () => {
       automatic=false;download.hidden=info.hidden=true;
@@ -2986,9 +3006,7 @@ PHOTO_SCRIPT = """
       }).catch(()=>{if(geoTask===locationTask)geoTask=null;});
       automatic=true;download.disabled=true;
       index=nextPhoto();
-      const moment=new Date(Date.now()+Number(form.dataset.clockOffset));
-      photoDate=new Date(moment.getTime()-5*3600000).toISOString().slice(0,19).replace(/:/g,'-');
-      instant=stampTime(moment);
+      captured=serverPhotoMoment(form);
       input.value='';
       render(file,true);
     });
@@ -3005,9 +3023,11 @@ PHOTO_SCRIPT = """
         const [clean]=await Promise.all([prepared,shortWait]);
         if(attempt!==version || form.inert)return;
         status.textContent='Comprimiendo fotografía…';
-        const lines=details();
+        const moment=selectedPhotoMoment(form,captured);
+        const lines=details(moment);
         const { data, bytes } = await compactEvidence(file, Number(card.dataset.photoLimit), lines, clean);
         if (attempt !== version) return;
+        photoDate=new Date(moment.getTime()-5*3600000).toISOString().slice(0,19).replace(/:/g,'-');
         encoded.value = data;
         previous=JSON.stringify(lines);
         card.dispatchEvent(new Event(fresh?'photochange':'stampchange'));
@@ -5834,6 +5854,11 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
             stored = db.execute("SELECT sample_date, sample_time FROM samples WHERE id=?", (identifier,)).fetchone()
         if stored:
             stamp = " ".join(stored)
+    if username == ADMIN_USERNAME and values.get("fecha") and values.get("hora"):
+        try:
+            stamp = " ".join(admin_sample_timestamp(values["fecha"][0], values["hora"][0]))
+        except ValueError:
+            pass
     def choices(name, target, legend):
         selected = values.get(name, ["no"])[0]
         options = "".join(
@@ -5909,14 +5934,16 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
     return f"""
 <a class="back" href="/concreto/registros?fecha={day or concrete_today()}">Volver al historial</a>
 <section class="module"><h2>{heading}</h2>
-<form method="post" action="{action_url}" data-site="{escape(WORK_SITE)}" data-clock-offset="0" class="sample-form">
+<form method="post" action="{action_url}" data-site="{escape(WORK_SITE)}" data-timestamp-editable="{1 if username == ADMIN_USERNAME else 0}" class="sample-form">
 {revision_input}
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 {feedback}
-{(f'<label>Fecha del registro<input type="date" name="fecha" value="{escape(stamp[:10], quote=True)}" required></label><label>Hora del registro<input type="time" name="hora" step="1" value="{escape(stamp[11:19], quote=True)}" required></label><p class="wide sample-tip">Fecha y hora editables por el administrador. El cambio quedará reflejado en los informes asociados.</p>') if username == ADMIN_USERNAME else (f'<input type="hidden" name="fecha" value="{escape(stamp[:10])}"><input type="hidden" name="hora" value="{escape(stamp[11:])}"><strong class="wide" id="sample-clock">Fecha: {display_co(stamp[:10])} &nbsp; Hora: {display_co(stamp[11:])}</strong><p class="wide sample-tip">Fecha y hora asignadas automáticamente por el sistema.</p>')}
+{(f'<label>Fecha del registro<input type="date" name="fecha" value="{escape(stamp[:10], quote=True)}" required></label><label>Hora del registro<input type="time" name="hora" step="1" value="{escape(stamp[11:19], quote=True)}" required></label><p class="wide sample-tip">Fecha y hora editables por el administrador. Las fotos nuevas y los informes usarán estos valores.</p>') if username == ADMIN_USERNAME else (f'<input type="hidden" name="fecha" value="{escape(stamp[:10])}"><input type="hidden" name="hora" value="{escape(stamp[11:])}"><strong class="wide" id="sample-clock">Fecha: {display_co(stamp[:10])} &nbsp; Hora: {display_co(stamp[11:])}</strong><p class="wide sample-tip">Fecha y hora asignadas automáticamente por el sistema.</p>')}
 <script>
 (() => {{
- document.currentScript.closest('form').dataset.clockOffset=Date.parse('{local_timestamp().replace(" ","T")}-05:00')-Date.now();
+ const recordForm=document.currentScript.closest('form');
+ recordForm.dataset.serverEpoch=String(Date.parse('{local_timestamp().replace(" ","T")}-05:00'));
+ recordForm.dataset.serverPerf=String(performance.now());
  if ({json.dumps(identifier is not None or username == ADMIN_USERNAME)}) return;
  const fields=document.currentScript.form?.elements || document.currentScript.closest('form').elements;
  const start=performance.now(), base=Date.parse('{stamp.replace(" ","T")}Z');
