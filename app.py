@@ -1990,6 +1990,14 @@ def save_sample(form, user, identifier=None):
             if identifier is None or not stored or not compare_digest(requested.encode(), edit_evidence_path(identifier, key, stored).encode()):
                 raise ValueError("La fotografía guardada cambió o no corresponde al registro. Vuelve a abrirlo.")
             form[key] = [stored]
+    if user == ADMIN_USERNAME:
+        day = field("fecha", 10)
+        hour = field("hora", 8)
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+            datetime.strptime(hour, "%H:%M:%S")
+        except ValueError:
+            raise ValueError("El administrador debe ingresar una fecha y hora válidas.")
     form["fecha"], form["hora"] = [day], [hour]
     type_key = field("tipo_concreto", 24, False)
     if type_key and type_key not in CONCRETE_TYPES:
@@ -5905,10 +5913,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 {revision_input}
 <input type="hidden" name="sesion" value="{escape(token, quote=True)}">
 {feedback}
-<input type="hidden" name="fecha" value="{escape(stamp[:10])}">
-<input type="hidden" name="hora" value="{escape(stamp[11:])}">
-<strong class="wide" id="sample-clock">Fecha: {display_co(stamp[:10])} &nbsp; Hora: {display_co(stamp[11:])}</strong>
-<p class="wide sample-tip">{"Se conserva la fecha y hora del registro original." if identifier is not None else "La fecha y la hora del asentamiento y de la muestra se asignan automáticamente al guardar."}</p>
+{(f'<label>Fecha del registro<input type="date" name="fecha" value="{escape(stamp[:10], quote=True)}" required></label><label>Hora del registro<input type="time" name="hora" step="1" value="{escape(stamp[11:19], quote=True)}" required></label><p class="wide sample-tip">Fecha y hora editables por el administrador. El cambio quedará reflejado en los informes asociados.</p>') if username == ADMIN_USERNAME else (f'<input type="hidden" name="fecha" value="{escape(stamp[:10])}"><input type="hidden" name="hora" value="{escape(stamp[11:])}"><strong class="wide" id="sample-clock">Fecha: {display_co(stamp[:10])} &nbsp; Hora: {display_co(stamp[11:])}</strong><p class="wide sample-tip">Fecha y hora asignadas automáticamente por el sistema.</p>')}
 <script>
 (() => {{
  document.currentScript.closest('form').dataset.clockOffset=Date.parse('{local_timestamp().replace(" ","T")}-05:00')-Date.now();
