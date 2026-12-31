@@ -5917,7 +5917,7 @@ def concrete_page(token, day="", values=None, error="", username="", identifier=
 <script>
 (() => {{
  document.currentScript.closest('form').dataset.clockOffset=Date.parse('{local_timestamp().replace(" ","T")}-05:00')-Date.now();
- if ({json.dumps(identifier is not None)}) return;
+ if ({json.dumps(identifier is not None or username == ADMIN_USERNAME)}) return;
  const fields=document.currentScript.form?.elements || document.currentScript.closest('form').elements;
  const start=performance.now(), base=Date.parse('{stamp.replace(" ","T")}Z');
  function tick(){{
