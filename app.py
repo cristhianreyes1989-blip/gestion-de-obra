@@ -16,7 +16,8 @@ from os import environ
 from threading import BoundedSemaphore
 from secrets import token_bytes, token_urlsafe
 from re import fullmatch
-from sqlite3 import IntegrityError, Row, connect
+from sqlite3 import IntegrityError, Row, OperationalError
+from obra_storage import connect, validate_configuration
 from threading import Lock
 from time import monotonic
 from textwrap import wrap
@@ -3848,7 +3849,7 @@ SAVE_SCRIPT = """  const saveBtn=document.getElementById('guardar'), record=save
         location.replace('/concreto/registros?fecha='+encodeURIComponent(res.headers.get('X-Fecha-Registro') || record.elements.fecha.value)+'&guardado=1');
         return;
       }
-      if(res.status===400 && res.headers.get('Content-Type')?.startsWith('text/plain'))warn('No se guardó. '+await res.text());
+      if([400,503].includes(res.status) && res.headers.get('Content-Type')?.startsWith('text/plain'))warn('No se guardó. '+await res.text());
       else if(res.status===403)warn('No se guardó. Revisa tu sesión y los permisos de tu cuenta.');
       else if(res.status===413)warn('No se guardó. Reduce el tamaño de las fotografías.');
       else warn('No se confirmó el guardado. Consulta el historial antes de volver a enviar.');
@@ -9488,10 +9489,16 @@ class AppHandler(BaseHTTPRequestHandler):
         super().send_error(code,message,explain)
 
     def do_GET(self):
-        self.respond(include_body=True)
+        try:
+            self.respond(include_body=True)
+        except OperationalError:
+            self.send_error(503, "Almacenamiento no disponible. Intenta de nuevo en unos momentos.")
 
     def do_HEAD(self):
-        self.respond(include_body=False)
+        try:
+            self.respond(include_body=False)
+        except OperationalError:
+            self.send_error(503, "Almacenamiento no disponible.")
 
     def session_token(self):
         cookie = SimpleCookie()
@@ -9597,6 +9604,12 @@ class AppHandler(BaseHTTPRequestHandler):
         self.send_page(409, EQUIPMENT[key][0], content)
 
     def do_POST(self):
+        try:
+            self.post_record()
+        except OperationalError:
+            self.send_error(503, "No se confirmó el guardado. Consulta el historial antes de reintentar.")
+
+    def post_record(self):
         path = urlsplit(self.path).path
         modification = fullmatch(r"/concreto/(editar|eliminar)/([0-9]{1,18})", path)
         recording = path == "/concreto/asentamientos" or bool(modification)
@@ -9853,11 +9866,13 @@ class AppHandler(BaseHTTPRequestHandler):
             asynchronous = self.headers.get("X-Registro") == "muestra"
             try:
                 save_sample(form, username, identifier)
-            except (ValueError, InvalidOperation) as error:
-                message = str(error) if isinstance(error, ValueError) else "Ingresa un valor válido de asentamiento."
+            except (ValueError, InvalidOperation, OperationalError) as error:
+                message = (str(error) if isinstance(error, ValueError) else
+                           "No se confirmó el guardado en el almacenamiento. Consulta el historial antes de reintentar."
+                           if isinstance(error, OperationalError) else "Ingresa un valor válido de asentamiento.")
                 if asynchronous:
                     body=message.encode("utf-8")
-                    self.send_response(400)
+                    self.send_response(503 if isinstance(error, OperationalError) else 400)
                     self.send_header("Content-Type","text/plain; charset=utf-8")
                     self.send_header("Content-Length",str(len(body)))
                     self.end_headers()
@@ -10383,12 +10398,14 @@ def main():
     password = environ.get("OBRA_ADMIN_PASSWORD")
     if not 12 <= len(password or "") <= 128:
         raise SystemExit("Configura OBRA_ADMIN_PASSWORD con una contraseña de 12 a 128 caracteres.")
+    validate_configuration()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer((host, port), AppHandler) as server:
         server.accounts = Accounts(admin_password=password)
         init_samples()
         init_equipment()
         init_work()
+        steel_init()
         server.accounts.new_credentials.clear()
         print(f"Gestión de Obra: {PUBLIC_ORIGIN or f'http://{host}:{port}'}", flush=True)
         try:
