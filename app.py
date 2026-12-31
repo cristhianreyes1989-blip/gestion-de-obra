@@ -9001,7 +9001,7 @@ def work_gantt(activities, cuts_by_activity, current):
 
 
 STEEL_DB = DATA_DIR / "acero.sqlite3"
-STEEL_ELEMENTS = ("Cimentación / zapatas", "Vigas de cimentación", "Pedestales", "Columnas", "Pantallas", "Vigas", "Losas y placas", "Escaleras")
+STEEL_ELEMENTS = ("Cimentación / zapatas", "Vigas de cimentación", "Pedestales", "Columnas", "Pantallas", "Vigas", "Losas y placas", "Escaleras", "Muros estructurales")
 STEEL_ITEMS = ("Diámetro y calidad según planos", "Cantidad y distribución de barras", "Separación entre barras y estribos", "Longitud y ubicación de traslapos", "Ganchos, dobleces y anclajes", "Recubrimiento y separadores", "Confinamiento, estribos y amarres", "Limpieza del acero", "Estabilidad de la armadura y distancias a formaleta")
 STEEL_TECH_FIELDS = (
     ("plano_ref", "Plano / detalle estructural", "text"),
@@ -9029,6 +9029,63 @@ STEEL_TECH_FIELDS = (
     ("traslado_detalle", "Detalle de traslado / reubicación", "text"),
 )
 
+STEEL_COMPARISONS = (
+    ("cota", "Cota de nivel (m)", "tolerance"),
+    ("ancho", "Ancho de sección (cm)", "tolerance"),
+    ("alto", "Altura / espesor (cm)", "tolerance"),
+    ("diametro", "Diámetro de acero principal (mm)", "equal"),
+    ("cantidad", "Cantidad de barras principales", "equal"),
+    ("separacion", "Separación de barras (cm)", "tolerance"),
+    ("estribo", "Diámetro de estribos (mm)", "equal"),
+    ("fleje", "Separación de estribos (cm)", "max"),
+    ("traslapo", "Longitud de traslapo (cm)", "min"),
+    ("anclaje", "Longitud de anclaje (cm)", "min"),
+    ("recubrimiento", "Recubrimiento (cm)", "tolerance"),
+    ("superior", "Diámetro acero superior / negativo (mm)", "equal"),
+    ("inferior", "Diámetro acero inferior / positivo (mm)", "equal"),
+    ("refuerzo", "Longitud de refuerzo adicional (cm)", "min"),
+)
+
+def steel_comparison_fields(val):
+    rows = []
+    for key, label, rule in STEEL_COMPARISONS:
+        inputs = []
+        for suffix in ("diseno", "medido", "tol"):
+            if suffix == "tol" and rule != "tolerance":
+                inputs.append("<td>—</td>")
+                continue
+            name = "cmp_" + key + "_" + suffix
+            inputs.append(f'<td><input aria-label="{label} {suffix}" name="{name}" type="number" step="any" value="{val(name)}" style="min-width:90px"></td>')
+        name = "cmp_" + key + "_na"
+        checked = " checked" if val(name) == "1" else ""
+        rows.append(f'<tr><th>{label}</th>{"".join(inputs)}<td><input aria-label="{label} no aplica" type="checkbox" name="{name}" value="1"{checked}></td></tr>')
+    return '<div class="wide table-wrap"><table><thead><tr><th>Control</th><th>Plano</th><th>Medido</th><th>Tolerancia ±</th><th>No aplica</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+
+def steel_evaluate_comparisons(field):
+    from math import isfinite
+    results = []
+    for key, label, rule in STEEL_COMPARISONS:
+        prefix = "cmp_" + key + "_"
+        raw = [field(prefix + x, 40) for x in ("diseno", "medido", "tol")]
+        na = field(prefix + "na", 1) == "1"
+        state = "pendiente"
+        if na:
+            if any(raw):
+                raise ValueError("No marques No aplica si registraste medidas: " + label)
+            state = "na"
+        elif raw[0] and raw[1] and (rule != "tolerance" or raw[2]):
+            try:
+                d, m = [float(x) for x in raw[:2]]
+                t = float(raw[2]) if rule == "tolerance" else 0
+                if not all(isfinite(x) for x in (d,m,t)) or t < 0 or (key != "cota" and min(d,m)<0):
+                    raise ValueError
+            except ValueError:
+                raise ValueError("Medición inválida: " + label)
+            ok = (abs(d-m)<=t+1e-9 if rule=="tolerance" else m==d if rule=="equal" else m>=d if rule=="min" else m<=d)
+            state = "cumple" if ok else "no_cumple"
+        results.append({"item":label,"resultado":state,"diseno":raw[0],"medido":raw[1],"tolerancia":raw[2]})
+    return results
+
 def steel_init():
     with connect(STEEL_DB) as db:
         db.execute("CREATE TABLE IF NOT EXISTS inspections (id INTEGER PRIMARY KEY, day TEXT NOT NULL, username TEXT NOT NULL, element TEXT NOT NULL, axes TEXT NOT NULL, level TEXT NOT NULL, answers TEXT NOT NULL, notes TEXT NOT NULL, corrections TEXT NOT NULL, status TEXT NOT NULL, technical TEXT NOT NULL DEFAULT '{}')")
@@ -9048,6 +9105,8 @@ def steel_page(token, username, saved=False, error="", form=None):
         current = val("item"+str(i))
         opts = ''.join('<option value="%s"%s>%s</option>' % (v,' selected' if current==v else '',label) for v,label in (("","Seleccionar"),("cumple","Cumple"),("no_cumple","No cumple"),("na","No aplica")))
         checks.append('<label class="wide">%s<select name="item%d" required>%s</select></label>' % (item,i,opts))
+    activities, _, _ = work_data()
+    activity_options = select_options("actividad_id", ((str(a["id"]), a["name"]) for a in activities), val("actividad_id"), blank="Sin actividad asociada")
     tech = []
     for key, label, kind in STEEL_TECH_FIELDS:
         typ = "number" if kind == "number" else "text"
@@ -9067,6 +9126,10 @@ def steel_page(token, username, saved=False, error="", form=None):
       '<input type="hidden" name="sesion" value="'+escape(token,quote=True)+'">'
       '<p class="system-stamp">Fecha de inspección: '+display_co(concrete_today())+' · Generada automáticamente por el sistema</p>'
       '<h3 class="wide">1. Identificación del elemento</h3>'
+      '<label>Actividad de obra'+activity_options+'</label>'
+      '<label>Revisión del plano<input name="plano_revision" maxlength="80" value="'+val('plano_revision')+'"></label>'
+      '<label>Tipo de varilla<input name="tipo_varilla" maxlength="120" value="'+val('tipo_varilla')+'" placeholder="Corrugada, lisa, malla, grado"></label>'
+      '<label>Ubicación de traslapos<input name="ubicacion_traslapo" maxlength="180" value="'+val('ubicacion_traslapo')+'"></label>'
       '<label>Elemento<select name="elemento" required>'+options+'</select></label>'
       '<label>Ejes<input name="ejes" maxlength="80" value="'+val("ejes")+'" placeholder="Ej. A1–A3 / 1–2"></label>'
       '<label>Nivel / ubicación<input name="nivel" maxlength="80" value="'+val("nivel")+'"></label>'
@@ -9074,7 +9137,8 @@ def steel_page(token, username, saved=False, error="", form=None):
       '<div class="wide"><h3>3. Control de flejes / estribos</h3></div>'+''.join(tech[7:13])+
       '<div class="wide"><h3>4. Refuerzos, anclajes y recubrimientos</h3></div>'+''.join(tech[13:17])+
       '<div class="wide"><h3>5. Balance de cantidades y traslados</h3><p>Indica la unidad utilizada (kg o unidades) en el campo de cantidades.</p></div>'+''.join(tech[17:])+
-      '<fieldset class="wide sample-group"><legend>6. Verificación técnica contra planos</legend>'+''.join(checks)+'</fieldset>'
+      '<h3 class="wide">6. Comparación dimensional contra planos aprobados</h3><p class="wide">Ingrese tolerancias del proyecto; no se presuponen valores normativos. Marque No aplica únicamente cuando corresponda. El resultado no constituye autorización de fundida.</p>'+steel_comparison_fields(val)+
+      '<fieldset class="wide sample-group"><legend>7. Verificación técnica contra planos</legend>'+''.join(checks)+'</fieldset>'
       '<label class="wide">Observaciones técnicas / diferencias encontradas<textarea name="observaciones" maxlength="3000">'+val("observaciones")+'</textarea></label>'
       '<label class="wide">Correcciones ejecutadas / acciones pendientes<textarea name="correcciones" maxlength="3000">'+val("correcciones")+'</textarea></label>'
       '<div class="wide"><button type="submit">Guardar supervisión técnica</button></div></form></section>'
@@ -9111,8 +9175,18 @@ def save_steel(form, username):
             technical[key]=number
         else:
             technical[key]=value
+    activity_id=field("actividad_id",20)
+    if activity_id:
+        activities, _, _ = work_data()
+        if not any(str(a["id"])==activity_id for a in activities):
+            raise ValueError("Actividad de obra inválida.")
+    for key in ("actividad_id","plano_revision","tipo_varilla","ubicacion_traslapo"):
+        technical[key]=field(key,180)
+    comparisons=steel_evaluate_comparisons(field)
+    technical["comparaciones"]=comparisons
+    answers.extend(comparisons)
     notes,corrections=field("observaciones",3000),field("correcciones",3000)
-    status="NO CUMPLE" if any(x["resultado"]=="no_cumple" for x in answers) else ("PENDIENTE" if any(x["resultado"]=="na" for x in answers) else "CUMPLE")
+    status="NO CUMPLE" if any(x["resultado"]=="no_cumple" for x in answers) else ("PENDIENTE" if any(x["resultado"]=="pendiente" for x in answers) or not technical.get("plano_ref") or not technical.get("tipo_varilla") or not any(x["resultado"]=="cumple" for x in comparisons) else "CUMPLE")
     if technical.get("barra_cantidad_diseno") is not None and technical.get("barra_cantidad_instalada") is not None and technical.get("barra_cantidad_diseno") != "" and technical.get("barra_cantidad_instalada") != "" and technical["barra_cantidad_diseno"] != technical["barra_cantidad_instalada"]:
         status="NO CUMPLE"
     if technical.get("fleje_cantidad_diseno") is not None and technical.get("fleje_cantidad_instalada") is not None and technical.get("fleje_cantidad_diseno") != "" and technical.get("fleje_cantidad_instalada") != "" and technical["fleje_cantidad_diseno"] != technical["fleje_cantidad_instalada"]:
@@ -9190,6 +9264,7 @@ def work_dashboard(token, start, end, saved="", error="", editing=None, values=N
 <a class="card" href="/obra/acabados" style="min-height:auto;background:linear-gradient(110deg,#fff2dd,white);gap:8px">
 <strong style="font-size:1.35rem;color:#9f4000">▦　Inspección de acabados →</strong>
 <span>Revisa ambientes, registra hallazgos y verifica las correcciones.</span></a>
+<a class="card" href="/obra/acero" style="min-height:auto;background:linear-gradient(110deg,#fff2dd,white);gap:8px"><strong style="font-size:1.35rem;color:#9f4000">Supervisión técnica de acero y estructuras →</strong><span>Verifica armaduras, cotas, traslapos y refuerzos contra planos aprobados.</span></a>
 <div class="work-shortcuts report-actions">
 <a href="#actividad-form">Programar actividad</a><a href="#corte-form">Registrar corte</a>
 <a href="#novedad-form">Registrar novedad</a><a href="#informe-obra">Informe ejecutivo</a>
@@ -10348,7 +10423,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 f'<span class="card-copy"><strong>{name}</strong><span>{MODULE_DESCRIPTIONS[route]}</span></span>'
                 f'<span class="card-action">Abrir {name}</span></a>'
                 for route, (name, _) in MODULES.items()
-                if route in allowed and (route in EQUIPMENT_SECTIONS) == inside
+                if route in allowed and route != "/obra/acero" and (route in EQUIPMENT_SECTIONS) == inside
             )
             title = MODULES[EQUIPMENT_HUB][0] if inside else "Panel de trabajo"
             content = f'<nav class="dashboard-grid" aria-label="Módulos">{cards}</nav>'
