@@ -4729,8 +4729,10 @@ def daily_folders(month, reports, manager):
             if stamp:
                 download = f'<a href="{DAILY_PDF}/pdf?fecha={day}">Descargar PDF del {stamp[8:10]}/{stamp[5:7]}/{stamp[:4]} · {stamp[11:16]}</a>'
             generate = ""
-            if manager and count and state != "Generado":
-                generate = f'<a href="/concreto/fundida/pdf?fecha={day}">{"Actualizar" if stamp else "Generar"} informe</a>'
+            if manager and count and stamp:
+                generate = f'<a href="/concreto/fundida/pdf?fecha={day}&amp;solo_descarga=1">Descargar versión técnica actual (sin sustituir el PDF guardado)</a>'
+            elif manager and count:
+                generate = f'<a href="/concreto/fundida/pdf?fecha={day}">Generar informe</a>'
             weekday = ("Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo")[d.weekday()]
             amount = "1 registro" if count==1 else f"{count} registros"
             heading = f"<strong>📁 {weekday} · {d:%d/%m/%Y}</strong>"
@@ -5692,8 +5694,7 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     sector_numbers = {key: n for n, key in enumerate(groups, 1)}
     for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
         location = " · ".join(filter(None, (project, element, area)))
-        sector_title = f"Sector {sector:02d} · Elemento y ejes"
-        diagrams[sector_title] = group[0][1]
+        sector_title = f"Sector {sector:02d} · Consolidado del control"
         sections.append((sector_title, [
             ("Identificación de la fundida", "", location),
             *sector_control_rows(group),
@@ -5702,25 +5703,58 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         sector = sector_numbers[fundida_sector_key(row, metadata)]
         identifier, hour, remision, element, reading, notes, photo, username = row
         metric, unit, _, _ = measurement_settings(metadata)
-        title = f"Sector {sector:02d}  |  Hora: {display_co(hour)}  |  Registro {identifier:05d}"
+        title = f"Registro {identifier:05d} · {display_co(hour)} · Sector {sector:02d}"
+        diagram_meta = dict(metadata)
+        if not diagram_meta.get("tipo_elemento"):
+            diagram_meta["tipo_elemento"] = next((key for key, (label, _) in CONCRETE_ELEMENTS.items()
+                                                     if element.casefold() == label.casefold()), "otro")
+        diagrams[title] = diagram_meta
         classification = concrete_comparison(reading, metadata)
         card_statuses[title] = (classification, metric, measured_label(reading, metadata), metadata.get("marca_foto") or {
             f"Extensión · Diámetro {i}": (metadata.get(f"linea{i}"),diameter_label(metadata,i)) for i in (1,2)})
-        concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), ("", ""))[0]
-        details = [concrete_type]
-        details.extend(f"{label}: {value}" for label, value in (
-            ("Remisión", remision), ("Bache", metadata.get("lote")), ("Mezcla", metadata.get("mezcla")), ("Resistencia de diseño", metadata.get("resistencia")),
+        concrete_type = CONCRETE_TYPES.get(metadata.get("tipo_concreto"), (metadata.get("tipo_concreto") or "", ""))[0]
+        axes = [metadata[key] for key in ("eje_alfabetico", "eje_numerico") if metadata.get(key)]
+        if metadata.get("ejes_viga"):
+            axes = [metadata["ejes_viga"]]
+        if metadata.get("columna"):
+            axes.append(metadata["columna"])
+        if metadata.get("pantalla_codigo"):
+            axes.append("Pantalla " + metadata["pantalla_codigo"])
+        if metadata.get("nivel_muestra"):
+            axes.append("Nivel " + metadata["nivel_muestra"])
+        # Use the resistance snapshotted in this record, never today's mix design.
+        resistance = metadata.get("resistencia") or ""
+        if not resistance and metadata.get("fc_mpa"):
+            resistance = str(metadata["fc_mpa"]) + " MPa"
+        rows = [
+            ("Identificación del elemento", "", element or "Sin identificar"),
+            ("Ejes y localización", "", " / ".join(axes) or "Sin ejes consignados"),
+            ("Tipo de concreto", "", concrete_type or "Sin tipo consignado"),
+            ("Resistencia de diseño", "", resistance or "No consignada en el registro"),
+            ("Código del diseño", "", metadata.get("mezcla") or "Sin diseño consignado"),
+            ("Remisión", "", remision or "Sin remisión consignada"),
+        ]
+        additional_identity = (
+            ("Cliente", metadata.get("cliente")), ("Obra", metadata.get("obra")),
+            ("Frente", metadata.get("frente")), ("Bache", metadata.get("lote")),
             ("Descarga", metadata.get("vehiculo_descarga")), ("Volumen (m³)", metadata.get("volumen")),
             ("Punto de muestreo", metadata.get("punto_muestreo")), ("Hora de muestreo", metadata.get("hora_muestreo")),
-        ) if value)
-        rows = [("Trazabilidad de la mezcla", "", " · ".join(filter(None, details)))] if any(details) else []
+        )
+        details = " · ".join(f"{label}: {value}" for label,value in additional_identity if value)
+        if details:
+            rows.append(("Trazabilidad de la mezcla", "", details))
         if calculation := extension_calculation(reading, metadata):
             rows.append(("Extensión promedio", "", calculation))
-        if metadata.get("lectura_verificada") == "si":
+        if metadata.get("lectura_verificada") == "si" and metadata.get("escala_mm") in TAPE_MARKS:
             rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
                          + TAPE_MARKS[metadata["escala_mm"]] + "."))
+        tests = additional_test_results(metadata)
+        if tests:
+            rows.extend((label, "", value) for label, value in tests)
+            rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
+                         "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
         criterion = daily_assessment(reading, metadata)
-        rows.append(("Concepto de consistencia", "", criterion))
+        rows.append(("Concepto técnico de consistencia", "", criterion))
         if classification == "Fuera del intervalo":
             follow_up_record = ("Contrastar la hora de muestreo con la de mezclado y conciliar el agua dosificada con la humedad de los agregados y el registro de aditivos. "
                                 "Vincular a la remisión el resultado de la verificación y la decisión del responsable de calidad.")
@@ -5748,11 +5782,6 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         )))
         if conditions:
             rows.append(("Condiciones observadas", "", conditions))
-        tests = additional_test_results(metadata)
-        if tests:
-            rows.extend((label, "", value) for label, value in tests)
-            rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
-                         "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
         for message in sample_alerts(metadata):
             rows.append(("Alerta de resistencia", "", message))
         sample = " · ".join(filter(None, (metadata.get("codigo_muestra"), f"{metadata['cantidad_muestras']} muestras" if metadata.get("cantidad_muestras") else "", metadata.get("especimenes"))))
@@ -7754,18 +7783,18 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         accent = "0.66 0.26 0.02"
         # Helvetica WinAnsi advances, in thousandths of an em, at 10 pt.
         advances = (761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 761, 556, 761, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 761, 611, 761, 761, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 761, 500, 667, 278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500)
-        def lines(text):
+        def lines(text, limit=51100):
             line, used = "", 0
             for word in text.replace("″", '"').split():
                 widths = [advances[n] for n in word.encode("cp1252","replace")]
-                if line and used+278+sum(widths)>51100:
-                    yield line, (51100-used)/100/max(1,line.count(" ")) if " " in line else 0
+                if line and used+278+sum(widths)>limit:
+                    yield line, (limit-used)/100/max(1,line.count(" ")) if " " in line else 0
                     line, used = "", 0
                 if line:
                     line += " "
                     used += 278
                 for char,width in zip(word,widths):
-                    if used+width>51100:
+                    if used+width>limit:
                         yield line, 0
                         line, used = "", 0
                     line += char
@@ -7790,6 +7819,75 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             height = evidence_height(photos)
             panels = location_panels(diagrams[title]) if diagrams and title in diagrams else []
             panel_size = 145 if len(panels)==1 and len(panels[0][1])<=1 else PLAN_HEIGHT
+            if status:
+                # The chronological record is a single clearly identified technical ficha.
+                # Keep the header, data and first drawing together where feasible.
+                identity_labels = {"Identificación del elemento", "Ejes y localización",
+                                   "Tipo de concreto", "Resistencia de diseño",
+                                   "Código del diseño", "Remisión", "Trazabilidad de la mezcla"}
+                identity = [(label,value) for label,_,value in rows if label in identity_labels]
+                technical = [(label,value) for label,_,value in rows if label not in identity_labels]
+                height = min(height, (245, 220, 270, 340)[len(photos)-1]) if photos else 0
+                identity_height = sum(15 + 12*max(0,len(list(lines(value,35200)))-1) for label,value in identity)
+                minimum = 55 + identity_height + (panel_size+20 if panels else 0)
+                full_opening = minimum + (height+24 if photos else 0) + 50
+                if y - min(full_opening, 650) < 62 and y < 690:
+                    start_page()
+                commands.append(f"{heading} rg 40 {y-23} 515 23 re f".encode())
+                commands.append(pdf_text(48,y-15,title,12,"F2",accent))
+                y -= 23
+                value = measured.replace("″", '"')
+                alert = "ALERTA · " if status=="Fuera del intervalo" else ""
+                commands.append(pdf_text(48,y-13,f"{metric} · {value}    /    {alert}{status}",11,"F2",color_for_result(status)))
+                y -= 24
+
+                def subheading(label, following=16):
+                    nonlocal y
+                    room(20+following)
+                    commands.append(f"{heading} rg 40 {y-18} 515 18 re f".encode())
+                    commands.append(pdf_text(48,y-12,label,9,"F2",accent))
+                    y -= 18
+
+                def data_row(label,value,index):
+                    nonlocal y
+                    value_lines = [line for part in value.splitlines() or [""] for line,_ in lines(part,35200)] or [""]
+                    label_lines = [line for line,_ in lines(label,14000)] or [""]
+                    total = max(len(value_lines),len(label_lines))
+                    if total <= 40:
+                        room(total*12+5)
+                    offset = 0
+                    while offset < total:
+                        room(17)
+                        count = min(total-offset,max(1,int((y-62-5)//12)))
+                        row_height = count*12+5
+                        if index % 2 == 0:
+                            commands.append(f"{alternate} rg 40 {y-row_height} 515 {row_height} re f".encode())
+                        for x,content,font in ((48,label_lines,"F2"),(196,value_lines,"F1")):
+                            for pos,line in enumerate(content[offset:offset+count]):
+                                commands.append(pdf_text(x,y-11-pos*12,line,9,font,ink))
+                        y -= row_height
+                        commands.append(f"{border} RG .35 w 40 {y} m 555 {y} l S".encode())
+                        offset += count
+
+                subheading("IDENTIFICACIÓN Y TRAZABILIDAD")
+                for index,(label,value) in enumerate(identity):
+                    data_row(label,value,index)
+                y -= 7
+                if panels:
+                    subheading("ELEMENTO ESTRUCTURAL Y EJES",panel_size)
+                    for panel in panels:
+                        room(panel_size)
+                        commands.extend(location_drawing(y,panel_size,*panel))
+                        y -= panel_size+5
+                if photos:
+                    subheading("EVIDENCIA FOTOGRÁFICA DE LOS ENSAYOS",height)
+                    draw_evidence(photos,height,mark,measured,status)
+                    y -= 7
+                subheading("EVALUACIÓN TÉCNICA Y SEGUIMIENTO",30)
+                for index,(label,value) in enumerate(technical):
+                    data_row(label,value,index)
+                y -= 13
+                continue
             minimum = 85 + (height+24 if photos else 0) + (panel_size if panels else 0)
             if title=="Seguimiento y cierre":
                 minimum += 115
@@ -10371,13 +10469,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 with connect(SAMPLES_DB) as db:
                     version = daily_revision(db,day)
                 report = fundida_report(day, username, origin)
-                if report and include_body:
+                if report and include_body and query.get("solo_descarga") != ["1"]:
                     with connect(SAMPLES_DB) as db:
                         db.execute("BEGIN IMMEDIATE")
                         if version != daily_revision(db,day):
                             self.send_error(409,"Los registros cambiaron. Genera de nuevo el informe.")
                             return
-                        db.execute("INSERT OR REPLACE INTO daily_reports(day,revision,issued,pdf) VALUES(?,?,?,?)",
+                        # Preserve previously issued reports byte-for-byte. New downloads
+                        # are rendered from the current records, but never replace an archive.
+                        db.execute("""INSERT INTO daily_reports(day,revision,issued,pdf) VALUES(?,?,?,?)
+                                      ON CONFLICT(day) DO UPDATE SET revision=excluded.revision,
+                                          issued=excluded.issued,pdf=excluded.pdf
+                                      WHERE daily_reports.issued IS NULL OR daily_reports.pdf IS NULL OR length(daily_reports.pdf)=0""",
                                    (day,version,local_timestamp(),report))
                 if report is None:
                     title = "Informe diario de fundida"
