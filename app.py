@@ -5592,31 +5592,85 @@ CLAIM_JS = r"""<script>
 </script>
 """
 
+# The numbers below are report reference values, not a contractual specification.
+# ACI 301-20 / ACI 305.1-14: 35 °C at discharge for general hot-weather work.
+# The 30 °C alert and 10 °C cold screening are conservative internal review triggers.
+FUNDIDA_TEMP_LIMIT = Decimal("35")
+FUNDIDA_TEMP_WARNING = Decimal("30")
+FUNDIDA_TEMP_COLD_REVIEW = Decimal("10")
+TEMP_COLORS = {"Cumple referencia máxima": "0.05 0.44 0.24",
+               "Alerta preventiva": "0.65 0.35 0.02",
+               "No cumple referencia máxima": "0.73 0.06 0.11",
+               "Sin lectura válida": "0.24 0.30 0.37"}
+
+
+def temperature_assessment(meta):
+    raw = meta.get("temperatura_concreto")
+    if raw is None or str(raw).strip() == "":
+        if not meta.get("foto_temperatura"):
+            return None
+        return ("Sin lectura válida", "Sin lectura numérica",
+                "Hay evidencia fotográfica, pero no un valor registrado. Transcribir y verificar la lectura original antes de clasificarla.", None)
+    try:
+        value = Decimal(str(raw).replace(",", "."))
+        if not value.is_finite():
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        return ("Sin lectura válida", str(raw),
+                "El valor consignado no permite una evaluación numérica. Verificar con el registro original.", None)
+    shown = f"{value:.1f} °C"
+    margin = FUNDIDA_TEMP_LIMIT-value
+    if value > FUNDIDA_TEMP_LIMIT:
+        status = "No cumple referencia máxima"
+        meaning = (f"Supera en {-margin:.1f} °C el máximo de referencia de 35 °C. "
+                   "La mayor velocidad de hidratación puede reducir el tiempo de colocación y favorecer pérdida de consistencia, secado superficial y juntas frías. "
+                   "Escalar al responsable técnico y verificar la especificación de obra, validez de la lectura y medidas de control antes de decidir la aceptación.")
+    elif value >= FUNDIDA_TEMP_WARNING:
+        status = "Alerta preventiva"
+        meaning = (f"Cumple el máximo térmico de referencia (35 °C); margen {margin:.1f} °C. Alcanza el umbral preventivo interno de 30 °C. "
+                   "Controlar tiempo de mezclado/descarga, pérdida de consistencia y evaporación; planificar protección y curado oportuno. "
+                   "La decisión depende de la especificación y las condiciones reales.")
+    elif value < FUNDIDA_TEMP_COLD_REVIEW:
+        status = "Alerta preventiva"
+        meaning = (f"Cumple el máximo de referencia de 35 °C, pero es inferior al umbral interno de revisión por frío de 10 °C. "
+                   "Verificar el mínimo correspondiente al elemento y plan de protección; la baja temperatura puede retardar la hidratación. "
+                   "No se clasifica como rechazo sin criterio particular.")
+    else:
+        status = "Cumple referencia máxima"
+        meaning = (f"Cumple el máximo de referencia de 35 °C; margen {margin:.1f} °C, sin activar las alertas internas. "
+                   "Mantener control de colocación, exposición y curado. La lectura corresponde al momento del ensayo y no acredita la temperatura posterior.")
+    return status, shown, meaning, value
+
+
 def daily_assessment(reading, meta):
     metric, unit = measurement_settings(meta)[:2]
     value = measurement_value(reading, meta)
-    if concrete_comparison(reading, meta) == "Sin criterio comparable":
-        return (f"Se midió un valor de {metric.lower()} de {value:.2f} {unit}. "
-                "El registro carece de un intervalo de aceptación válido. La clasificación queda pendiente.")
+    cls = concrete_comparison(reading, meta)
+    noun = "Extensión" if measurement_method(meta) == "expansion" else "Asentamiento"
+    if cls == "Sin criterio comparable":
+        return (f"{noun} medido: {value:.2f} {unit}. No existe intervalo de aceptación comparable en el registro. "
+                "Conciliar la ficha de mezcla y la especificación antes de emitir conformidad.")
     target, tol = (measurement_value(meta[k],meta) for k in ("objetivo","tolerancia"))
     low, high = max(Decimal(0),target-tol),target+tol
     delta = value-target
-    comparison = ("coincide con el objetivo" if not delta else
-                  f"se sitúa {abs(delta):.2f} {unit} por {'encima' if delta>0 else 'debajo'} del objetivo")
-    noun = "La expansión" if measurement_method(meta)=="expansion" else "El asentamiento"
-    base = (f"{noun} de {value:.2f} {unit} {comparison} de {target:.2f} {unit}. "
-            f"Con la tolerancia de ±{tol:.2f} {unit}, el intervalo aplicable es de {low:.2f} a {high:.2f} {unit}. ")
+    base = (f"{noun}: {value:.2f} {unit}; objetivo {target:.2f} {unit}; tolerancia ±{tol:.2f} {unit}; "
+            f"intervalo {low:.2f} a {high:.2f} {unit}; desviación {delta:+.2f} {unit}. ")
+    expansion = measurement_method(meta) == "expansion"
     if low<=value<=high:
         margin = min(value-low,high-value)
-        edge = "inferior" if value-low<high-value else "superior"
-        if not margin:
-            base += f"El resultado coincide con el límite {edge} incluido en el intervalo. " if tol else "La tolerancia registrada es cero. "
-        elif delta:
-            base += f"El margen hasta el límite {edge} es de {margin:.2f} {unit}. "
-        return base+ACCEPTANCE_TEXT
-    if value<low:
-        return base+f"El resultado queda {low-value:.2f} {unit} por debajo del mínimo. La movilidad medida es inferior a la especificada para esta mezcla."
-    return base+f"El resultado supera el máximo en {value-high:.2f} {unit}. La mayor fluidez observada por sí sola no permite atribuir la desviación a un exceso de agua."
+        base += ("Cumple numéricamente el criterio registrado. " +
+                 ("Resultado en el límite inclusivo. " if margin == 0 else f"Margen al límite más próximo: {margin:.2f} {unit}. "))
+    elif value<low:
+        base += (f"No cumple: {low-value:.2f} {unit} por debajo del mínimo. "
+                 + ("La extensión reducida puede limitar el flujo y llenado; verificar estabilidad y requisitos del sistema. " if expansion else
+                    "La menor movilidad puede dificultar la colocación y compactación; evaluar riesgo de vacíos o falta de llenado. "))
+    else:
+        base += (f"No cumple: {value-high:.2f} {unit} por encima del máximo. "
+                 "La movilidad elevada exige revisar estabilidad, segregación o exudación y verificar dosificación; no demuestra exceso de agua por sí sola. ")
+    if fundida_field_finding(meta):
+        base += "Existe una incidencia visual o de ejecución registrada; la comparación numérica no cierra la evaluación. Verificar validez del ensayo y repetir cuando proceda según el método. "
+    return base + ("La extensión caracteriza la capacidad de flujo, no acredita por sí sola estabilidad, capacidad de paso ni resistencia." if expansion else
+                   "El asentamiento caracteriza la consistencia del concreto fresco; no determina por sí solo relación agua/cemento, resistencia ni aceptación estructural.")
 
 
 def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
@@ -5629,6 +5683,12 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         return None
     entries = [(row[:-1], json.loads(row[-1])) for row in records]
     ratings = [concrete_comparison(row[4], metadata) for row, metadata in entries]
+    thermal = [temperature_assessment(meta) for _, meta in entries]
+    thermal_valid = [item for item in thermal if item and item[3] is not None]
+    thermal_counts = {state: sum(item[0] == state for item in thermal_valid) for state in TEMP_COLORS}
+    thermal_missing = sum(item is not None and item[3] is None for item in thermal)
+    thermal_fail = thermal_counts["No cumple referencia máxima"]
+    thermal_alert = thermal_counts["Alerta preventiva"]
     readings = {}
     for row, metadata in entries:
         readings.setdefault(measurement_method(metadata), []).append(measurement_value(row[4], metadata))
@@ -5654,14 +5714,21 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     groups = {}
     for entry in entries:
         groups.setdefault(fundida_sector_key(*entry), []).append(entry)
-    summary.append(("Base de evaluación", "", "Cada lectura se contrasta con el objetivo y la tolerancia de su registro. El asentamiento y la expansión se presentan por separado. Los promedios por diseño son descriptivos y la revisión de conformidad se realiza por lectura."))
+    summary.append(("Base de evaluación", "", "Comparación individual con el objetivo y la tolerancia registrados (límites incluidos); los resultados de asentamiento y extensión no se mezclan. La clasificación numérica no equivale a aceptación estructural."))
     inside = ratings.count("Dentro del intervalo")
     outside = ratings.count("Fuera del intervalo")
     missing = ratings.count("Sin criterio comparable")
     if outside:
-        summary.append(("Resultado del control de consistencia", "",
-                        f"Se detectaron desviaciones en {outside} de las {inside + outside} mediciones comparables. "
-                        "El detalle por sector identifica los registros que requieren revisión."))
+        summary.append(("Resultado de consistencia", "",
+                        f"{outside} de {inside + outside} mediciones comparables fuera del intervalo. Las remisiones afectadas se individualizan en las fichas y el cierre técnico."))
+    if thermal_valid:
+        temperatures = [item[3] for item in thermal_valid]
+        summary.append(("Control térmico", "",
+            f"{len(thermal_valid)} de {len(entries)} registros con temperatura numérica; intervalo observado {min(temperatures):.1f} a {max(temperatures):.1f} °C. "
+            f"Cumple referencia máxima sin alerta interna: {thermal_counts['Cumple referencia máxima']}; alerta preventiva: {thermal_alert}; supera 35 °C: {thermal_fail}. "
+            f"Lecturas sin dato válido: {thermal_missing}."))
+    elif thermal_missing:
+        summary.append(("Control térmico", "", f"{thermal_missing} registros con evidencia o datos no evaluables. No es posible emitir comparación térmica numérica."))
     photo_count = sum(any(source for _, _, source in sample_photos(row[6], meta))
                       for row, meta in entries)
     field_count = sum(bool(fundida_field_finding(meta)) for _, meta in entries)
@@ -5674,7 +5741,8 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
                     f"Registros con remisión, diseño o localización pendiente: {traceability_missing}."))
     priorities = []
     for count, label in ((outside, "desviaciones del intervalo"), (field_count, "incidencias de campo"),
-                         (missing, "resultados sin criterio comparable")):
+                         (missing, "resultados sin criterio comparable"), (thermal_fail, "lecturas por encima de 35 °C"),
+                         (thermal_alert, "alertas térmicas preventivas"), (thermal_missing, "lecturas térmicas pendientes")):
         if count:
             priorities.append(f"{label.capitalize()}: {count}.")
     summary.append(("Prioridades para dirección de obra", "", " ".join(priorities) or
@@ -5682,9 +5750,9 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     sections = [
         ("01 · Resumen ejecutivo de la fundida", summary),
         ("02 · Alcance y método de evaluación", [
-            ("Objeto", "", "Documentar el control de concreto fresco de la jornada y vincular cada resultado con el sector, el diseño, la evidencia disponible y el registro de obra."),
-            ("Criterio de evaluación", "", "La desviación es el valor medido menos el objetivo. Los límites se obtienen aplicando la tolerancia consignada al objetivo, con límite inferior mínimo igual a cero. Los límites forman parte del intervalo."),
-            ("Alcance de los resultados", "", "Las comparaciones corresponden a la consistencia del concreto fresco. Las lecturas de aire y temperatura se presentan como datos de campo. El informe no emite una aceptación estructural ni resultados de resistencia a compresión."),
+            ("Consistencia", "", "NTC 396 (asentamiento) o NTC 5222 (extensión, según el registro). Desviación = lectura menos objetivo. Una medición fuera de rango o con incidencia requiere revisión de la remisión. ASTM C143/C143M: la consistencia de campo no permite deducir directamente la resistencia."),
+            ("Alcance", "", "El aire y otros ensayos se reportan según lo consignado; su conformidad requiere especificación particular. La resistencia especificada es la del diseño, no un resultado de compresión."),
+            *([("Temperatura y control en clima cálido", "", "NTC 3357 / ASTM C1064: medición puntual de temperatura. ACI 301-20 y ACI 305.1-14: 35 °C como máximo de referencia a la descarga para concreto de aplicación general en clima cálido (no concreto masivo). NSR-10 C.5.12 y C.5.13: controlar condiciones de producción, colocación, protección y curado. Alertas internas propuestas: desde 30 °C y por debajo de 10 °C; no son límites normativos. Prevalece la especificación aprobada del proyecto y el momento de ensayo debe verificarse.")] if any(thermal) else []),
         ]),
     ]
     cards = {}
@@ -5692,13 +5760,12 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     previous = {}
     diagrams = {}
     sector_numbers = {key: n for n, key in enumerate(groups, 1)}
+    sector_rows = []
     for sector, ((project, element, area), group) in enumerate(groups.items(), 1):
         location = " · ".join(filter(None, (project, element, area)))
-        sector_title = f"Sector {sector:02d} · Consolidado del control"
-        sections.append((sector_title, [
-            ("Identificación de la fundida", "", location),
-            *sector_control_rows(group),
-        ]))
+        details = sector_control_rows(group)
+        sector_rows.append((f"Sector {sector:02d} · {location}", "", " ".join(value for _,_,value in details)))
+    sections.append(("03 · Consolidado por sector", sector_rows))
     for row, metadata in entries:
         sector = sector_numbers[fundida_sector_key(row, metadata)]
         identifier, hour, remision, element, reading, notes, photo, username = row
@@ -5748,16 +5815,19 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         if metadata.get("lectura_verificada") == "si" and metadata.get("escala_mm") in TAPE_MARKS:
             rows.append(("Método de lectura", "", "Estimación confirmada en campo. Referencia del flexómetro de "
                          + TAPE_MARKS[metadata["escala_mm"]] + "."))
-        tests = additional_test_results(metadata)
-        if tests:
-            rows.extend((label, "", value) for label, value in tests)
-            rows.append(("Alcance de ensayos complementarios", "", "Resultados de campo registrados para trazabilidad. "
-                         "Su evaluación requiere el criterio particular aplicable a cada ensayo."))
         criterion = daily_assessment(reading, metadata)
         rows.append(("Concepto técnico de consistencia", "", criterion))
+        temp = temperature_assessment(metadata)
+        if temp:
+            temp_state, temp_shown, temp_concept, _ = temp
+            rows.append(("Temperatura · " + temp_state, "", temp_shown + " | " + temp_concept))
+        tests = [(label, value) for label,value in additional_test_results(metadata)
+                 if label != "Temperatura del concreto (°C)"]
+        if tests:
+            rows.extend((label, "", str(value)) for label, value in tests)
         if classification == "Fuera del intervalo":
-            follow_up_record = ("Contrastar la hora de muestreo con la de mezclado y conciliar el agua dosificada con la humedad de los agregados y el registro de aditivos. "
-                                "Vincular a la remisión el resultado de la verificación y la decisión del responsable de calidad.")
+            follow_up_record = ("Verificar representatividad de la muestra, ejecución del ensayo, tiempo desde mezclado, humedad de agregados, agua efectiva y dosificación de aditivos. "
+                                "No corregir con agua sin procedimiento y autorización documentados. Conciliar la remisión y registrar la decisión del responsable de calidad.")
         elif classification == "Sin criterio comparable":
             follow_up_record = ("Completar el criterio aplicable con los documentos del proyecto y dejar trazabilidad "
                                 "de la fuente antes de cerrar la evaluación.")
@@ -5804,6 +5874,16 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
         ]
         sections.append((title, rows))
     follow_up = fundida_follow_up(entries, ratings)
+    for state, label in (("No cumple referencia máxima", "Desviaciones térmicas"),
+                         ("Alerta preventiva", "Control térmico preventivo"),
+                         ("Sin lectura válida", "Temperatura pendiente")):
+        affected = [f"{row[2] or 'Registro '+str(row[0])} ({row[1]} · {item[1]})"
+                    for (row, _), item in zip(entries,thermal) if item and item[0]==state]
+        if affected:
+            guidance = ("Verificar punto de ensayo, especificación aprobada y decisión técnica antes de la aceptación." if state == "No cumple referencia máxima" else
+                        "Revisar exposición, tiempos, condiciones de colocación y protección/curado." if state == "Alerta preventiva" else
+                        "Conciliar la evidencia con la lectura original; no emitir conformidad sin dato válido.")
+            follow_up.append((label,"","; ".join(affected)+". "+guidance))
     if traceability_missing:
         identifiers = [f"{row[0]:05d}" for row, meta in entries if not row[2] or not meta.get("mezcla") or not
                        any(meta.get(key) for key in SAMPLE_LOCATION_FIELDS)]
@@ -5825,7 +5905,9 @@ def fundida_report(day, issued_by="", origin=PUBLIC_ORIGIN):
     sections.extend([
         ("Conclusión técnica de la jornada", [
             ("Consistencia del concreto fresco", "", conclusion),
-            ("Interpretación", "", "La evaluación describe la consistencia en el punto y momento de muestreo. La verificación de la resistencia a compresión requiere los resultados de ensayo a las edades especificadas y su correspondencia con los elementos fundidos."),
+            *([("Temperatura del concreto", "", f"{thermal_fail} lecturas superan el máximo térmico de referencia, {thermal_alert} requieren vigilancia preventiva y {thermal_counts['Cumple referencia máxima']} permanecen dentro de la referencia sin alerta interna. "
+                f"La cobertura térmica fue {len(thermal_valid)}/{len(entries)}; no extrapolar a registros sin ensayo.")] if any(thermal) else []),
+            ("Alcance de la decisión", "", "La evidencia permite sustentar los resultados puntuales de concreto fresco y priorizar verificaciones. La aceptación definitiva corresponde al responsable facultado, con la especificación, trazabilidad y resultados de resistencia a las edades previstas."),
         ]),
         ("Seguimiento y cierre", follow_up),
     ])
@@ -7661,16 +7743,16 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
 
         return x + (max_width-drawn_w)/2, bottom, drawn_w, drawn_h
 
-    def draw_evidence(photos, height, mark, measured, status):
+    def draw_evidence(photos, height, mark, measured, status, left_edge=40, total_width=515, daily_grid=False):
         nonlocal y
-        commands.append(f"{alternate} rg 40 {y-height} 515 {height} re f".encode())
+        commands.append(f"{alternate} rg {left_edge} {y-height} {total_width} {height} re f".encode())
         for index, (label, photo, href) in enumerate(photos):
-            column_width = 515 / len(photos)
-            x, top, cell_height = 40 + index * column_width, y, height
+            column_width = total_width / len(photos)
+            x, top, cell_height = left_edge + index * column_width, y, height
             if len(photos) == 4:
-                column_width, cell_height = 515 / 2, height / 2
-                x, top = 40 + (index % 2) * column_width, y - (index // 2) * cell_height
-            elif stack_secondary(photos):
+                column_width, cell_height = total_width / 2, height / 2
+                x, top = left_edge + (index % 2) * column_width, y - (index // 2) * cell_height
+            elif not daily_grid and stack_secondary(photos):
                 if index == 0:
                     column_width = 312
                 else:
@@ -7678,14 +7760,17 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
                     x, top = 352, y - (index - 1) * cell_height
             line, caption = mark.get(label, (None,"")) if isinstance(mark,dict) else ((mark,measured) if label == "Foto de asentamiento" else (None,""))
             heading_text = label if not caption or label=="Foto de asentamiento" else label.replace("Extensión · ","") + " · " + caption
-            commands.append(pdf_text(x + 9, top - 14, heading_text, 9, "F2"))
+            if daily_grid:
+                heading_text = heading_text.replace("Foto de asentamiento", "Asentamiento").replace("Foto de temperatura", "Temperatura").replace("Foto del contenido de aire", "Contenido de aire").replace("Foto de extensión", "Extensión")
+            commands.append(pdf_text(x + 8, top - 13, heading_text, 8 if daily_grid else 9, "F2"))
             image_height = min(cell_height - 27, (column_width - 16) * photo[2] / photo[1])
             base = top - cell_height + 7 + (cell_height - 27 - image_height) / 2
             left, bottom, w, h = add_page_image(photo, x + 8, base, column_width - 16, cell_height - 27)
             if href:
                 photo_links.setdefault(len(pages), []).append((left, bottom, left+w, bottom+h, href))
-                commands.append(pdf_text(x + column_width - 46, top - 14, "Ampliar", 8, "F2", PLAN_ORANGE))
-                photo_links[len(pages)].append((x+column_width-49, top-18, x+column_width-4, top-3, href))
+                if not daily_grid or column_width >= 150:
+                    commands.append(pdf_text(x + column_width - 40, top - 13, "Ampliar", 7 if daily_grid else 8, "F2", PLAN_ORANGE))
+                    photo_links[len(pages)].append((x+column_width-43, top-18, x+column_width-4, top-3, href))
             if line:
                 a, b, c, d = [int(n)/10000 for n in line.split(",")]
                 x1, x2 = left + a*w, left + c*w
@@ -7785,7 +7870,7 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
         advances = (761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 761, 278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 761, 556, 761, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 761, 611, 761, 761, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 761, 500, 667, 278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500)
         def lines(text, limit=51100):
             line, used = "", 0
-            for word in text.replace("″", '"').split():
+            for word in re.findall(r"\d{2}:\d{2}\s+[ap]\.m\.?|[^\s]+", text.replace("″", '"')):
                 widths = [advances[n] for n in word.encode("cp1252","replace")]
                 if line and used+278+sum(widths)>limit:
                     yield line, (limit-used)/100/max(1,line.count(" ")) if " " in line else 0
@@ -7802,126 +7887,195 @@ def checklist_pdf(equipment, identifier, sections, cards=None, matrix_sections=(
             if line:
                 yield line, 0
 
+        bottom = 62
+        title = ""
+        active_record = False
+
         def room(height):
             nonlocal y
-            if y-height < 62:
-                start_page()
-                commands.append(pdf_text(42,y-10,title+"  /  continuación",9,"F2",accent))
-                y -= 21
-
-        bare = {"Jornada","Objeto","Criterio de evaluación","Alcance de los resultados","Base de evaluación",
-                "Cobertura de la evaluación","Concepto de consistencia","Interpretación","Interpretación y seguimiento",
-                "Consistencia del concreto fresco","Revisión de la jornada","Resultados por diseño y método",
-                "Identificación de la fundida","Trazabilidad de la mezcla","Resultado del control de consistencia"}
-        for title, rows in sections:
-            status,metric,measured,mark = card_statuses.get(title,("", "", "", None))
-            photos = cards.get(title,[])
-            height = evidence_height(photos)
-            panels = location_panels(diagrams[title]) if diagrams and title in diagrams else []
-            panel_size = 145 if len(panels)==1 and len(panels[0][1])<=1 else PLAN_HEIGHT
-            if status:
-                # The chronological record is a single clearly identified technical ficha.
-                # Keep the header, data and first drawing together where feasible.
-                identity_labels = {"Identificación del elemento", "Ejes y localización",
-                                   "Tipo de concreto", "Resistencia de diseño",
-                                   "Código del diseño", "Remisión", "Trazabilidad de la mezcla"}
-                identity = [(label,value) for label,_,value in rows if label in identity_labels]
-                technical = [(label,value) for label,_,value in rows if label not in identity_labels]
-                height = min(height, (245, 220, 270, 340)[len(photos)-1]) if photos else 0
-                identity_height = sum(15 + 12*max(0,len(list(lines(value,35200)))-1) for label,value in identity)
-                minimum = 55 + identity_height + (panel_size+20 if panels else 0)
-                full_opening = minimum + (height+24 if photos else 0) + 50
-                if y - min(full_opening, 650) < 62 and y < 690:
-                    start_page()
-                commands.append(f"{heading} rg 40 {y-23} 515 23 re f".encode())
-                commands.append(pdf_text(48,y-15,title,12,"F2",accent))
-                y -= 23
-                value = measured.replace("″", '"')
-                alert = "ALERTA · " if status=="Fuera del intervalo" else ""
-                commands.append(pdf_text(48,y-13,f"{metric} · {value}    /    {alert}{status}",11,"F2",color_for_result(status)))
+            if y-height >= bottom:
+                return
+            start_page()
+            if title:
+                if active_record:
+                    commands.append(f"{heading} rg 40 {y-20} 515 20 re f".encode())
+                commands.append(pdf_text(48,y-13,title+"  /  continuación",9,"F2",accent))
                 y -= 24
 
-                def subheading(label, following=16):
-                    nonlocal y
-                    room(20+following)
-                    commands.append(f"{heading} rg 40 {y-18} 515 18 re f".encode())
-                    commands.append(pdf_text(48,y-12,label,9,"F2",accent))
-                    y -= 18
+        def heading_bar(label):
+            nonlocal y
+            commands.append(f"{heading} rg 40 {y-17} 515 17 re f".encode())
+            commands.append(pdf_text(48,y-12,label,9,"F2",accent))
+            y -= 17
 
-                def data_row(label,value,index):
-                    nonlocal y
-                    value_lines = [line for part in value.splitlines() or [""] for line,_ in lines(part,35200)] or [""]
-                    label_lines = [line for line,_ in lines(label,14000)] or [""]
-                    total = max(len(value_lines),len(label_lines))
-                    if total <= 40:
-                        room(total*12+5)
-                    offset = 0
-                    while offset < total:
-                        room(17)
-                        count = min(total-offset,max(1,int((y-62-5)//12)))
-                        row_height = count*12+5
-                        if index % 2 == 0:
-                            commands.append(f"{alternate} rg 40 {y-row_height} 515 {row_height} re f".encode())
-                        for x,content,font in ((48,label_lines,"F2"),(196,value_lines,"F1")):
-                            for pos,line in enumerate(content[offset:offset+count]):
-                                commands.append(pdf_text(x,y-11-pos*12,line,9,font,ink))
-                        y -= row_height
-                        commands.append(f"{border} RG .35 w 40 {y} m 555 {y} l S".encode())
-                        offset += count
+        def wrapped(value, limit=51100):
+            return [line for part in str(value).splitlines() or [""] for line,_ in lines(part,limit)] or [""]
 
-                subheading("IDENTIFICACIÓN Y TRAZABILIDAD")
-                for index,(label,value) in enumerate(identity):
-                    data_row(label,value,index)
-                y -= 7
-                if panels:
-                    subheading("ELEMENTO ESTRUCTURAL Y EJES",panel_size)
-                    for panel in panels:
-                        room(panel_size)
-                        commands.extend(location_drawing(y,panel_size,*panel))
-                        y -= panel_size+5
-                if photos:
-                    subheading("EVIDENCIA FOTOGRÁFICA DE LOS ENSAYOS",height)
-                    draw_evidence(photos,height,mark,measured,status)
-                    y -= 7
-                subheading("EVALUACIÓN TÉCNICA Y SEGUIMIENTO",30)
-                for index,(label,value) in enumerate(technical):
-                    data_row(label,value,index)
-                y -= 13
+        def paragraph_layout(label,value,important=False):
+            # Narrative paragraphs use the entire page width; long observations are
+            # not placed inside tables, so they can continue without cutting a grid.
+            if important:
+                return [("F2", line) for line in wrapped(label,51000)] + [("F1",line) for line in wrapped(value,51000)]
+            return [("F1",line) for line in wrapped(f"{label}: {value}",51000)]
+
+        def paragraph(label,value,important=False,color=ink,reserve=0):
+            nonlocal y
+            body = paragraph_layout(label,value,important)
+            h = len(body)*11.7+4
+            if h+reserve <= 630:
+                room(h+reserve)
+            else:
+                room(min(3,len(body))*11.7+4)
+            for i,(font,line) in enumerate(body):
+                rest=len(body)-i
+                room(min(2,rest)*11.7 + (reserve if rest<=2 else 0))
+                commands.append(pdf_text(45,y-9.5,line,9.4,font,color if font=="F2" else ink))
+                y -= 11.7
+            y -= 4
+
+        def identity_table(identity):
+            # Four columns: two label/value pairs. The entire compact table is one
+            # indivisible placement unit. Exceptional long entries remain in prose.
+            nonlocal y
+            keys = ("Identificación del elemento","Ejes y localización","Tipo de concreto",
+                    "Resistencia de diseño","Código del diseño","Remisión")
+            labels = ("Elemento","Ejes / localización","Tipo de concreto",
+                      "Resistencia de diseño","Código del diseño","Remisión")
+            lookup = dict(identity)
+            grid, details = [], []
+            for j in range(0,len(keys),2):
+                cells=[]
+                for k in (j,j+1):
+                    value = lookup.get(keys[k],"")
+                    vv = wrapped(value,15800)
+                    if len(vv)>3:
+                        details.append((keys[k],value))
+                        vv = ["Ver detalle de trazabilidad"]
+                    cells.append((wrapped(labels[k],8900),vv))
+                h = 6+11*max(len(t) for pair in cells for t in pair)
+                grid.append((cells,h))
+            if lookup.get("Trazabilidad de la mezcla"):
+                details.append(("Trazabilidad de la mezcla",lookup["Trazabilidad de la mezcla"]))
+            return grid,details
+
+        def draw_identity(grid):
+            nonlocal y
+            heading_bar("IDENTIFICACIÓN Y TRAZABILIDAD")
+            for index,(cells,h) in enumerate(grid):
+                if index%2==0:
+                    commands.append(f"{alternate} rg 40 {y-h} 515 {h} re f".encode())
+                commands.append(f"{border} RG .35 w 40 {y-h} 515 {h} re S 297.5 {y} m 297.5 {y-h} l S".encode())
+                for pair_x,(label_lines,value_lines) in zip((48,305),cells):
+                    for j,line in enumerate(label_lines):
+                        commands.append(pdf_text(pair_x,y-10-j*11,line,8.3,"F2",ink))
+                    for j,line in enumerate(value_lines):
+                        commands.append(pdf_text(pair_x+91,y-10-j*11,line,9,"F1",ink))
+                y -= h
+            y -= 4
+
+        def compact_location(top,height,panel):
+            kind,letters,numbers,rows,cols,points=panel
+            label=CONCRETE_ELEMENTS.get(kind,CONCRETE_ELEMENTS["otro"])[0]
+            commands.append(pdf_text(48,top-12,label,9,"F2",PLAN_INK))
+            commands.extend(element_perspective(kind,top-15,97))
+            bottom_y=top-height
+            if letters or numbers:
+                cx,cy=132,bottom_y+30
+                # A single-axis/simple intersection is a schematic only. Complex
+                # ranges always retain the complete existing plan drawing below.
+                if letters:
+                    commands.append(f"q {PLAN_INK} RG .65 w [5 2] 0 d 75 {cy} m 190 {cy} l S Q".encode())
+                    commands.append(pdf_text(58,cy-3,chr(letters[0]),8,"F2",PLAN_INK))
+                if numbers:
+                    commands.append(f"q {PLAN_INK} RG .65 w [5 2] 0 d {cx} {cy-14} m {cx} {cy+16} l S Q".encode())
+                    commands.append(pdf_text(cx-3,cy+20,str(numbers[0]),8,"F2",PLAN_INK))
+                if letters and numbers:
+                    commands.append(f"{PLAN_ORANGE} rg {cx-3} {cy-3} 6 6 re f".encode())
+                commands.append(pdf_text(48,bottom_y+5,"Esquema de ejes sin escala",7.5,"F1",PLAN_INK))
+            else:
+                commands.append(pdf_text(48,bottom_y+15,"Ejes no consignados",8,"F1",PLAN_INK))
+            commands.append(f"{border} RG .45 w 220 {bottom_y} m 220 {top} l S".encode())
+
+        identity_labels = {"Identificación del elemento","Ejes y localización","Tipo de concreto",
+                           "Resistencia de diseño","Código del diseño","Remisión","Trazabilidad de la mezcla"}
+        for title,rows in sections:
+            status,metric,measured,mark=card_statuses.get(title,("","","",None))
+            photos=cards.get(title,[])
+            panels=location_panels(diagrams[title]) if diagrams and title in diagrams else []
+            active_record=bool(status)
+            if not active_record:
+                # Narrative methodology and consolidated sector data are packed
+                # without forcing a new page for every short sector.
+                paragraphs=[(label,value) for label,_,value in rows]
+                first_height=len(paragraph_layout(*paragraphs[0],True))*11.7+4 if paragraphs else 0
+                if y-22-min(first_height,100)<bottom:
+                    start_page()
+                heading_bar(title)
+                for i,(label,value) in enumerate(paragraphs):
+                    reserve=(107 if signature_image else 86)+4 if title=="Seguimiento y cierre" and i==len(paragraphs)-1 else 0
+                    paragraph(label,value,important=title.startswith("03 ·"),reserve=reserve)
+                y -= 6
                 continue
-            minimum = 85 + (height+24 if photos else 0) + (panel_size if panels else 0)
-            if title=="Seguimiento y cierre":
-                minimum += 115
-            if y-minimum<62:
+
+            identity=[(label,value) for label,_,value in rows if label in identity_labels]
+            technical=[(label,value) for label,_,value in rows if label not in identity_labels]
+            grid,details=identity_table(identity)
+            combined=(len(panels)==1 and len(panels[0][1])<=1 and len(panels[0][2])<=1
+                      and 1<=len(photos)<=2)
+            panel_size=124 if len(panels)==1 and len(panels[0][1])<=1 and len(panels[0][2])<=1 else PLAN_HEIGHT
+            photo_height=(min(evidence_height(photos), (190,180,172,240)[len(photos)-1]) if photos else 0)
+            # In the combined panel one or two actual photos sit alongside the
+            # element and axis schematic. Portrait photos retain clickable originals.
+            visual_height=max(170,photo_height) if combined else ((17+panel_size+4) if panels else 0)
+            opening=43+17+sum(h for _,h in grid)+4
+            # Fit the indivisible identification table into the available space.
+            # Later illustration and narrative blocks can continue on the next
+            # page under the same chronological record header.
+            if y-opening<bottom:
                 start_page()
-            commands.append(pdf_text(42,y-15,title,12,"F2",accent))
-            y -= 24
-            if status:
-                value = measured.replace("″", '"')
-                alert = "ALERTA · " if status=="Fuera del intervalo" else ""
-                commands.append(pdf_text(42,y-11,f"{metric} · {value}    /    {alert}{status}",10,"F2",color_for_result(status)))
-                y -= 19
-            for panel in panels:
-                room(panel_size)
-                commands.extend(location_drawing(y,panel_size,*panel))
-                y -= panel_size+5
-            if photos:
-                room(height)
-                draw_evidence(photos,height,mark,measured,status)
-                y -= 5
-            for idx,(label,_,value) in enumerate(rows):
-                text = value if label in bare else f"{label}: {value}"
-                paragraph = [line for part in text.splitlines() for line in lines(part)]
-                reserve = 110 if title=="Seguimiento y cierre" and idx==len(rows)-1 else 0
-                if len(paragraph)<=8:
-                    room(len(paragraph)*14+reserve)
-                for i,(line,spacing) in enumerate(paragraph):
-                    left = len(paragraph)-i
-                    room(min(3,left)*14+(reserve if left<=3 else 0))
-                    cmd = pdf_text(42,y-10,line,10,"F1",ink)
-                    commands.append(b"q "+cmd.replace(b"BT ", f"BT {spacing:.5f} Tw ".encode(), 1)+b" Q" if spacing else cmd)
-                    y -= 14
-                y -= 5
-            y -= 5
+            commands.append(f"{heading} rg 40 {y-21} 515 21 re f".encode())
+            commands.append(pdf_text(48,y-14,title,11,"F2",accent))
+            y -= 21
+            measured=measured.replace("″",'"')
+            numeric_state={"Dentro del intervalo":"CUMPLE CRITERIO NUMÉRICO",
+                           "Fuera del intervalo":"NO CUMPLE CRITERIO NUMÉRICO"}.get(status,"PENDIENTE DE CRITERIO")
+            commands.append(pdf_text(48,y-12,f"{metric} · {measured}  /  {numeric_state}",10.5,"F2",color_for_result(status)))
+            y -= 22
+            room(17+sum(h for _,h in grid)+4)
+            draw_identity(grid)
+            for label,value in details:
+                paragraph(label,value)
+
+            # Present the numerical verdict before its supporting evidence. This
+            # also uses the residual space without fragmenting a table or image.
+            main_rows=[(label,value) for label,value in technical if label=="Concepto técnico de consistencia" or label.startswith("Temperatura · ")]
+            other_rows=[(label,value) for label,value in technical if (label,value) not in main_rows]
+            for label,value in main_rows:
+                temp=label.startswith("Temperatura · ")
+                color=TEMP_COLORS.get(label.removeprefix("Temperatura · "),ink) if temp else color_for_result(status)
+                paragraph(label,value,important=True,color=color)
+            # Draw a single compact visual evidence block when practical. Complex
+            # axis layouts use the full, unaltered element and plan visualization.
+            if combined:
+                room(17+visual_height+4)
+                heading_bar("ELEMENTO, EJES Y EVIDENCIA FOTOGRÁFICA")
+                compact_location(y,visual_height,panels[0])
+                draw_evidence(photos,visual_height,mark,measured,status,left_edge=220,total_width=335,daily_grid=True)
+                y -= 4
+            else:
+                for i,panel in enumerate(panels):
+                    room(17+panel_size+4)
+                    heading_bar("ELEMENTO ESTRUCTURAL Y EJES" if not i else "DETALLE DE EJES (CONTINUACIÓN)")
+                    commands.extend(location_drawing(y,panel_size,*panel))
+                    y -= panel_size+4
+                if photos:
+                    room(17+photo_height+4)
+                    heading_bar("EVIDENCIA FOTOGRÁFICA DE ENSAYOS")
+                    draw_evidence(photos,photo_height,mark,measured,status,daily_grid=True)
+                    y -= 4
+            for label,value in other_rows:
+                paragraph(label,value)
+            y -= 6
 
     def draw_fundida_sections():
         nonlocal y
